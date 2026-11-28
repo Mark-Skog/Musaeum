@@ -385,6 +385,17 @@ export class FlowAnnotations {
     }
   }
 
+  /** Whether any wired section document currently holds a non-empty text selection. */
+  hasActiveSelection(): boolean {
+    for (const doc of this.docs.keys()) {
+      const sel = doc.getSelection();
+      if (sel !== null && !sel.isCollapsed && sel.toString().trim() !== '') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Tells the main page what is selected now, or that nothing is. */
   report(): void {
     const parts: { doc: Document; index: number; range: Range; text: string }[] = [];

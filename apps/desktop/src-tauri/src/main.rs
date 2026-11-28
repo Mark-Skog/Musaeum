@@ -28,6 +28,7 @@ mod reading;
 mod review;
 mod session;
 mod shelf;
+mod shell_ops;
 mod taxonomy;
 #[cfg(windows)]
 mod titlebar;
@@ -131,6 +132,9 @@ fn main() {
             shelf::library_remove_root,
             shelf::library_choose_existing,
             shelf::library_browse,
+            shelf::library_reconcile,
+            shell_ops::reveal_book_in_explorer,
+            shell_ops::copy_books_to_clipboard,
             taxonomy::taxonomy,
             taxonomy::category_create,
             taxonomy::category_rename,
@@ -210,6 +214,10 @@ fn main() {
                     .always_on_top(is_bench)
                     .focused(true)
                     .build()?;
+            #[cfg(windows)]
+            if let Err(error) = webview2::disable_default_context_menu(&window) {
+                eprintln!("disabling default WebView2 context menus failed: {error}");
+            }
             #[cfg(windows)]
             if is_app_mode && let Err(error) = titlebar::install(&window) {
                 eprintln!("custom titlebar setup failed: {error}");

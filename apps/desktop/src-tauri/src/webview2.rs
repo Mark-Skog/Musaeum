@@ -69,6 +69,28 @@ pub fn record_ui_thread() {
     UI_THREAD_ID.store(current_thread_id(), Ordering::Relaxed);
 }
 
+/// Disables WebView2's built-in Chromium context menu on `window`, leaving `AreDevToolsEnabled`
+/// untouched so debug/dev builds retain DevTools access.
+pub fn disable_default_context_menu(window: &WebviewWindow) -> Result<(), String> {
+    window
+        .with_webview(|webview| {
+            record_ui_thread();
+            let controller = webview.controller();
+            let configured: windows::core::Result<()> = (|| {
+                // SAFETY: `with_webview` runs on the WebView's UI thread, where COM interfaces live.
+                unsafe {
+                    let core = controller.CoreWebView2()?;
+                    let settings = core.Settings()?;
+                    settings.SetAreDefaultContextMenusEnabled(false)
+                }
+            })();
+            if let Err(error) = configured {
+                eprintln!("disabling default WebView2 context menus failed: {error}");
+            }
+        })
+        .map_err(|error| format!("reaching the WebView: {error}"))
+}
+
 fn is_ui_thread() -> bool {
     let known = UI_THREAD_ID.load(Ordering::Relaxed);
     known != 0 && known == current_thread_id()

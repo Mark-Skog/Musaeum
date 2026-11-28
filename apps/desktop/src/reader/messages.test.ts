@@ -94,6 +94,12 @@ describe('messages of the app reader', () => {
     expect(isFromReader({ type: 'mark-click', id, rect })).toBe(true);
     expect(isFromReader({ type: 'mark-click', id: 'not-a-uuid', rect })).toBe(false);
     expect(isFromReader({ type: 'mark-click', id, rect: null })).toBe(false);
+
+    expect(isFromReader({ type: 'context-menu', x: 120, y: 240, hasSelection: true })).toBe(true);
+    expect(isFromReader({ type: 'context-menu', x: 0, y: 0, hasSelection: false })).toBe(true);
+    expect(isFromReader({ type: 'context-menu', x: Number.NaN, y: 10, hasSelection: false })).toBe(false);
+    expect(isFromReader({ type: 'context-menu', x: 1e7, y: 10, hasSelection: false })).toBe(false);
+    expect(isFromReader({ type: 'context-menu', x: 10, y: 10, hasSelection: 'yes' })).toBe(false);
   });
 
   it('checks what the page sends the reader too', () => {

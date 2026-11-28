@@ -34,6 +34,12 @@
   --tab-close-fg: #59564f;
   --tab-close-hover-bg: #d5d0c6;
   --tab-close-hover-fg: #1f1e1c;
+  --menu-bg: #ffffff;
+  --menu-hover-bg: #ebe8e1;
+  --menu-text: #1f1e1c;
+  --menu-muted: #59564f;
+  --menu-danger: #a82014;
+  --menu-border: #d4d0c7;
   --overlay: rgb(0 0 0 / 35%);
   --shadow: 0 1px 2px rgb(0 0 0 / 8%), 0 4px 14px rgb(0 0 0 / 8%);
   --shadow-raised: 0 2px 6px rgb(0 0 0 / 12%), 0 12px 32px rgb(0 0 0 / 14%);
@@ -106,6 +112,12 @@
     --tab-close-fg: #aba8a1;
     --tab-close-hover-bg: #34363c;
     --tab-close-hover-fg: #e9e7e2;
+    --menu-bg: #212225;
+    --menu-hover-bg: #2f3136;
+    --menu-text: #e9e7e2;
+    --menu-muted: #aba8a1;
+    --menu-danger: #f2b8b5;
+    --menu-border: #36383d;
     --overlay: rgb(0 0 0 / 55%);
     --shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 6px 18px rgb(0 0 0 / 35%);
     --shadow-raised: 0 2px 6px rgb(0 0 0 / 45%), 0 14px 36px rgb(0 0 0 / 45%);
@@ -142,6 +154,12 @@
   --tab-close-fg: #aba8a1;
   --tab-close-hover-bg: #34363c;
   --tab-close-hover-fg: #e9e7e2;
+  --menu-bg: #212225;
+  --menu-hover-bg: #2f3136;
+  --menu-text: #e9e7e2;
+  --menu-muted: #aba8a1;
+  --menu-danger: #f2b8b5;
+  --menu-border: #36383d;
   --overlay: rgb(0 0 0 / 55%);
   --shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 6px 18px rgb(0 0 0 / 35%);
   --shadow-raised: 0 2px 6px rgb(0 0 0 / 45%), 0 14px 36px rgb(0 0 0 / 45%);
@@ -3126,4 +3144,148 @@ textarea.text-input {
 .inspector-shell.closed .inspector-inner {
   transform: translateX(16px);
   opacity: 0;
+}
+
+/* Unified context menu (all app surfaces) and non-intrusive clipboard feedback toast. */
+@keyframes context-menu-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.context-menu-portal {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9000;
+}
+
+.context-menu {
+  position: fixed;
+  pointer-events: auto;
+  min-width: 212px;
+  max-width: 320px;
+  max-height: calc(100vh - 52px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px;
+  margin: 0;
+  list-style: none;
+  background: var(--menu-bg);
+  color: var(--menu-text);
+  border: 1px solid var(--menu-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-raised);
+  outline: none;
+  user-select: none;
+  animation: context-menu-enter 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.context-menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--menu-border);
+}
+
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 10px 4px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--menu-text);
+  font: var(--text-md) / 1.35 var(--font);
+  text-align: left;
+  cursor: default;
+  outline: none;
+}
+
+.context-menu-item:hover:not([aria-disabled='true']),
+.context-menu-item.focused:not([aria-disabled='true']),
+.context-menu-item.submenu-open:not([aria-disabled='true']) {
+  background: var(--menu-hover-bg);
+}
+
+.context-menu-item:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.context-menu-item.danger {
+  color: var(--menu-danger);
+}
+
+.context-menu-item[aria-disabled='true'] {
+  color: var(--menu-muted);
+  opacity: 0.6;
+}
+
+.context-menu-lead {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+}
+
+.context-menu-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--control-line);
+}
+
+.context-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-menu-shortcut {
+  flex-shrink: 0;
+  margin-left: 14px;
+  color: var(--menu-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-menu-arrow {
+  flex-shrink: 0;
+  margin-left: 10px;
+  color: var(--menu-muted);
+  font-size: 10px;
+}
+
+.app-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 8500;
+  max-width: 420px;
+  padding: 8px 14px;
+  background: var(--menu-bg);
+  color: var(--menu-text);
+  border: 1px solid var(--menu-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-raised);
+  font-size: var(--text-md);
+  pointer-events: none;
+  animation: context-menu-enter 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.app-toast.failed {
+  color: var(--menu-danger);
+  border-color: var(--danger);
 }

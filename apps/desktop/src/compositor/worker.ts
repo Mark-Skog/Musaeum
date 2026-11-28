@@ -309,6 +309,9 @@ class Compositor {
       case 'zoom':
         reader.setZoom(reader.zoomFactor * message.factor, now);
         break;
+      case 'fit':
+        reader.fit(message.target, now);
+        break;
       case 'inspect':
         post(this.inspect());
         return;

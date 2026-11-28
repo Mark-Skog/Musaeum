@@ -67,6 +67,7 @@ export type ToWorker =
   /** Shows a point of a page as stored (before its rotation), as a mark in the inspector asks. */
   | { type: 'go-to-point'; page: number; u: number; v: number }
   | { type: 'zoom'; factor: number }
+  | { type: 'fit'; target: 'page' | 'width' }
   /** Asks for an `Inspection`, for a test driving the real window. */
   | { type: 'inspect' }
   /** Sends the position now if it changed since the last one sent, optionally destroys GPU resources, then `flushed`. */

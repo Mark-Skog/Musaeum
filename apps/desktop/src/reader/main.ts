@@ -209,6 +209,13 @@ async function openPackage(): Promise<void> {
     }
   });
   window.addEventListener('keydown', (event) => engine?.onKey(event));
+  window.addEventListener('contextmenu', (event) => {
+    if (engine !== null) {
+      engine.onOuterContextMenu(event);
+    } else {
+      event.preventDefault();
+    }
+  });
 
   if (e2e) {
     // For tests that drive the real window from outside: what the reader holds, exactly.

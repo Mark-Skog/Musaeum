@@ -506,10 +506,16 @@ pub fn owner_of(window: &WebviewWindow) -> Option<isize> {
 }
 
 fn library_of(state: &AppState) -> Result<Arc<Library>, String> {
-    state
-        .shelf
-        .library()
-        .ok_or_else(|| "there is no library open".to_owned())
+    state.shelf.library().ok_or_else(|| tr!(NoLibraryOpen))
+}
+
+/// Triggers an immediate reconcile scan across every monitored folder and wakes full-text indexing.
+#[tauri::command(async)]
+pub fn library_reconcile(state: State<'_, AppState>) -> Result<(), String> {
+    let _library = library_of(&state)?;
+    state.shelf.reconcile_now();
+    state.shelf.wake_fulltext();
+    Ok(())
 }
 
 /// What the page shows about the library.

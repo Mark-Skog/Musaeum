@@ -19,6 +19,7 @@ import {
   Separator,
 } from 'react-aria-components';
 
+import { useContextMenu } from './ContextMenu';
 import { useT } from './i18n';
 import { isMotionReduced } from './preferences/store';
 import { type BookTab, HOME_TAB_ID, type TabId } from './tabs-model';
@@ -47,6 +48,11 @@ export interface TitleBarProps {
   hidden?: boolean;
   onSelectTab?(tabId: TabId): void;
   onCloseTab?(tabId: string): void;
+  onCloseOtherTabs?(tabId: string): void;
+  onCloseTabsToRight?(tabId: string): void;
+  onCloseAllTabs?(): void;
+  onCopyTabFile?(documentId: number): void;
+  onRevealTabFile?(documentId: number): void;
   onMenuAction?(action: TitleBarMenuAction): void;
   onOpenPreferences?(): void;
   onMinimize(): void;
@@ -65,6 +71,11 @@ export const TitleBar = memo(function TitleBar({
   hidden = false,
   onSelectTab,
   onCloseTab,
+  onCloseOtherTabs,
+  onCloseTabsToRight,
+  onCloseAllTabs,
+  onCopyTabFile,
+  onRevealTabFile,
   onMenuAction,
   onOpenPreferences,
   onMinimize,
@@ -72,6 +83,7 @@ export const TitleBar = memo(function TitleBar({
   onClose,
 }: TitleBarProps): React.JSX.Element | null {
   const t = useT();
+  const { openContextMenu } = useContextMenu();
   const stripRef = useRef<HTMLDivElement>(null);
   const tablistRef = useRef<HTMLDivElement>(null);
   const actionsButtonRef = useRef<HTMLButtonElement>(null);
@@ -272,7 +284,7 @@ export const TitleBar = memo(function TitleBar({
           role="presentation"
           onWheel={handleStripWheel}
         >
-          {tabs.map((tab) => {
+          {tabs.map((tab, index) => {
             const isActive = activeTabId === tab.id;
             const closeTabLabel = t('common.tabs.closeTab', { title: tab.title });
             return (
@@ -293,6 +305,59 @@ export const TitleBar = memo(function TitleBar({
                     event.stopPropagation();
                     onCloseTab?.(tab.id);
                   }
+                }}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const triggerBtn = event.currentTarget.querySelector<HTMLElement>('.titlebar-tab-trigger');
+                  openContextMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    label: t('common.tabs.menuLabel'),
+                    restoreFocusTo: triggerBtn,
+                    items: [
+                      {
+                        id: 'tab-close',
+                        label: t('common.tabs.close'),
+                        shortcut: 'Ctrl+W',
+                        onSelect: () => onCloseTab?.(tab.id),
+                      },
+                      {
+                        id: 'tab-close-others',
+                        label: t('common.tabs.closeOthers'),
+                        disabled: tabs.length <= 1,
+                        onSelect: () => onCloseOtherTabs?.(tab.id),
+                      },
+                      {
+                        id: 'tab-close-right',
+                        label: t('common.tabs.closeRight'),
+                        disabled: index >= tabs.length - 1,
+                        onSelect: () => onCloseTabsToRight?.(tab.id),
+                      },
+                      {
+                        id: 'tab-close-all',
+                        label: t('common.tabs.closeAll'),
+                        onSelect: () => onCloseAllTabs?.(),
+                      },
+                      { kind: 'separator', id: 'tab-sep-file' },
+                      {
+                        id: 'tab-copy-file',
+                        label: t('common.file.copy'),
+                        onSelect: () => onCopyTabFile?.(tab.documentId),
+                      },
+                      {
+                        id: 'tab-reveal-file',
+                        label: t('common.file.reveal'),
+                        onSelect: () => onRevealTabFile?.(tab.documentId),
+                      },
+                      { kind: 'separator', id: 'tab-sep-home' },
+                      {
+                        id: 'tab-go-home',
+                        label: t('common.tabs.goHome'),
+                        onSelect: () => onSelectTab?.(HOME_TAB_ID),
+                      },
+                    ],
+                  });
                 }}
               >
                 <button

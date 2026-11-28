@@ -48,7 +48,8 @@ const CODE_CALLS = new Set([
 /** Names that are the same in every language: products, formats, standards, symbols. */
 const SAME_IN_EVERY_LANGUAGE = new Set([
   'Musaeum', 'PDF', 'EPUB', 'XFDF', 'JSON-LD', 'OCR', 'ISBN', 'URI', 'URL', 'DjVu', 'CBZ', 'MOBI', 'AZW3', 'FB2', 'TXT', 'MD', 'Calibre',
-  'Ctrl+,', 'Ctrl+A', 'Esc', 'Tab', 'Shift', 'Enter', 'Home', 'End', 'PageUp', 'PageDown', 'Português (Brasil)', 'English', 'Markdown', 'W3C',
+  'Ctrl+,', 'Ctrl+A', 'Ctrl+B', 'Ctrl+C', 'Ctrl+V', 'Ctrl+W', 'Ctrl+X', 'Alt+Enter', 'F11', 'Esc', 'Tab', 'Shift', 'Enter', 'Home', 'End',
+  'PageUp', 'PageDown', 'Português (Brasil)', 'English', 'Markdown', 'W3C',
   'BCP 47', 'ASIN', 'DOI', 'OCLC', 'LCCN', 'Google', 'Amazon', 'Goodreads', 'SHA-256', 'UUID', 'UTF-8',
   'pt-BR', 'en', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape', 'A−', 'A+', 'Aa',
 ]);
