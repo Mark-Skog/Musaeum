@@ -131,4 +131,24 @@ describe('FramePlanner', () => {
     expect(tiles[0]).toEqual([0, 0, EXACT]);
     expect(tiles[3]).toEqual([1, 1, EXACT]);
   });
+
+  it('renders a single page in local FBO coordinates via renderPageLocal without mutating main frame counters', () => {
+    const { cache, planner, sink } = setup();
+    planner.plan(1, at(0, 0, 1.37), 2000, 2000, sink);
+    const mainCountersSnapshot = { ...planner.counters };
+
+    const fboSink = new Recorder();
+    const scale = quantizeScale(600 / 612);
+    for (let y = 0; y < 2; y++) {
+      for (let x = 0; x < 2; x++) {
+        cache.allocate(0, scale, x, y, 1);
+      }
+    }
+    const stats = planner.renderPageLocal(2, 0, 600, 776, fboSink);
+    expect(fboSink.plates).toEqual([[0, 0, 600, 776]]);
+    expect(stats.exact).toBeGreaterThan(0);
+    expect(stats.uncovered).toBe(0);
+    // Main frame counters remain completely untouched
+    expect(planner.counters).toEqual(mainCountersSnapshot);
+  });
 });

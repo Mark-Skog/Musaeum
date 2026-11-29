@@ -11,6 +11,7 @@
  * is what brings a reader back to exactly where they were after switching back and forth.
  */
 
+import type { PageTurnStyle } from '../protocol';
 import { WheelClassifier, type WheelInput, type WheelSource } from './input';
 import {
   buildRows,
@@ -59,6 +60,10 @@ export interface ReaderOptions {
   comfortableScale: number;
   /** Whether the reader has asked for less motion, which makes the page turn start off. */
   prefersReducedMotion: boolean;
+  /** Effective page-turn style requested at open (`'curl' | 'slide' | 'none'`). */
+  pageTurnStyle?: PageTurnStyle;
+  /** User's animation preference for this document (preserved across reduced motion). */
+  animationPreference?: boolean;
 }
 
 export interface WheelEventInput extends WheelInput {
@@ -155,6 +160,8 @@ export class Reader {
   mode: ReadingMode;
   /** The paginated mode's page turn, kept while reading continuously. */
   animationPreference: boolean;
+  /** Preferred animated style (`'curl'` or `'slide'`) used whenever page-turn animation is active. */
+  private turnStyle: 'curl' | 'slide';
   /** Whether the person wants as little motion as possible: no page turn moves while it holds,
    * whatever the page turn preference, which is kept for when it no longer does. */
   private reducedMotion: boolean;
@@ -206,7 +213,16 @@ export class Reader {
     this.heights = document.heights;
     this.pageCount = document.widths.length;
     this.hints = { pageLayout: document.pageLayout, direction: document.direction };
-    this.animationPreference = saved?.pageTurnAnimation ?? !options.prefersReducedMotion;
+    this.turnStyle = options.pageTurnStyle === 'slide' ? 'slide' : 'curl';
+    if (options.animationPreference === false) {
+      this.animationPreference = false;
+    } else if (options.animationPreference === true) {
+      this.animationPreference = saved?.pageTurnAnimation ?? true;
+    } else if (options.pageTurnStyle !== undefined && !options.prefersReducedMotion) {
+      this.animationPreference = options.pageTurnStyle !== 'none';
+    } else {
+      this.animationPreference = saved?.pageTurnAnimation ?? !options.prefersReducedMotion;
+    }
     this.reducedMotion = options.prefersReducedMotion;
     this.mode =
       saved?.mode === 'continuous'
@@ -310,6 +326,33 @@ export class Reader {
   setAnimation(on: boolean): void {
     this.animationPreference = on;
     this.applyAnimation();
+  }
+
+  /**
+   * Sets the page-turn style (`'curl' | 'slide' | 'none'`).
+   * In Etapa 3A, `'curl'` uses the clean spring-slide fallback while exposing `'curl'` as the
+   * effective style for status reporting, adjacent-spread pre-warming, and Etapa 3B shader hookup.
+   */
+  setPageTurnStyle(style: PageTurnStyle, animationPreference?: boolean): void {
+    if (style === 'curl' || style === 'slide') {
+      this.turnStyle = style;
+      this.animationPreference = animationPreference ?? true;
+    } else if (animationPreference !== undefined) {
+      this.animationPreference = animationPreference;
+    } else if (!this.reducedMotion) {
+      this.animationPreference = false;
+    }
+    this.applyAnimation();
+  }
+
+  /** Effective `PageTurnStyle` right now (`'none'` in continuous mode or under reduced motion). */
+  get effectivePageTurnStyle(): PageTurnStyle {
+    return this.mode.kind === 'paginated' && this.animates ? this.turnStyle : 'none';
+  }
+
+  /** Chosen `PageTurnStyle` ignoring reduced motion and continuous mode. */
+  get preferredPageTurnStyle(): PageTurnStyle {
+    return this.animationPreference ? this.turnStyle : 'none';
   }
 
   /** Holds every page turn still, or lets them move again as the preference says. */
@@ -985,5 +1028,38 @@ export class Reader {
 
   get spreadRows(): readonly Row[] {
     return this.rows;
+  }
+
+  get devicePixelRatio(): number {
+    return this.dpr;
+  }
+
+  /**
+   * Places a paginated spread (`0 <= screen < rowCount`) at its resting viewport coordinates
+   * (`slotLeft = 0`) for adjacent-spread pre-warming and offscreen page FBO capture.
+   */
+  placeScreenAt(screen: number, out: PlacedPages): void {
+    if (this.pageCount === 0 || screen < 0 || screen >= this.rows.length) {
+      return;
+    }
+    const scale = this.screenScale(screen, this.zoomTarget);
+    const pan = screen === this.screen && this.mode.kind === 'paginated'
+      ? this.anchoredPan(this.zoomTarget).pan
+      : { x: 0, y: 0 };
+    this.paginated.placeScreen(screen, 0, scale, pan, this.view, out);
+  }
+
+  /**
+   * Adjacent spread indices in reading order (`+1` next, `-1` previous) when in `paginated` mode,
+   * or `{ next: null, prev: null }` in continuous mode.
+   */
+  adjacentScreens(): { next: number | null; prev: number | null } {
+    if (this.pageCount === 0 || this.mode.kind !== 'paginated') {
+      return { next: null, prev: null };
+    }
+    return {
+      next: this.screen + 1 < this.rows.length ? this.screen + 1 : null,
+      prev: this.screen - 1 >= 0 ? this.screen - 1 : null,
+    };
   }
 }

@@ -105,6 +105,11 @@ describe('messages of the app reader', () => {
   it('checks what the page sends the reader too', () => {
     expect(isToReader({ type: 'set-mode', mode: 'continuous' })).toBe(true);
     expect(isToReader({ type: 'set-mode', mode: 'scroll' })).toBe(false);
+    expect(isToReader({ type: 'set-page-turn-style', pageTurnStyle: 'curl' })).toBe(true);
+    expect(isToReader({ type: 'set-page-turn-style', pageTurnStyle: 'slide' })).toBe(true);
+    expect(isToReader({ type: 'set-page-turn-style', pageTurnStyle: 'none' })).toBe(true);
+    expect(isToReader({ type: 'set-page-turn-style', pageTurnStyle: 'origami' })).toBe(false);
+    expect(isToReader({ type: 'set-reduced-motion', on: true })).toBe(true);
     expect(isToReader({ type: 'turn', step: 2 })).toBe(false);
     expect(isToReader({ type: 'set-style', style: { family: 'sans' } })).toBe(false);
   });

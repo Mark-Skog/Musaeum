@@ -7,7 +7,14 @@
  * the other view at it. Every move is reported up, as the reader's CFI, for the host to keep.
  */
 
-import { type ReaderTarget, type SectionPlan, type Shortcut, type FlowMode, type FromReader } from './messages';
+import {
+  type FlowMode,
+  type FromReader,
+  type PageTurnStyle,
+  type ReaderTarget,
+  type SectionPlan,
+  type Shortcut,
+} from './messages';
 import { ContinuousView, type LoadableSection, type ViewAnchor } from './continuous-view';
 import { PaginatedView } from './paginated-view';
 import { guardSectionLoads } from './section-loads';
@@ -27,6 +34,7 @@ type View = PaginatedView | ContinuousView;
 export interface EngineOptions {
   mode: FlowMode;
   animated: boolean;
+  pageTurnStyle?: PageTurnStyle;
   style: ReadingStyle;
   sandbox: string;
   reducedMotion: boolean;
@@ -49,6 +57,7 @@ export class FlowEngine {
   private view: View;
   private mode: FlowMode;
   private animated: boolean;
+  private pageTurnStyle: PageTurnStyle;
   /** Whether the person wants as little motion as possible: no page moves while it holds. */
   private reducedMotion: boolean;
   private sectionTitle: string;
@@ -68,7 +77,8 @@ export class FlowEngine {
     private readonly send: (message: FromReader) => void,
   ) {
     this.mode = options.mode;
-    this.animated = options.animated;
+    this.pageTurnStyle = options.pageTurnStyle ?? (options.animated ? 'slide' : 'none');
+    this.animated = options.pageTurnStyle !== undefined ? options.pageTurnStyle !== 'none' : options.animated;
     this.reducedMotion = options.reducedMotion;
     this.sectionTitle = options.sectionTitle;
     this.style = options.style;
@@ -98,7 +108,7 @@ export class FlowEngine {
       released: (doc: Document) => this.annotations.release(doc),
     };
     if (mode === 'paginated') {
-      const view = new PaginatedView(this.book, this.book.sections, this.style, css, this.animated && !this.reducedMotion, events);
+      const view = new PaginatedView(this.book, this.book.sections, this.style, css, this.shouldAnimate(), events);
       // foliate-js places a layer over each section's frame and redraws it after every layout.
       view.element.addEventListener('create-overlayer', (event) => {
         const { doc, index, attach } = (
@@ -293,8 +303,18 @@ export class FlowEngine {
 
   setAnimated(animated: boolean): void {
     this.animated = animated;
+    this.pageTurnStyle = animated ? (this.pageTurnStyle === 'none' ? 'slide' : this.pageTurnStyle) : 'none';
     if (this.view instanceof PaginatedView) {
-      this.view.setAnimated(animated && !this.reducedMotion);
+      this.view.setAnimated(this.shouldAnimate());
+    }
+  }
+
+  /** Sets the page-turn style: `'curl'` and `'slide'` both drive smooth slide in flowing books, `'none'` disables it. */
+  setPageTurnStyle(style: PageTurnStyle): void {
+    this.pageTurnStyle = style;
+    this.animated = style === 'curl' || style === 'slide';
+    if (this.view instanceof PaginatedView) {
+      this.view.setAnimated(this.shouldAnimate());
     }
   }
 
@@ -302,8 +322,12 @@ export class FlowEngine {
   setReducedMotion(on: boolean): void {
     this.reducedMotion = on;
     if (this.view instanceof PaginatedView) {
-      this.view.setAnimated(this.animated && !on);
+      this.view.setAnimated(this.shouldAnimate());
     }
+  }
+
+  private shouldAnimate(): boolean {
+    return (this.pageTurnStyle === 'curl' || this.pageTurnStyle === 'slide') && this.animated && !this.reducedMotion;
   }
 
   /** The language changed: the frames shown take the new titles, and the next ones too. */
@@ -322,7 +346,7 @@ export class FlowEngine {
     if (this.view instanceof PaginatedView) {
       return step > 0 ? this.view.next() : this.view.prev();
     }
-    this.view.page(step, this.animated && !this.reducedMotion);
+    this.view.page(step, this.shouldAnimate());
     return Promise.resolve();
   }
 

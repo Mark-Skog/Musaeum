@@ -17,6 +17,7 @@ import {
   closeTabsToRight,
   createInitialTabsState,
   deriveFixedFitMode,
+  deriveTabPageTurn,
   HOME_TAB_ID,
   MAX_UNCONFIRMED_BULK_TABS,
   mergeWorksInTabs,
@@ -28,6 +29,7 @@ import {
   type ReaderTabSnapshot,
   reorderBookTab,
   resolveFixedSnapshotZoom,
+  resolveRestoredTurnStyle,
   selectTabByIndex,
   setTabSnapshot,
   updateWorkTitleInTabs,
@@ -357,5 +359,56 @@ describe('tabs-model pure state machine', () => {
     expect(movedBackward.activeTabId).toBe(bookTabId(2));
     expect(movedBackward.bookTabs[0].snapshot).toEqual(snap4);
     expect(movedBackward.bookTabs[1].snapshot).toEqual(snap2);
+  });
+
+  it('derives effective pageTurnStyle from global preference, reduced motion, and per-tab A shortcut override', () => {
+    expect(resolveRestoredTurnStyle('curl')).toBe('curl');
+    expect(resolveRestoredTurnStyle('slide')).toBe('slide');
+    expect(resolveRestoredTurnStyle('none')).toBe('curl');
+
+    // Default global 'curl' with full motion -> effective 'curl'
+    expect(deriveTabPageTurn({ globalStyle: 'curl', reducedMotion: false })).toEqual({
+      chosenStyle: 'curl',
+      effectiveStyle: 'curl',
+      animationPreference: true,
+    });
+
+    // Global 'slide' under reduced motion -> effective 'none' while preserving chosenStyle & animationPreference
+    expect(deriveTabPageTurn({ globalStyle: 'slide', reducedMotion: true })).toEqual({
+      chosenStyle: 'slide',
+      effectiveStyle: 'none',
+      animationPreference: true,
+    });
+
+    // Per-tab `A` turns off animation -> 'none'; turning `A` back on restores 'slide' (or 'curl' when global is 'none')
+    expect(
+      deriveTabPageTurn({ globalStyle: 'slide', reducedMotion: false, tabOverride: false }),
+    ).toEqual({
+      chosenStyle: 'none',
+      effectiveStyle: 'none',
+      animationPreference: false,
+    });
+    expect(
+      deriveTabPageTurn({ globalStyle: 'slide', reducedMotion: false, tabOverride: true }),
+    ).toEqual({
+      chosenStyle: 'slide',
+      effectiveStyle: 'slide',
+      animationPreference: true,
+    });
+    expect(
+      deriveTabPageTurn({ globalStyle: 'none', reducedMotion: false, tabOverride: true }),
+    ).toEqual({
+      chosenStyle: 'curl',
+      effectiveStyle: 'curl',
+      animationPreference: true,
+    });
+    // Even with per-tab `A` override ON, reduced motion still wins for effectiveStyle while keeping animationPreference
+    expect(
+      deriveTabPageTurn({ globalStyle: 'none', reducedMotion: true, tabOverride: true }),
+    ).toEqual({
+      chosenStyle: 'curl',
+      effectiveStyle: 'none',
+      animationPreference: true,
+    });
   });
 });

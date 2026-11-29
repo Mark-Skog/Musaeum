@@ -20,7 +20,12 @@ import {
   tileBaseUrl,
 } from '../protocol';
 import { SabRingConsumer } from '../sab-ring';
-import { buildDemand, DemandEncoder, DemandSender } from './demand';
+import {
+  buildDemand,
+  collectTargetAndNeighbours,
+  DemandEncoder,
+  DemandSender,
+} from './demand';
 import {
   type Delivery,
   DirectDelivery,
@@ -40,6 +45,7 @@ import type {
   ToWorker,
 } from './messages';
 import { Reader, type ReadingSnapshot } from './reader';
+import { type CapturedSpreadFbos, DEFAULT_PAGE_FBO_IDLE_MS } from './page-fbo';
 import { TileRenderer } from './renderer';
 import type { PageLayoutHint } from './spreads';
 import { defaultBudgetBytes, TileCache } from './tile-cache';
@@ -124,6 +130,7 @@ class Compositor {
   private frameNumber = 0;
   private frameScheduled = false;
   private rafId = 0;
+  private fboIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private lastFrameTime = 0;
   private lastActivityTime = 0;
   private contextLost = false;
@@ -286,6 +293,9 @@ class Compositor {
       case 'set-animation':
         reader.setAnimation(message.on);
         break;
+      case 'set-page-turn-style':
+        reader.setPageTurnStyle(message.pageTurnStyle, message.animationPreference);
+        break;
       case 'set-reduced-motion':
         reader.setReducedMotion(message.on);
         break;
@@ -351,6 +361,10 @@ class Compositor {
     if (this.rafId !== 0) {
       scope.cancelAnimationFrame(this.rafId);
       this.rafId = 0;
+    }
+    if (this.fboIdleTimer !== null) {
+      clearTimeout(this.fboIdleTimer);
+      this.fboIdleTimer = null;
     }
     this.delivery.stop();
     this.cache.clear();
@@ -495,6 +509,12 @@ class Compositor {
     if (moved || uploadMs > 0.05) {
       this.lastActivityTime = now;
     }
+    if (!moving && this.renderer.pageFboPool.activeSlotCount > 0) {
+      this.renderer.releaseIdlePageFbos(now);
+      if (this.renderer.pageFboPool.activeSlotCount > 0) {
+        this.schedulePageFboIdleRelease();
+      }
+    }
     const savePending = this.pendingSnapshot !== null;
     if (this.player !== null || savePending || now - this.lastActivityTime < IDLE_AFTER_MS) {
       this.frameScheduled = true;
@@ -541,13 +561,21 @@ class Compositor {
     // Sharp tiles for where the reader is heading, as soon as that is known.
     this.wanted.clear();
     this.neighbours.clear();
+    let visibleTileCount = 0;
+    let residentNeighbourCount = 0;
     if (this.reader.zoomSettled(now)) {
-      this.target.clear();
-      this.reader.placeTarget(this.target);
-      this.planner.collectWanted(this.target, this.viewWidth, this.viewHeight, this.wanted);
-      this.around.clear();
-      this.reader.neighbours(this.around);
-      this.planner.collectWanted(this.around, this.viewWidth, this.viewHeight, this.neighbours);
+      const collected = collectTargetAndNeighbours({
+        reader: this.reader,
+        planner: this.planner,
+        viewWidth: this.viewWidth,
+        viewHeight: this.viewHeight,
+        targetScratch: this.target,
+        aroundScratch: this.around,
+        wanted: this.wanted,
+        neighbours: this.neighbours,
+      });
+      visibleTileCount = collected.visibleTileCount;
+      residentNeighbourCount = collected.residentNeighbourCount;
     }
     buildDemand(this.encoder, {
       widths: this.widths,
@@ -556,6 +584,8 @@ class Compositor {
       missingPlaceholders: this.planner.missingPlaceholders,
       wanted: this.wanted,
       neighbours: this.neighbours,
+      visibleTileCount,
+      residentNeighbourCount,
       firstVisiblePage: this.planner.firstVisiblePage,
       lastVisiblePage: this.planner.lastVisiblePage,
       pagesPerSecond: this.reader.pagesPerSecond,
@@ -579,6 +609,7 @@ class Compositor {
       mode: reader.mode.kind,
       animating: reader.mode.kind === 'paginated' && reader.mode.animate,
       animationPreference: reader.animationPreference,
+      pageTurnStyle: reader.effectivePageTurnStyle,
       spreads: reader.spreads,
       zoom: reader.zoomFactor,
       page: snapshot.page,
@@ -697,6 +728,52 @@ class Compositor {
     this.hudTiles = 0;
   }
 
+  /**
+   * Captures (or incrementally updates if sharper tiles arrived mid-drag) offscreen page FBOs for
+   * `currSpreadIndex` and `nextSpreadIndex`, ready for Etapa 3B's page-curl shader, and arms the
+   * 2-second idle VRAM release timer.
+   */
+  captureSpreadFbos(
+    currSpreadIndex: number,
+    nextSpreadIndex?: number | null,
+    nowMs = performance.now(),
+  ): CapturedSpreadFbos {
+    const captured = this.renderer.captureSpreadFbos(
+      {
+        reader: this.reader,
+        widths: this.widths,
+        heights: this.heights,
+        cache: this.cache,
+        planner: this.planner,
+        annotator: this.annotator,
+        frameNumber: this.frameNumber,
+        nowMs,
+      },
+      currSpreadIndex,
+      nextSpreadIndex,
+    );
+    this.schedulePageFboIdleRelease();
+    return captured;
+  }
+
+  private schedulePageFboIdleRelease(): void {
+    if (this.fboIdleTimer !== null) {
+      clearTimeout(this.fboIdleTimer);
+    }
+    this.fboIdleTimer = setTimeout(() => {
+      this.fboIdleTimer = null;
+      if (this.destroyed || this.contextLost) {
+        return;
+      }
+      if (!this.reader.isMoving()) {
+        this.renderer.releaseIdlePageFbos(performance.now());
+      }
+      if (this.renderer.pageFboPool.activeSlotCount > 0) {
+        this.schedulePageFboIdleRelease();
+      }
+    }, DEFAULT_PAGE_FBO_IDLE_MS + 16);
+  }
+
   private finishBench(): void {
     this.delivery.stop();
     const open = this.recorders[0]?.frameInterval.summary();
@@ -768,6 +845,8 @@ async function start(message: InitMessage): Promise<void> {
       devicePixelRatio: message.devicePixelRatio,
       comfortableScale: message.comfortableScale,
       prefersReducedMotion: message.prefersReducedMotion,
+      pageTurnStyle: message.pageTurnStyle,
+      animationPreference: message.animationPreference,
     },
     initialReading,
   );

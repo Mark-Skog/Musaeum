@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildDemand, DemandEncoder, type DemandInputs } from './demand';
-import { TileList } from './frame-planner';
+import {
+  buildDemand,
+  collectTargetAndNeighbours,
+  DemandEncoder,
+  type DemandInputs,
+} from './demand';
+import { FramePlanner, TileList } from './frame-planner';
+import { Reader } from './reader';
 import { TileCache } from './tile-cache';
 import { placeholderScale } from './tiles';
+import { PlacedPages } from './view';
 
 function decode(bytes: Uint8Array): number[] {
   return Array.from(new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4));
@@ -127,5 +134,121 @@ describe('buildDemand', () => {
     const encoder = new DemandEncoder();
     buildDemand(encoder, inputs({ cache, pagesPerSecond: 10 }));
     expect(listed(encoder).some(([page]) => page === 51)).toBe(false);
+  });
+
+  it('pre-warms adjacent (+1 then -1) spreads strictly below the visible spread in paginated curl/slide mode and respects --tile-budget-mb', () => {
+    const docPages = 6;
+    const w = new Float32Array(docPages).fill(600);
+    const h = new Float32Array(docPages).fill(800);
+    const reader = new Reader(
+      { widths: w, heights: h, pageLayout: null, direction: 'L2R' },
+      {
+        devicePixelRatio: 1,
+        comfortableScale: 1.5,
+        prefersReducedMotion: false,
+        pageTurnStyle: 'curl',
+      },
+      null,
+    );
+    reader.resize(1000, 900);
+    // Stand on page 2 (middle of document: adjacent +1 is page 3, adjacent -1 is page 1)
+    reader.goToPage(2);
+    expect(reader.effectivePageTurnStyle).toBe('curl');
+
+    const cache = new TileCache(64);
+    const planner = new FramePlanner(w, h, cache);
+    const current = new PlacedPages(8);
+    reader.placeCurrent(current);
+    planner.plan(
+      1,
+      current,
+      1000,
+      900,
+      {
+        plate() {},
+        tile() {},
+      },
+    );
+
+    const targetScratch = new PlacedPages(8);
+    const aroundScratch = new PlacedPages(8);
+    const wanted = new TileList(64);
+    const neighbours = new TileList(64);
+    const counts = collectTargetAndNeighbours({
+      reader,
+      planner,
+      viewWidth: 1000,
+      viewHeight: 900,
+      targetScratch,
+      aroundScratch,
+      wanted,
+      neighbours,
+    });
+
+    const encoder = new DemandEncoder();
+    buildDemand(encoder, {
+      widths: w,
+      heights: h,
+      cache,
+      missingPlaceholders: planner.missingPlaceholders,
+      wanted,
+      neighbours,
+      visibleTileCount: counts.visibleTileCount,
+      residentNeighbourCount: counts.residentNeighbourCount,
+      firstVisiblePage: planner.firstVisiblePage,
+      lastVisiblePage: planner.lastVisiblePage,
+      pagesPerSecond: 0,
+    });
+
+    const tiles = listed(encoder);
+    const phScale = placeholderScale(600, 800);
+    const displayTiles = tiles.filter(([, scale]) => scale !== phScale);
+    const pageOrder = displayTiles.map(([page]) => page);
+
+    // Every visible page 2 display tile comes BEFORE any +1 (page 3) tile, which all come BEFORE any -1 (page 1) tile!
+    const lastVisibleIdx = pageOrder.lastIndexOf(2);
+    const firstNextIdx = pageOrder.indexOf(3);
+    const lastNextIdx = pageOrder.lastIndexOf(3);
+    const firstPrevIdx = pageOrder.indexOf(1);
+    expect(lastVisibleIdx).toBeGreaterThanOrEqual(0);
+    expect(firstNextIdx).toBeGreaterThan(lastVisibleIdx);
+    expect(firstPrevIdx).toBeGreaterThan(lastNextIdx);
+
+    // Tight `--tile-budget-mb` cap: if cache capacity barely fits visible + placeholders + 2 neighbour tiles,
+    // `buildDemand` caps pre-warming to 2 tiles of +1 and 0 tiles of -1 so visible tiles are never evicted.
+    const tightCapacity = counts.visibleTileCount + 1 + 4 + 2; // visible + 1 visible ph + 4 lookahead ph + 2 spare
+    const tightCache = new TileCache(tightCapacity);
+    const tightPlanner = new FramePlanner(w, h, tightCache);
+    tightPlanner.plan(1, current, 1000, 900, { plate() {}, tile() {} });
+    const tightWanted = new TileList(64);
+    const tightNeighbours = new TileList(64);
+    const tightCounts = collectTargetAndNeighbours({
+      reader,
+      planner: tightPlanner,
+      viewWidth: 1000,
+      viewHeight: 900,
+      targetScratch,
+      aroundScratch,
+      wanted: tightWanted,
+      neighbours: tightNeighbours,
+    });
+    const tightEncoder = new DemandEncoder();
+    buildDemand(tightEncoder, {
+      widths: w,
+      heights: h,
+      cache: tightCache,
+      missingPlaceholders: tightPlanner.missingPlaceholders,
+      wanted: tightWanted,
+      neighbours: tightNeighbours,
+      visibleTileCount: tightCounts.visibleTileCount,
+      residentNeighbourCount: tightCounts.residentNeighbourCount,
+      firstVisiblePage: tightPlanner.firstVisiblePage,
+      lastVisiblePage: tightPlanner.lastVisiblePage,
+      pagesPerSecond: 0,
+    });
+    const tightDisplay = listed(tightEncoder).filter(([, scale]) => scale !== phScale);
+    const prewarmedAfterVisible = tightDisplay.filter(([page]) => page !== 2);
+    expect(prewarmedAfterVisible).toHaveLength(2);
+    expect(prewarmedAfterVisible.every(([page]) => page === 3)).toBe(true);
   });
 });

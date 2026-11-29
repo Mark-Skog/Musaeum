@@ -1,10 +1,12 @@
 /** Messages between the main thread and the compositor worker. Control only, never pixels. */
 
-import type { BenchOptions, SavedReadingState, SessionInfo } from '../protocol';
+import type { BenchOptions, PageTurnStyle, SavedReadingState, SessionInfo } from '../protocol';
 import type { AnnotatorMessage, FixedMark, PageSpan, RegionSelection, Tool } from './annotator';
 import type { SabRingBuffers } from '../sab-ring';
 import type { ModeKind, ReadingSnapshot } from './reader';
 import type { SpreadsSetting } from './spreads';
+
+export type { PageTurnStyle };
 
 export interface InitMessage {
   type: 'init';
@@ -21,6 +23,10 @@ export interface InitMessage {
   /** Device pixels per point that continuous reading starts at, before the window limits it. */
   comfortableScale: number;
   prefersReducedMotion: boolean;
+  /** Effective page-turn style at open (`'none'` whenever reduced motion is active). */
+  pageTurnStyle?: PageTurnStyle;
+  /** User's own page-turn choice before reduced-motion override. */
+  animationPreference?: boolean;
   /** The whole screen, in device pixels: the most the canvas can ever have to show. */
   screenWidth: number;
   screenHeight: number;
@@ -58,6 +64,7 @@ export type ToWorker =
   | { type: 'pointer'; phase: 'down' | 'move' | 'up'; x: number; y: number }
   | { type: 'set-mode'; mode: ModeKind }
   | { type: 'set-animation'; on: boolean }
+  | { type: 'set-page-turn-style'; pageTurnStyle: PageTurnStyle; animationPreference?: boolean }
   /** The person's motion preference changed: true holds every page turn still. */
   | { type: 'set-reduced-motion'; on: boolean }
   | { type: 'set-spreads'; spreads: SpreadsSetting }
@@ -107,6 +114,8 @@ export interface ReaderStatus {
   /** Whether the page turn is on right now: never in continuous mode. */
   animating: boolean;
   animationPreference: boolean;
+  /** Effective page-turn style right now (`'none'` in continuous mode or reduced motion). */
+  pageTurnStyle?: PageTurnStyle;
   spreads: SpreadsSetting;
   zoom: number;
   page: number;

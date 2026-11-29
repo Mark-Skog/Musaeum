@@ -630,6 +630,10 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       bindFramebuffer: () => {},
       framebufferTexture2D: () => {},
       deleteFramebuffer: (f: unknown) => deletedFramebuffers.push(f),
+      bufferSubData: () => {},
+      drawArraysInstanced: () => {},
+      generateMipmap: () => {},
+      clear: () => {},
       disable: () => {},
       clearColor: () => {},
       viewport: () => {},
@@ -677,5 +681,160 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
     expect(loseContextCalls).toBe(1);
     expect(lostCount).toBe(0);
     expect(restoredCount).toBe(0);
+  });
+
+  it('deletes 100% of PageFboPool textures and framebuffers on releaseIdle() and TileRenderer.destroy()', async () => {
+    const createdTextures: { id: number }[] = [];
+    const deletedTextures: { id: number }[] = [];
+    const createdFbos: { id: number }[] = [];
+    const deletedFbos: { id: number }[] = [];
+    let nextHandle = 1;
+
+    const mockGl = {
+      MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+      MAX_TEXTURE_SIZE: 0x0d33,
+      RENDERER: 0x1f01,
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      TEXTURE0: 0x84c0,
+      TEXTURE1: 0x84c1,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE_2D_ARRAY: 0x8c1a,
+      RGBA8: 0x8058,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      TEXTURE_MAX_LEVEL: 0x813d,
+      LINEAR: 0x2601,
+      LINEAR_MIPMAP_NEAREST: 0x2701,
+      CLAMP_TO_EDGE: 0x812f,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      ARRAY_BUFFER: 0x8892,
+      DYNAMIC_DRAW: 0x88e8,
+      FLOAT: 0x1406,
+      FRAMEBUFFER: 0x8d40,
+      COLOR_ATTACHMENT0: 0x8ce0,
+      COLOR_BUFFER_BIT: 0x4000,
+      TRIANGLE_STRIP: 0x0005,
+      DEPTH_TEST: 0x0b71,
+      BLEND: 0x0be2,
+      getParameter: (param: number) => (param === 0x88ff ? 256 : param === 0x0d33 ? 4096 : 'Mock GPU'),
+      getExtension: (name: string) =>
+        name === 'WEBGL_lose_context' ? { loseContext: () => {} } : null,
+      createShader: () => ({ id: nextHandle++ }),
+      shaderSource: () => {},
+      compileShader: () => {},
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      deleteShader: () => {},
+      createProgram: () => ({ id: nextHandle++ }),
+      attachShader: () => {},
+      detachShader: () => {},
+      linkProgram: () => {},
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      useProgram: () => {},
+      deleteProgram: () => {},
+      getUniformLocation: () => ({ id: nextHandle++ }),
+      uniform1i: () => {},
+      uniform1f: () => {},
+      uniform2f: () => {},
+      uniform3fv: () => {},
+      createTexture: () => {
+        const t = { id: nextHandle++ };
+        createdTextures.push(t);
+        return t;
+      },
+      activeTexture: () => {},
+      bindTexture: () => {},
+      texStorage3D: () => {},
+      texStorage2D: () => {},
+      texParameteri: () => {},
+      generateMipmap: () => {},
+      pixelStorei: () => {},
+      deleteTexture: (t: { id: number }) => deletedTextures.push(t),
+      createBuffer: () => ({ id: nextHandle++ }),
+      bindBuffer: () => {},
+      bufferData: () => {},
+      bufferSubData: () => {},
+      deleteBuffer: () => {},
+      createVertexArray: () => ({ id: nextHandle++ }),
+      bindVertexArray: () => {},
+      enableVertexAttribArray: () => {},
+      vertexAttribPointer: () => {},
+      vertexAttribDivisor: () => {},
+      deleteVertexArray: () => {},
+      createFramebuffer: () => {
+        const f = { id: nextHandle++ };
+        createdFbos.push(f);
+        return f;
+      },
+      bindFramebuffer: () => {},
+      framebufferTexture2D: () => {},
+      deleteFramebuffer: (f: { id: number }) => deletedFbos.push(f),
+      drawArraysInstanced: () => {},
+      disable: () => {},
+      clearColor: () => {},
+      clear: () => {},
+      viewport: () => {},
+    } as unknown as WebGL2RenderingContext;
+
+    const fakeOffscreen = {
+      width: 1280,
+      height: 800,
+      getContext: () => mockGl,
+      addEventListener: () => {},
+    } as unknown as OffscreenCanvas;
+
+    const { TileRenderer } = await import('../compositor/renderer');
+    const renderer = new TileRenderer(
+      fakeOffscreen,
+      64 * 1024 * 1024,
+      () => {},
+      () => {},
+    );
+
+    // Allocate 4 spread FBOs with tiles + marks
+    for (const [slot, page] of [
+      ['currLeft', 0],
+      ['currRight', 1],
+      ['nextLeft', 2],
+      ['nextRight', 3],
+    ] as const) {
+      renderer.renderPageToFbo(
+        slot,
+        page,
+        { x: 0, y: 0, width: 480, height: 640 },
+        1,
+        (sink, w, h) => {
+          sink.plate(0, 0, w, h);
+          sink.mark([10, 10, 80, 10, 80, 24, 10, 24], [1, 0.89, 0.42], [0.55, 0.49, 0.23]);
+        },
+        { nowMs: 100 },
+      );
+    }
+    expect(renderer.pageFboPool.activeSlotCount).toBe(4);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(4 * 480 * 640 * 4);
+
+    // Idle release after 2s frees all 4 FBOs & textures -> 0 residual FBO VRAM
+    expect(renderer.releaseIdlePageFbos(2150, 2000)).toBe(4);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+
+    // Allocate 2 single-page FBOs (`curr`, `next`), then immediately destroy renderer on tab close
+    renderer.renderPageToFbo('curr', 4, { x: 0, y: 0, width: 500, height: 700 }, 1, (s, w, h) => s.plate(0, 0, w, h), { nowMs: 3000 });
+    renderer.renderPageToFbo('next', 5, { x: 0, y: 0, width: 500, height: 700 }, 1, (s, w, h) => s.plate(0, 0, w, h), { nowMs: 3000 });
+    expect(renderer.pageFboPool.activeSlotCount).toBe(2);
+
+    renderer.destroy();
+    expect(deletedTextures.map((t) => t.id).sort((a, b) => a - b)).toEqual(
+      createdTextures.map((t) => t.id).sort((a, b) => a - b),
+    );
+    expect(deletedFbos.map((f) => f.id).sort((a, b) => a - b)).toEqual(
+      createdFbos.map((f) => f.id).sort((a, b) => a - b),
+    );
   });
 });

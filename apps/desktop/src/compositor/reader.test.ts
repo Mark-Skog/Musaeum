@@ -90,6 +90,34 @@ describe('the reading mode', () => {
     expect(reader({ reducedMotion: true }).mode).toEqual({ kind: 'paginated', animate: false });
   });
 
+  it('supports curl, slide, and none pageTurnStyle while preserving user choice across reduced motion', () => {
+    const subject = reader();
+    expect(subject.effectivePageTurnStyle).toBe('curl');
+    expect(subject.preferredPageTurnStyle).toBe('curl');
+
+    subject.setPageTurnStyle('slide');
+    expect(subject.effectivePageTurnStyle).toBe('slide');
+    expect(subject.mode).toEqual({ kind: 'paginated', animate: true });
+
+    // Reduced motion forces effective style to 'none' without altering `animationPreference` or `preferredPageTurnStyle`
+    subject.setReducedMotion(true);
+    expect(subject.effectivePageTurnStyle).toBe('none');
+    expect(subject.animationPreference).toBe(true);
+    expect(subject.preferredPageTurnStyle).toBe('slide');
+    expect(subject.mode).toEqual({ kind: 'paginated', animate: false });
+
+    // Restoring full motion brings back 'slide'
+    subject.setReducedMotion(false);
+    expect(subject.effectivePageTurnStyle).toBe('slide');
+    expect(subject.mode).toEqual({ kind: 'paginated', animate: true });
+
+    // Explicit 'none' turns animation off
+    subject.setPageTurnStyle('none');
+    expect(subject.effectivePageTurnStyle).toBe('none');
+    expect(subject.animationPreference).toBe(false);
+    expect(subject.mode).toEqual({ kind: 'paginated', animate: false });
+  });
+
   it('comes back exactly as it was saved', () => {
     const saved: ReadingSnapshot = {
       page: 4,

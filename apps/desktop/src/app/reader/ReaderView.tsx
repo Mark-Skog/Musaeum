@@ -51,6 +51,7 @@ import {
   type FlowAnnotationView,
   type FlowPosition,
   type NavPoint,
+  type PageTurnStyle,
   type PdfExportReport,
   type PdfImportReport,
   type ReaderTarget,
@@ -74,9 +75,14 @@ import { findEditableTarget, useContextMenu } from '../ContextMenu';
 import { getLocale, type MessageKey, t, tn, useLocale, useT } from '../i18n';
 import { onEscape, useFocusReturn } from '../focus';
 import { ScrollFrame } from '../OverlayScrollbar';
-import { onMotionChange } from '../preferences/store';
+import { isMotionReduced, onMotionChange, usePreferences } from '../preferences/store';
 import type { ExchangeAction, ExchangeOutcome } from '../exchange';
-import { deriveFixedFitMode, type ReaderTabSnapshot, resolveFixedSnapshotZoom } from '../tabs-model';
+import {
+  deriveFixedFitMode,
+  deriveTabPageTurn,
+  type ReaderTabSnapshot,
+  resolveFixedSnapshotZoom,
+} from '../tabs-model';
 
 /** What the reader has selected now, in either kind of book, with its box on the screen. */
 export type ReaderSelection =
@@ -125,16 +131,28 @@ function fixedStateFromSnapshot(snapshot: ReaderTabSnapshot | undefined): SavedR
   };
 }
 
-function statusFromSnapshot(snapshot: ReaderTabSnapshot | undefined): ReaderStatus | null {
+function statusFromSnapshot(
+  snapshot: ReaderTabSnapshot | undefined,
+  globalStyle: PageTurnStyle,
+  reducedMotion: boolean,
+): ReaderStatus | null {
   const state = fixedStateFromSnapshot(snapshot);
   if (state === null || snapshot?.pageCount === undefined || snapshot.pageCount <= 0) {
     return null;
   }
+  const res = deriveTabPageTurn({
+    globalStyle,
+    reducedMotion,
+    tabOverride: snapshot?.pageTurnOverride ?? null,
+    savedAnimation: state.pageTurnAnimation,
+  });
+  const effectiveStyle: PageTurnStyle = state.mode === 'paginated' ? res.effectiveStyle : 'none';
   return {
     type: 'status',
     mode: state.mode,
-    animating: state.mode === 'paginated' && state.pageTurnAnimation,
-    animationPreference: state.pageTurnAnimation,
+    animating: effectiveStyle !== 'none',
+    animationPreference: res.animationPreference,
+    pageTurnStyle: effectiveStyle,
     spreads: state.spreads,
     zoom: state.zoom,
     page: state.page,
@@ -405,34 +423,39 @@ export function ReaderView({
 }: ReaderViewProps): React.JSX.Element {
   const t = useT();
   const { openContextMenu } = useContextMenu();
+  const prefsView = usePreferences();
+  const globalTurnStyle: PageTurnStyle = prefsView?.preferences.pageTurnStyle ?? 'curl';
+  const [, setMotionTick] = useState(0);
+  const [tabTurnOverride, setTabTurnOverride] = useState<boolean | null>(
+    () => snapshot?.pageTurnOverride ?? null,
+  );
+  const liveTurnRef = useRef({ globalTurnStyle, tabTurnOverride });
+  liveTurnRef.current = { globalTurnStyle, tabTurnOverride };
   const kind = book.layout;
   const initialSnapshotRef = useRef<ReaderTabSnapshot | undefined>(snapshot);
   const hasOpenedLiveRef = useRef(false);
   const surface = useRef<HTMLDivElement>(null);
   const fixed = useRef<FixedReader | null>(null);
   const flow = useRef<FlowReader | null>(null);
-  // The person's motion preference, or the system's, applies to the book already open.
-  useEffect(
-    () =>
-      onMotionChange((reduced) => {
-        fixed.current?.setReducedMotion(reduced);
-        flow.current?.setReducedMotion(reduced);
-      }),
-    [],
-  );
   const locale = useLocale();
   useEffect(() => flow.current?.setLanguage(), [locale]);
   const [status, setStatus] = useState<ReaderStatus | null>(() =>
-    kind === 'fixed' ? statusFromSnapshot(snapshot) : null,
+    kind === 'fixed' ? statusFromSnapshot(snapshot, globalTurnStyle, isMotionReduced()) : null,
   );
   const [flowMode, setFlowMode] = useState<FlowMode>(() =>
     kind === 'flow' && snapshot?.layout === 'flow' && snapshot.mode !== undefined ? snapshot.mode : 'paginated',
   );
-  const [flowAnimated, setFlowAnimated] = useState<boolean>(() =>
-    kind === 'flow' && snapshot?.layout === 'flow' && snapshot.pageTurnAnimation !== undefined
-      ? snapshot.pageTurnAnimation
-      : true,
-  );
+  const [flowAnimated, setFlowAnimated] = useState<boolean>(() => {
+    if (kind === 'flow' && snapshot?.layout === 'flow' && snapshot.pageTurnAnimation !== undefined) {
+      return snapshot.pageTurnAnimation;
+    }
+    return deriveTabPageTurn({
+      globalStyle: globalTurnStyle,
+      reducedMotion: isMotionReduced(),
+      tabOverride: snapshot?.pageTurnOverride ?? null,
+      savedAnimation: null,
+    }).animationPreference;
+  });
   const [relocation, setRelocation] = useState<Relocation | null>(() =>
     kind === 'flow' && snapshot?.layout === 'flow' && snapshot.readerCfi != null
       ? {
@@ -600,8 +623,54 @@ export function ReaderView({
     style: style ?? lastFlowStateRef.current.style,
   };
 
+  // The person's motion preference, or the system's, applies to the book already open while keeping their choice.
+  useEffect(
+    () =>
+      onMotionChange((reduced) => {
+        setMotionTick((tick) => tick + 1);
+        const turn = liveTurnRef.current;
+        const savedAnim =
+          kind === 'fixed'
+            ? (fixed.current?.status()?.animationPreference ?? lastFixedReadingRef.current?.pageTurnAnimation ?? null)
+            : lastFlowStateRef.current.animated;
+        const res = deriveTabPageTurn({
+          globalStyle: turn.globalTurnStyle,
+          reducedMotion: reduced,
+          tabOverride: turn.tabTurnOverride,
+          savedAnimation: savedAnim,
+        });
+        fixed.current?.setReducedMotion(reduced);
+        fixed.current?.setPageTurnStyle(res.effectiveStyle, res.animationPreference);
+        flow.current?.setReducedMotion(reduced);
+        flow.current?.setPageTurnStyle(res.effectiveStyle, res.animationPreference);
+      }),
+    [kind],
+  );
+
+  // Changing `pageTurnStyle` in Preferences updates the open tab immediately and clears any per-tab `A` override.
+  const prevGlobalTurnStyleRef = useRef<PageTurnStyle>(globalTurnStyle);
+  useEffect(() => {
+    if (prevGlobalTurnStyleRef.current === globalTurnStyle) {
+      return;
+    }
+    prevGlobalTurnStyleRef.current = globalTurnStyle;
+    setTabTurnOverride(null);
+    const res = deriveTabPageTurn({
+      globalStyle: globalTurnStyle,
+      reducedMotion: isMotionReduced(),
+      tabOverride: null,
+      savedAnimation: null,
+    });
+    fixed.current?.setPageTurnStyle(res.effectiveStyle, res.animationPreference);
+    flow.current?.setPageTurnStyle(res.effectiveStyle, res.animationPreference);
+    if (kind === 'flow') {
+      setFlowAnimated(res.animationPreference);
+    }
+  }, [globalTurnStyle, kind]);
+
   const buildCurrentSnapshot = useCallback((): ReaderTabSnapshot | undefined => {
     const ui = liveUiRef.current;
+    const turn = liveTurnRef.current;
     const filter = annotFilterRef.current;
     const panelFields = {
       tocOpen: ui.tocOpen,
@@ -620,6 +689,7 @@ export function ReaderView({
       if (prior !== undefined) {
         return {
           ...prior,
+          ...(turn.tabTurnOverride !== null ? { pageTurnOverride: turn.tabTurnOverride } : {}),
           ...(kind === 'fixed' ? { tool: ui.tool, snap: ui.snap } : {}),
           ...panelFields,
         };
@@ -627,6 +697,7 @@ export function ReaderView({
       const anyPanelChanged =
         ui.tocOpen ||
         ui.panelOpen ||
+        turn.tabTurnOverride !== null ||
         filter.query !== '' ||
         filter.colors.length > 0 ||
         filter.kind !== 'all' ||
@@ -637,6 +708,7 @@ export function ReaderView({
       }
       return {
         layout: kind,
+        ...(turn.tabTurnOverride !== null ? { pageTurnOverride: turn.tabTurnOverride } : {}),
         ...(kind === 'fixed' ? { tool: ui.tool, snap: ui.snap } : {}),
         ...panelFields,
       };
@@ -649,10 +721,18 @@ export function ReaderView({
           ? { ...initialSnapshotRef.current, tool: ui.tool, snap: ui.snap, ...panelFields }
           : undefined;
       }
+      const turnRes = deriveTabPageTurn({
+        globalStyle: turn.globalTurnStyle,
+        reducedMotion: isMotionReduced(),
+        tabOverride: turn.tabTurnOverride,
+        savedAnimation: liveFixed.pageTurnAnimation,
+      });
       return {
         layout: 'fixed',
         mode: liveFixed.mode,
-        pageTurnAnimation: liveFixed.pageTurnAnimation,
+        pageTurnAnimation: turnRes.animationPreference,
+        pageTurnStyle: turnRes.effectiveStyle,
+        ...(turn.tabTurnOverride !== null ? { pageTurnOverride: turn.tabTurnOverride } : {}),
         page: liveFixed.page,
         pageCount: lastPageCountRef.current,
         u: liveFixed.u,
@@ -670,6 +750,13 @@ export function ReaderView({
 
     const liveFlow = lastFlowStateRef.current;
     const liveReader = flow.current;
+    const flowAnim = liveReader?.isAnimated ?? liveFlow.animated;
+    const turnRes = deriveTabPageTurn({
+      globalStyle: turn.globalTurnStyle,
+      reducedMotion: isMotionReduced(),
+      tabOverride: turn.tabTurnOverride,
+      savedAnimation: flowAnim,
+    });
     const readerCfi = liveReader?.relocation?.cfi ?? liveFlow.readerCfi;
     const section = liveReader?.relocation?.section ?? liveFlow.section;
     const progress =
@@ -682,7 +769,9 @@ export function ReaderView({
     return {
       layout: 'flow',
       mode: liveReader?.currentMode ?? liveFlow.mode,
-      pageTurnAnimation: liveReader?.isAnimated ?? liveFlow.animated,
+      pageTurnAnimation: turnRes.animationPreference,
+      pageTurnStyle: turnRes.effectiveStyle,
+      ...(turn.tabTurnOverride !== null ? { pageTurnOverride: turn.tabTurnOverride } : {}),
       readerCfi,
       section,
       progress,
@@ -879,6 +968,12 @@ export function ReaderView({
     const abort = new AbortController();
     closing.current = false;
     const snapAtOpen = initialSnapshotRef.current;
+    const openTurn = deriveTabPageTurn({
+      globalStyle: liveTurnRef.current.globalTurnStyle,
+      reducedMotion: isMotionReduced(),
+      tabOverride: snapAtOpen?.pageTurnOverride ?? liveTurnRef.current.tabTurnOverride,
+      savedAnimation: snapAtOpen?.pageTurnAnimation ?? null,
+    });
 
     if (kind === 'fixed') {
       const canvas = document.createElement('canvas');
@@ -891,6 +986,8 @@ export function ReaderView({
         document: book.path,
         documentId: book.documentId,
         ...(initialFixed !== null ? { initialState: initialFixed } : {}),
+        pageTurnStyle: openTurn.effectiveStyle,
+        animationPreference: openTurn.animationPreference,
         shortcuts: false,
         bench: null,
         signal: abort.signal,
@@ -1041,7 +1138,8 @@ export function ReaderView({
             readerCfi: snapAtOpen.readerCfi,
             progress: snapAtOpen.progress,
             mode: snapAtOpen.mode,
-            animated: snapAtOpen.pageTurnAnimation,
+            animated: openTurn.animationPreference,
+            pageTurnStyle: openTurn.effectiveStyle,
             style: snapAtOpen.style ?? style ?? DEFAULT_STYLE,
           }
         : undefined;
@@ -1049,7 +1147,12 @@ export function ReaderView({
     FlowReader.open(
       container,
       book.documentId,
-      { mode: 'paginated', animated: true, style: style ?? DEFAULT_STYLE },
+      {
+        mode: 'paginated',
+        animated: openTurn.animationPreference,
+        pageTurnStyle: openTurn.effectiveStyle,
+        style: style ?? DEFAULT_STYLE,
+      },
       {
         relocate: (nextReloc) => {
           if (cancelled) {
@@ -1357,11 +1460,18 @@ export function ReaderView({
 
   const changeAnimation = useCallback(
     (next: boolean) => {
+      setTabTurnOverride(next);
+      const res = deriveTabPageTurn({
+        globalStyle: liveTurnRef.current.globalTurnStyle,
+        reducedMotion: isMotionReduced(),
+        tabOverride: next,
+        savedAnimation: next,
+      });
       if (kind === 'fixed') {
-        fixed.current?.send({ type: 'set-animation', on: next });
+        fixed.current?.setPageTurnStyle(res.effectiveStyle, res.animationPreference);
       } else {
-        flow.current?.setAnimated(next);
-        setFlowAnimated(next);
+        flow.current?.setPageTurnStyle(res.effectiveStyle, res.animationPreference);
+        setFlowAnimated(res.animationPreference);
       }
     },
     [kind],

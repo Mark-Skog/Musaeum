@@ -21,7 +21,7 @@ import {
   TextField,
 } from 'react-aria-components';
 
-import { api, type CacheReport, type MotionChoice, type OcrModels, type ThemeChoice } from '../api';
+import { api, type CacheReport, type MotionChoice, type OcrModels, type PageTurnStyle, type ThemeChoice } from '../api';
 import { formatBytes, LOCALES, languageName, type Locale, tn, useT } from '../i18n';
 import { focusIsLost, useFocusReturn } from '../focus';
 import { ScrollFrame } from '../OverlayScrollbar';
@@ -162,6 +162,23 @@ export function PreferencesDialog({ onClose }: PreferencesDialogProps): React.JS
                 </Radio>
                 <Text slot="description" className="prefs-hint">
                   {t('prefs.motion.hint')}
+                </Text>
+              </RadioGroup>
+              <RadioGroup
+                className="prefs-choices"
+                value={preferences?.pageTurnStyle ?? 'curl'}
+                onChange={(pageTurnStyle) => void save({ pageTurnStyle: pageTurnStyle as PageTurnStyle })}
+                id="prefs-page-turn"
+              >
+                <Label className="field-label">{t('prefs.pageTurn.label')}</Label>
+                {(['curl', 'slide', 'none'] as const).map((turnStyle) => (
+                  <Radio key={turnStyle} value={turnStyle} className="prefs-choice" id={`prefs-page-turn-${turnStyle}`}>
+                    <span className="radio-dot" aria-hidden="true" />
+                    {t(`prefs.pageTurn.${turnStyle}`)}
+                  </Radio>
+                ))}
+                <Text slot="description" className="prefs-hint">
+                  {t('prefs.pageTurn.hint')}
                 </Text>
               </RadioGroup>
             </section>

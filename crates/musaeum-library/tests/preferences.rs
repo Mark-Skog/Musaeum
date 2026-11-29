@@ -5,9 +5,9 @@ mod common;
 use common::TempDir;
 use musaeum_i18n::{Locale, set_locale};
 use musaeum_library::{
-    COVER_DEFAULT_WIDTH, COVER_MAX_WIDTH, COVER_MIN_WIDTH, Error, Motion, PreferencesPatch,
-    PreferencesStore, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, Theme,
-    clamp_cover_width, clamp_sidebar_width,
+    COVER_DEFAULT_WIDTH, COVER_MAX_WIDTH, COVER_MIN_WIDTH, Error, Motion, PageTurnStyle,
+    PreferencesPatch, PreferencesStore, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH, Theme, clamp_cover_width, clamp_sidebar_width,
 };
 
 fn patch() -> PreferencesPatch {
@@ -23,6 +23,7 @@ fn nothing_chosen_is_every_default_and_writes_nothing() {
     assert_eq!(preferences.language, "pt-BR");
     assert_eq!(preferences.theme, Theme::System);
     assert_eq!(preferences.motion, Motion::System);
+    assert_eq!(preferences.page_turn_style, PageTurnStyle::Curl);
     assert_eq!(preferences.annotation_author, "");
     assert_eq!(preferences.ocr_languages, ["por", "eng"]);
     assert_eq!(preferences.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
@@ -43,6 +44,7 @@ fn what_is_chosen_is_kept_and_read_again_after_reopening() {
             language: Some("en".to_owned()),
             theme: Some("dark".to_owned()),
             motion: Some("reduce".to_owned()),
+            page_turn_style: Some("slide".to_owned()),
             annotation_author: Some("  Ana Leitora  ".to_owned()),
             ocr_languages: Some(vec!["eng".to_owned(), "por".to_owned(), "eng".to_owned()]),
             sidebar_width: Some(312),
@@ -54,6 +56,7 @@ fn what_is_chosen_is_kept_and_read_again_after_reopening() {
         .unwrap();
     assert_eq!(after.language, "en");
     assert_eq!(after.locale(), Locale::English);
+    assert_eq!(after.page_turn_style, PageTurnStyle::Slide);
     assert_eq!(after.annotation_author, "Ana Leitora", "trimmed");
     assert_eq!(after.ocr_languages, ["eng", "por"], "each once, in order");
     assert_eq!(after.sidebar_width, 312);
@@ -63,7 +66,11 @@ fn what_is_chosen_is_kept_and_read_again_after_reopening() {
 
     let again = PreferencesStore::open(&path).unwrap().load().unwrap();
     assert_eq!(again, after);
-    assert!(again.theme == Theme::Dark && again.motion == Motion::Reduce);
+    assert!(
+        again.theme == Theme::Dark
+            && again.motion == Motion::Reduce
+            && again.page_turn_style == PageTurnStyle::Slide
+    );
 
     // One preference changes; the others stay.
     let store = PreferencesStore::open(&path).unwrap();
@@ -331,4 +338,93 @@ fn cover_width_and_sidebar_counts_clamp_and_fallback() {
     let fallback = PreferencesStore::open(&path).unwrap().load().unwrap();
     assert_eq!(fallback.cover_width, COVER_DEFAULT_WIDTH);
     assert!(!fallback.show_sidebar_counts);
+}
+
+#[test]
+fn page_turn_style_persists_validates_and_migrates_legacy_databases_defaulting_to_curl() {
+    let dir = TempDir::new();
+    let legacy_path = dir.0.join("legacy-v1-preferences.db");
+    // Simulate a v1.0.0–v1.2.0 preferences.db that predates `pageTurnStyle`.
+    {
+        let connection = rusqlite::Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                r#"PRAGMA application_id = 0x4D555350;
+                   PRAGMA user_version = 1;
+                   CREATE TABLE preference (
+                       key TEXT PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
+                       value TEXT NOT NULL CHECK (json_valid(value) AND length(value) <= 4096),
+                       updated_at INTEGER NOT NULL
+                   ) STRICT, WITHOUT ROWID;
+                   INSERT INTO preference VALUES ('language', '"en"', 1700000000000);
+                   INSERT INTO preference VALUES ('theme', '"dark"', 1700000000000);"#,
+            )
+            .unwrap();
+    }
+
+    let store = PreferencesStore::open(&legacy_path).unwrap();
+    let migrated = store.load().unwrap();
+    assert_eq!(migrated.language, "en");
+    assert_eq!(migrated.theme, Theme::Dark);
+    assert_eq!(migrated.page_turn_style, PageTurnStyle::Curl);
+    assert!(store.chosen_at("pageTurnStyle").unwrap().is_none());
+
+    // Round-trip all three modes.
+    for (raw, expected) in [
+        ("slide", PageTurnStyle::Slide),
+        ("none", PageTurnStyle::None),
+        ("curl", PageTurnStyle::Curl),
+    ] {
+        let updated = store
+            .update(&PreferencesPatch {
+                page_turn_style: Some(raw.to_owned()),
+                ..patch()
+            })
+            .unwrap();
+        assert_eq!(updated.page_turn_style, expected);
+        let serialized = serde_json::to_value(&updated).unwrap();
+        assert_eq!(serialized["pageTurnStyle"], raw);
+    }
+
+    // Reject invalid values in both locales without altering saved preferences.
+    for invalid in ["flip", "CURL", "", "3d"] {
+        set_locale(Locale::English);
+        let err_en = store
+            .update(&PreferencesPatch {
+                page_turn_style: Some(invalid.to_owned()),
+                ..patch()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_en, Error::Refused(ref msg) if msg.contains("is not a page-turn style"))
+        );
+
+        set_locale(Locale::PtBr);
+        let err_pt = store
+            .update(&PreferencesPatch {
+                page_turn_style: Some(invalid.to_owned()),
+                ..patch()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_pt, Error::Refused(ref msg) if msg.contains("não é um modo de virada de página"))
+        );
+    }
+    assert_eq!(store.load().unwrap().page_turn_style, PageTurnStyle::Curl);
+    drop(store);
+
+    // Corrupted JSON value on disk safely falls back to `Curl`.
+    {
+        let connection = rusqlite::Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                r#"UPDATE preference SET value = '"origami"' WHERE key = 'pageTurnStyle';"#,
+            )
+            .unwrap();
+    }
+    let fallback = PreferencesStore::open(&legacy_path)
+        .unwrap()
+        .load()
+        .unwrap();
+    assert_eq!(fallback.page_turn_style, PageTurnStyle::Curl);
 }

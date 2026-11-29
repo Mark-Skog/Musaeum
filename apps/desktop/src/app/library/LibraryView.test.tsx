@@ -587,6 +587,7 @@ const mocks = vi.hoisted(() => {
     language: 'en',
     theme: 'light',
     motion: 'system',
+    pageTurnStyle: 'curl',
     annotationAuthor: '',
     ocrLanguages: ['por', 'eng'],
     sidebarWidth: 240,

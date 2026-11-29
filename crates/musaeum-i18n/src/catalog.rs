@@ -82,6 +82,10 @@ catalog! {
         pt: "{value} não é uma escolha de movimento",
         en: "{value} is not a choice of motion",
     }
+    PreferencePageTurnUnknown {
+        pt: "{value} não é um modo de virada de página",
+        en: "{value} is not a page-turn style",
+    }
     PreferenceAuthorTooLong {
         pt: "o nome do autor tem no máximo {max} caracteres",
         en: "the author's name is {max} characters at most",

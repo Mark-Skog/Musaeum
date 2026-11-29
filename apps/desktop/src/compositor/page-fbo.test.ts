@@ -1,0 +1,443 @@
+import { describe, expect, it } from 'vitest';
+
+import { Annotator } from './annotator';
+import { FramePlanner } from './frame-planner';
+import {
+  DEFAULT_PAGE_FBO_IDLE_MS,
+  MAX_PAGE_FBO_DIMENSION,
+  PageFboPool,
+  resolvePageFboDimensions,
+} from './page-fbo';
+import { Reader } from './reader';
+import { TileRenderer } from './renderer';
+import { TileCache } from './tile-cache';
+import { quantizeScale } from './tiles';
+
+interface MockGlAudit {
+  readonly gl: WebGL2RenderingContext;
+  readonly canvas: OffscreenCanvas;
+  readonly createdTextures: { id: number }[];
+  readonly deletedTextures: { id: number }[];
+  readonly createdFbos: { id: number }[];
+  readonly deletedFbos: { id: number }[];
+  readonly boundFboHistory: (unknown | null)[];
+  readonly viewportHistory: [number, number, number, number][];
+  readonly texStorage2DCalls: { levels: number; internalFormat: number; width: number; height: number }[];
+  setPixelColor(rgba: [number, number, number, number]): void;
+  liveTextureIds(): number[];
+  liveFboIds(): number[];
+}
+
+function createAuditedMockGl(options?: {
+  maxTextureSize?: number;
+  canvasWidth?: number;
+  canvasHeight?: number;
+}): MockGlAudit {
+  const maxTextureSize = options?.maxTextureSize ?? 8192;
+  const canvasWidth = options?.canvasWidth ?? 1280;
+  const canvasHeight = options?.canvasHeight ?? 800;
+  let nextHandle = 1;
+
+  const createdTextures: { id: number }[] = [];
+  const deletedTextures: { id: number }[] = [];
+  const createdFbos: { id: number }[] = [];
+  const deletedFbos: { id: number }[] = [];
+  const boundFboHistory: (unknown | null)[] = [];
+  const viewportHistory: [number, number, number, number][] = [];
+  const texStorage2DCalls: { levels: number; internalFormat: number; width: number; height: number }[] = [];
+
+  let currentViewport: [number, number, number, number] = [0, 0, canvasWidth, canvasHeight];
+  let currentBoundFbo: unknown | null = null;
+  let pixelRgba: [number, number, number, number] = [255, 255, 255, 255];
+
+  const gl = {
+    MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    VIEWPORT: 0x0ba2,
+    RENDERER: 0x1f01,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_2D_ARRAY: 0x8c1a,
+    RGBA: 0x1908,
+    RGBA8: 0x8058,
+    UNSIGNED_BYTE: 0x1401,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_MAX_LEVEL: 0x813d,
+    LINEAR: 0x2601,
+    LINEAR_MIPMAP_NEAREST: 0x2701,
+    CLAMP_TO_EDGE: 0x812f,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    ARRAY_BUFFER: 0x8892,
+    DYNAMIC_DRAW: 0x88e8,
+    FLOAT: 0x1406,
+    FRAMEBUFFER: 0x8d40,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    COLOR_BUFFER_BIT: 0x4000,
+    TRIANGLE_STRIP: 0x0005,
+    DEPTH_TEST: 0x0b71,
+    BLEND: 0x0be2,
+    getParameter: (param: number) => {
+      if (param === 0x88ff) return 256;
+      if (param === 0x0d33) return maxTextureSize;
+      if (param === 0x0ba2) return currentViewport;
+      return 'Mock WebGL2 GPU';
+    },
+    getExtension: (name: string) =>
+      name === 'WEBGL_lose_context' ? { loseContext: () => {} } : null,
+    createShader: () => ({ kind: 'shader', id: nextHandle++ }),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
+    deleteShader: () => {},
+    createProgram: () => ({ kind: 'program', id: nextHandle++ }),
+    attachShader: () => {},
+    detachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => '',
+    useProgram: () => {},
+    deleteProgram: () => {},
+    getUniformLocation: () => ({ kind: 'uniform', id: nextHandle++ }),
+    uniform1i: () => {},
+    uniform1f: () => {},
+    uniform2f: () => {},
+    uniform3fv: () => {},
+    createTexture: () => {
+      const tex = { id: nextHandle++ };
+      createdTextures.push(tex);
+      return tex;
+    },
+    activeTexture: () => {},
+    bindTexture: () => {},
+    texStorage3D: () => {},
+    texStorage2D: (_target: number, levels: number, internalFormat: number, width: number, height: number) => {
+      texStorage2DCalls.push({ levels, internalFormat, width, height });
+    },
+    texSubImage3D: () => {},
+    texParameteri: () => {},
+    generateMipmap: () => {},
+    pixelStorei: () => {},
+    deleteTexture: (t: { id: number }) => {
+      deletedTextures.push(t);
+    },
+    createBuffer: () => ({ kind: 'buffer', id: nextHandle++ }),
+    bindBuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    deleteBuffer: () => {},
+    createVertexArray: () => ({ kind: 'vao', id: nextHandle++ }),
+    bindVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribDivisor: () => {},
+    deleteVertexArray: () => {},
+    createFramebuffer: () => {
+      const fbo = { id: nextHandle++ };
+      createdFbos.push(fbo);
+      return fbo;
+    },
+    bindFramebuffer: (_target: number, fbo: unknown | null) => {
+      currentBoundFbo = fbo;
+      boundFboHistory.push(fbo);
+    },
+    framebufferTexture2D: () => {},
+    deleteFramebuffer: (fbo: { id: number }) => {
+      deletedFbos.push(fbo);
+    },
+    drawArraysInstanced: () => {},
+    readPixels: (
+      _x: number,
+      _y: number,
+      _w: number,
+      _h: number,
+      _fmt: number,
+      _type: number,
+      dst: Uint8Array,
+    ) => {
+      dst[0] = pixelRgba[0];
+      dst[1] = pixelRgba[1];
+      dst[2] = pixelRgba[2];
+      dst[3] = pixelRgba[3];
+    },
+    disable: () => {},
+    clearColor: () => {},
+    clear: () => {},
+    viewport: (x: number, y: number, w: number, h: number) => {
+      currentViewport = [x, y, w, h];
+      viewportHistory.push([x, y, w, h]);
+    },
+    get currentBoundFbo() {
+      return currentBoundFbo;
+    },
+  } as unknown as WebGL2RenderingContext;
+
+  const canvas = {
+    width: canvasWidth,
+    height: canvasHeight,
+    getContext: () => gl,
+    addEventListener: () => {},
+  } as unknown as OffscreenCanvas;
+
+  return {
+    gl,
+    canvas,
+    createdTextures,
+    deletedTextures,
+    createdFbos,
+    deletedFbos,
+    boundFboHistory,
+    viewportHistory,
+    texStorage2DCalls,
+    setPixelColor(rgba) {
+      pixelRgba = rgba;
+    },
+    liveTextureIds() {
+      const dead = new Set(deletedTextures.map((t) => t.id));
+      return createdTextures.filter((t) => !dead.has(t.id)).map((t) => t.id);
+    },
+    liveFboIds() {
+      const dead = new Set(deletedFbos.map((f) => f.id));
+      return createdFbos.filter((f) => !dead.has(f.id)).map((f) => f.id);
+    },
+  };
+}
+
+describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VRAM lifecycle', () => {
+  it('allocates 2 slots (single-page) and 4 slots (double-spread), frees 100% on releaseIdle() and destroy() with 0 WebGL2 leaks', () => {
+    const audit = createAuditedMockGl({ maxTextureSize: 8192 });
+    const pool = new PageFboPool(audit.gl);
+
+    expect(pool.activeSlotCount).toBe(0);
+    expect(pool.allocatedBytes).toBe(0);
+    expect(pool.maxTextureDimension).toBe(MAX_PAGE_FBO_DIMENSION);
+
+    // 1. Single-page mode: 2 slots (`curr`, `next`)
+    const curr = pool.renderPageToFbo(
+      'curr',
+      0,
+      { x: 100, y: 20, width: 600, height: 800 },
+      1.5,
+      () => {},
+      { nowMs: 1000, mainViewport: [0, 0, 1280, 800] },
+    );
+    const next = pool.renderPageToFbo(
+      'next',
+      1,
+      { x: 100, y: 20, width: 600, height: 800 },
+      1.5,
+      () => {},
+      { nowMs: 1000, mainViewport: [0, 0, 1280, 800] },
+    );
+
+    expect(curr.width).toBe(900);
+    expect(curr.height).toBe(1200);
+    expect(next.pageIndex).toBe(1);
+    expect(pool.activeSlotCount).toBe(2);
+    expect(pool.allocatedBytes).toBe(2 * 900 * 1200 * 4);
+    // Single mip level (levels === 1), RGBA8
+    expect(audit.texStorage2DCalls.every((c) => c.levels === 1)).toBe(true);
+    // Restored default framebuffer (null) and main viewport [0, 0, 1280, 800]
+    expect(audit.boundFboHistory.at(-1)).toBeNull();
+    expect(audit.viewportHistory.at(-1)).toEqual([0, 0, 1280, 800]);
+
+    // Same dimensions on re-render reuse the exact same WebGLTexture without reallocating
+    const texturesBeforeReuse = audit.createdTextures.length;
+    pool.renderPageToFbo(
+      'curr',
+      2,
+      { x: 100, y: 20, width: 600, height: 800 },
+      1.5,
+      () => {},
+      { nowMs: 1200, mainViewport: [0, 0, 1280, 800] },
+    );
+    expect(audit.createdTextures.length).toBe(texturesBeforeReuse);
+
+    // Before 2000ms timeout, nothing is released
+    expect(pool.releaseIdle(2500, DEFAULT_PAGE_FBO_IDLE_MS)).toBe(0);
+    expect(pool.activeSlotCount).toBe(2);
+
+    // After 2000ms idle, both slots are freed -> 0 bytes VRAM, 0 live GPU objects
+    expect(pool.releaseIdle(3200, DEFAULT_PAGE_FBO_IDLE_MS)).toBe(2);
+    expect(pool.activeSlotCount).toBe(0);
+    expect(pool.allocatedBytes).toBe(0);
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+
+    // 2. Double-spread mode: 4 slots (`currLeft`, `currRight`, `nextLeft`, `nextRight`)
+    for (const [slotId, page] of [
+      ['currLeft', 2],
+      ['currRight', 3],
+      ['nextLeft', 4],
+      ['nextRight', 5],
+    ] as const) {
+      pool.renderPageToFbo(
+        slotId,
+        page,
+        { x: 0, y: 0, width: 500, height: 700 },
+        2,
+        () => {},
+        { nowMs: 5000, mainViewport: [0, 0, 1920, 1080] },
+      );
+    }
+    expect(pool.activeSlotCount).toBe(4);
+    expect(audit.liveTextureIds()).toHaveLength(4);
+    expect(audit.liveFboIds()).toHaveLength(4);
+
+    // Switching back to single-page `curr` immediately releases partner right-side slots (1 & 3)
+    pool.renderPageToFbo(
+      'curr',
+      6,
+      { x: 0, y: 0, width: 500, height: 700 },
+      2,
+      () => {},
+      { nowMs: 5100, mainViewport: [0, 0, 1920, 1080] },
+    );
+    expect(pool.activeSlotCount).toBe(2);
+
+    // Deterministic destroy deletes 100% of remaining textures and framebuffers
+    pool.destroy();
+    pool.destroy(); // Idempotent
+    expect(pool.activeSlotCount).toBe(0);
+    expect(pool.allocatedBytes).toBe(0);
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
+
+  it('clamps 4K/HiDPI FBO dimensions to Math.min(MAX_TEXTURE_SIZE, 4096) preserving aspect ratio and extracts dark paperColor', () => {
+    expect(resolvePageFboDimensions({ x: 0, y: 0, width: 2400, height: 3200 }, 2, 4096)).toEqual({
+      width: 3072,
+      height: 4096,
+    });
+    expect(resolvePageFboDimensions({ x: 0, y: 0, width: 2400, height: 3200 }, 2, 2048)).toEqual({
+      width: 1536,
+      height: 2048,
+    });
+
+    const audit = createAuditedMockGl({ maxTextureSize: 16384 });
+    audit.setPixelColor([20, 22, 26, 255]); // Dark comic/slide page border
+    const pool = new PageFboPool(audit.gl);
+    const slot = pool.renderPageToFbo(
+      'curr',
+      0,
+      { x: 0, y: 0, width: 3000, height: 3000 },
+      2,
+      () => {},
+      { nowMs: 100 },
+    );
+    expect(slot.width).toBe(4096);
+    expect(slot.height).toBe(4096);
+    expect(slot.paperColor[0]).toBeCloseTo(20 / 255, 4);
+    expect(slot.paperColor[1]).toBeCloseTo(22 / 255, 4);
+    expect(slot.paperColor[2]).toBeCloseTo(26 / 255, 4);
+
+    pool.destroy();
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
+
+  it('captures single and double spreads with Annotator marks, skips unchanged frames, re-renders on mid-drag sharp tile arrival, and cleans up via TileRenderer.destroy()', () => {
+    const audit = createAuditedMockGl({ canvasWidth: 1400, canvasHeight: 900 });
+    const widths = new Float32Array([600, 600, 600, 600, 600, 600]);
+    const heights = new Float32Array([800, 800, 800, 800, 800, 800]);
+    const reader = new Reader(
+      { widths, heights, pageLayout: 'TwoPageRight', direction: 'L2R' },
+      {
+        devicePixelRatio: 1,
+        comfortableScale: 1.5,
+        prefersReducedMotion: false,
+        pageTurnStyle: 'curl',
+      },
+      null,
+    );
+    reader.resize(1400, 900);
+    // Move to spread 1 (pages 1 and 2 facing each other, with spread 2 = pages 3 and 4 next)
+    reader.goToPage(1);
+
+    const renderer = new TileRenderer(
+      audit.canvas,
+      64 * 1024 * 1024,
+      () => {},
+      () => {},
+    );
+    const cache = new TileCache(renderer.layers);
+    const planner = new FramePlanner(widths, heights, cache);
+    const annotator = new Annotator(widths, heights, () => {});
+
+    // Add highlight, underline, and note marks across pages 1 and 2
+    annotator.setMarks([
+      {
+        id: '0192f3a4-5b6c-7d8e-9f01-23456789abc1',
+        color: 'yellow',
+        kind: 'highlight',
+        note: true,
+        page: 1,
+        quads: [[0.1, 0.2, 0.5, 0.2, 0.5, 0.25, 0.1, 0.25]],
+      },
+      {
+        id: '0192f3a4-5b6c-7d8e-9f01-23456789abc2',
+        color: 'blue',
+        kind: 'underline',
+        note: false,
+        page: 2,
+        quads: [[0.15, 0.4, 0.7, 0.4, 0.7, 0.44, 0.15, 0.44]],
+      },
+    ]);
+
+    // Initial capture at start of drag from spread 1 (pages 1,2) -> spread 2 (pages 3,4)
+    const firstCapture = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 1, nowMs: 100 },
+      1,
+      2,
+    );
+    expect(firstCapture.doubleSpread).toBe(true);
+    expect(firstCapture.currLeft?.pageIndex).toBe(1);
+    expect(firstCapture.currRight?.pageIndex).toBe(2);
+    expect(firstCapture.nextLeft?.pageIndex).toBe(3);
+    expect(firstCapture.nextRight?.pageIndex).toBe(4);
+    expect(firstCapture.currLeft?.rerendered).toBe(true);
+    expect(firstCapture.nextRight?.rerendered).toBe(true);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(4);
+
+    // Next drag frame with no new tiles or annotations: 0 re-renders (cache hit)
+    const cachedCapture = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 116 },
+      1,
+      2,
+    );
+    expect(cachedCapture.currLeft?.rerendered).toBe(false);
+    expect(cachedCapture.currRight?.rerendered).toBe(false);
+    expect(cachedCapture.nextLeft?.rerendered).toBe(false);
+    expect(cachedCapture.nextRight?.rerendered).toBe(false);
+
+    // Mid-drag: a higher-resolution tile arrives in TileCache for page 3 (`nextLeft`)!
+    const sharpScale = quantizeScale(1.1);
+    cache.allocate(3, sharpScale, 0, 0, 3);
+
+    const updatedCapture = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 3, nowMs: 132 },
+      1,
+      2,
+    );
+    // Only `nextLeft` (page 3) re-rendered; the other 3 pages stayed cached!
+    expect(updatedCapture.nextLeft?.rerendered).toBe(true);
+    expect(updatedCapture.currLeft?.rerendered).toBe(false);
+    expect(updatedCapture.currRight?.rerendered).toBe(false);
+    expect(updatedCapture.nextRight?.rerendered).toBe(false);
+
+    // Tab suspension / close calls `renderer.destroy()`, deleting tileTexture + frameTexture + all 4 page FBOs
+    renderer.destroy();
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
+});

@@ -40,6 +40,8 @@ export class TileCache {
   private readonly layers = new Map<number, Map<number, number>>();
   /** The scales each page has tiles at, finest last. */
   private readonly scalesByPage = new Map<number, number[]>();
+  /** Monotonic revision per page, incremented whenever resident tiles for that page change. */
+  private readonly revisionsByPage = new Map<number, number>();
   private readonly layerPage: Int32Array;
   private readonly layerScale: Int32Array;
   private readonly layerTile: Int32Array;
@@ -69,6 +71,11 @@ export class TileCache {
   /** The scales a page has tiles at, coarsest first. Never modify the array. */
   scalesOf(page: number): readonly number[] {
     return this.scalesByPage.get(page) ?? NONE;
+  }
+
+  /** Monotonic counter of tile arrivals/evictions for `page` (used to invalidate cached page FBOs). */
+  pageRevision(page: number): number {
+    return this.revisionsByPage.get(page) ?? 0;
   }
 
   /** Marks a layer as used by this frame, which protects it from eviction. */
@@ -118,6 +125,7 @@ export class TileCache {
     this.layerScale[chosen] = scale;
     this.layerTile[chosen] = tileIndex(x, y);
     this.lastUsedFrame[chosen] = frame;
+    this.revisionsByPage.set(page, (this.revisionsByPage.get(page) ?? 0) + 1);
     this.resident++;
     return chosen;
   }
@@ -138,6 +146,7 @@ export class TileCache {
         }
       }
     }
+    this.revisionsByPage.set(page, (this.revisionsByPage.get(page) ?? 0) + 1);
     this.layerPage[layer] = EMPTY;
     this.resident--;
   }
@@ -146,6 +155,7 @@ export class TileCache {
   clear(): void {
     this.layers.clear();
     this.scalesByPage.clear();
+    this.revisionsByPage.clear();
     this.layerPage.fill(EMPTY);
     this.lastUsedFrame.fill(0);
     this.resident = 0;

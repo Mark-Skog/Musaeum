@@ -17,6 +17,7 @@ import { type DeliveryEvidence, type DeliveryPlan, planDelivery } from '../deliv
 import { mainThreadSeesHostWrites, probeSharedBuffer } from '../probe';
 import {
   type DeliveryPath,
+  type PageTurnStyle,
   PROBE_MAGIC,
   RING_MAGIC,
   type SavedReadingState,
@@ -84,6 +85,10 @@ export interface FixedReaderConfig {
   documentId?: number | null;
   /** Optional in-memory tab snapshot restored immediately before the first frame draws. */
   initialState?: SavedReadingState | null;
+  /** Effective page-turn style at open (`'none'` whenever reduced motion is active). */
+  pageTurnStyle?: PageTurnStyle;
+  /** User's own animation preference before reduced-motion override. */
+  animationPreference?: boolean;
   /** Whether the keys C and A switch the mode and the animation here, as in the page of Phase 2. */
   shortcuts: boolean;
   /** The benchmark's own extras, or null in the app. */
@@ -635,6 +640,10 @@ export class FixedReader {
       devicePixelRatio,
       comfortableScale: bench?.zoom ?? 1.5 * devicePixelRatio,
       prefersReducedMotion: isMotionReduced(),
+      ...(config.pageTurnStyle !== undefined
+        ? { pageTurnStyle: isMotionReduced() ? ('none' as const) : config.pageTurnStyle }
+        : {}),
+      ...(config.animationPreference !== undefined ? { animationPreference: config.animationPreference } : {}),
       screenWidth: Math.round(screen.width * devicePixelRatio),
       screenHeight: Math.round(screen.height * devicePixelRatio),
       tileBudgetBytes,
@@ -729,6 +738,16 @@ export class FixedReader {
   /** The person's motion preference changed: true holds every page turn still. */
   setReducedMotion(on: boolean): void {
     this.send({ type: 'set-reduced-motion', on });
+  }
+
+  /** Applies the effective `PageTurnStyle` (`'none'` when motion is reduced) while preserving user choice. */
+  setPageTurnStyle(pageTurnStyle: PageTurnStyle, animationPreference?: boolean): void {
+    const effective: PageTurnStyle = isMotionReduced() ? 'none' : pageTurnStyle;
+    this.send({
+      type: 'set-page-turn-style',
+      pageTurnStyle: effective,
+      ...(animationPreference !== undefined ? { animationPreference } : {}),
+    });
   }
 
   setTool(tool: Tool): void {
