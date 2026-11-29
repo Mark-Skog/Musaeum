@@ -249,9 +249,14 @@ void main() {
       }
     }
 
+    float spineGutter =
+      (uIsSpread != 0 && r > 1e-5)
+        ? (1.0 - 0.085 * radiusFade * exp(-abs(q.x) / 0.032))
+        : 1.0;
+
     // Unlifted flat front portion of the upper leaf (x < 0).
     if (x < 0.0 && uHasFrontTex != 0 && activeMask > 0.0) {
-      vec4 cFlat = compositeConjoint(leafRgb, leafCov, sampleFrontSheet(q), activeMask);
+      vec4 cFlat = compositeConjoint(leafRgb, leafCov, sampleFrontSheet(q) * spineGutter, activeMask);
       leafRgb = cFlat.rgb;
       leafCov = cFlat.a;
     }
@@ -262,7 +267,7 @@ void main() {
     float frontMask = (x >= 0.0 && r > 1e-6) ? (sheetFrontCov * cylEndMask) : 0.0;
     if (frontMask > 0.0) {
       vec3 nBot = normalize(vec3(-s * nScreen.x, -s * nScreen.y, max(cosTheta, 1e-3)));
-      vec3 litFront = shadePaper(sampleFrontSheet(pFront), nBot, 0.25 * s);
+      vec3 litFront = shadePaper(sampleFrontSheet(pFront), nBot, 0.25 * s) * mix(spineGutter, 1.0, s);
       vec4 c1 = compositeConjoint(leafRgb, leafCov, litFront, frontMask);
       leafRgb = c1.rgb;
       leafCov = c1.a;
@@ -287,10 +292,6 @@ void main() {
       vec4 c3 = compositeConjoint(leafRgb, leafCov, litBack, backMask);
       leafRgb = c3.rgb;
       leafCov = c3.a;
-    }
-
-    if (uIsSpread != 0 && leafCov > 0.0 && r > 1e-5) {
-      leafRgb *= (1.0 - 0.085 * radiusFade * exp(-abs(q.x) / 0.032));
     }
 
     // Translucent cast shadow from the upper leaf onto the lower leaf inside the book area.
@@ -345,6 +346,14 @@ void main() {
     }
   }
 
+  float spineGutter =
+    (uIsSpread != 0 && r > 1e-5)
+      ? (1.0 - 0.085 * radiusFade * exp(-abs(q.x) / 0.032))
+      : 1.0;
+  if (bookCov > 0.0 && spineGutter < 1.0) {
+    bookRgb *= spineGutter;
+  }
+
   // Layer 1 — Curved Front (0 <= x <= R):
   // Blended cleanly over Layer 0; wherever pFront exits [0, a] x [0, 1] (frontMask == 0),
   // Layer 0 remains 100% intact underneath.
@@ -353,7 +362,7 @@ void main() {
   float frontMask = (x >= 0.0 && r > 1e-6) ? (sheetFrontCov * cylEndMask) : 0.0;
   if (frontMask > 0.0) {
     vec3 nBot = normalize(vec3(-s * nScreen.x, -s * nScreen.y, max(cosTheta, 1e-3)));
-    vec3 litFront = shadePaper(sampleFrontSheet(pFront), nBot, 0.25 * s);
+    vec3 litFront = shadePaper(sampleFrontSheet(pFront), nBot, 0.25 * s) * mix(spineGutter, 1.0, s);
     vec4 c1 = compositeConjoint(bookRgb, bookCov, litFront, frontMask);
     bookRgb = c1.rgb;
     bookCov = c1.a;
@@ -388,10 +397,6 @@ void main() {
   // so zero folded corners escape into the dark margin and exit at t = 1 is seamless.
   if (uIsSpread == 0) {
     bookCov *= activeMask;
-  } else if (bookCov > 0.0 && r > 1e-5) {
-    // Subtle central spine gutter shading in double-spread mode, fading out cleanly as R -> 0.
-    float gutter = 1.0 - 0.085 * radiusFade * exp(-abs(q.x) / 0.032);
-    bookRgb *= gutter;
   }
 
   vec3 finalColor = mix(uBackdropColor, bookRgb, clamp(bookCov, 0.0, 1.0));
