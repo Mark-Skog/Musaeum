@@ -26,6 +26,7 @@ import {
   type Point2D,
   PROGRAMMATIC_CURL_DURATION_MS,
   shouldCommitCurl,
+  SINGLE_PAGE_EXIT_OVERSHOOT,
   windVariantForTurn,
 } from './curl-math';
 import { WheelClassifier, type WheelInput, type WheelSource } from './input';
@@ -196,6 +197,19 @@ const KEY_HOLD_BASE_RATE = 2.3;
 const KEY_HOLD_EXP_GROWTH = 0.95;
 const RAPID_TURN_WINDOW_MS = 1000;
 const RAPID_TURN_THRESHOLD = 3;
+/**
+ * How far the first frame of a motion that starts from rest may move it: one 60 Hz frame. The time
+ * that passed while nothing moved (the reader looking at a page, the frame loop parked) belongs to
+ * no animation, so a turn, a slide or a zoom started after it always begins at its beginning.
+ */
+const FIRST_FRAME_STEP_MS = 1000 / 60;
+/**
+ * The most one frame may move a running animation on: three 60 Hz frames, so a dropped frame or two
+ * still keep wall-clock time. A frame later than this is a stall (page buffers being allocated and
+ * captured again, a busy thread, a hidden window), not motion to catch up on: the animation carries
+ * on from where it was instead of leaping toward its end.
+ */
+const MAX_FRAME_STEP_MS = 50;
 
 interface ProgrammaticCurlState {
   kind: 'programmatic';
@@ -333,6 +347,11 @@ export class Reader {
   private readonly curlScratch = new PlacedPages(8);
   private lastNotchTurn = Number.NEGATIVE_INFINITY;
   private lastTime = Number.NaN;
+  /**
+   * Whether nothing was moving when the last frame ended (or the frame loop parked since): the
+   * next frame then starts whatever input set going, and must not hand it the time spent idle.
+   */
+  private clockAtRest = true;
 
   constructor(
     document: DocumentShape,
@@ -672,7 +691,9 @@ export class Reader {
     if (now !== undefined && Number.isFinite(now)) {
       return now;
     }
-    return Number.isNaN(this.lastTime) ? 0 : this.lastTime;
+    // Never the last frame's time: once the loop has parked, that is a moment from before the
+    // pause, and a turn or a key hold anchored there would start already seconds old.
+    return performance.now();
   }
 
   private goToScreen(
@@ -750,6 +771,9 @@ export class Reader {
         if (prevProgress < CURL_OVERLAY_PROMOTE_PROGRESS) {
           // Single rapid cut before 50%: finalize the earlier sheet cleanly instead of stacking early.
           this.progCurls.length = 0;
+        } else {
+          const prevRemainingMs = Math.max(0, prevLeaf.durationMs - prevLeaf.elapsedMs);
+          durationMs = Math.max(durationMs, Math.min(430, prevRemainingMs * 1.75));
         }
       }
 
@@ -842,11 +866,14 @@ export class Reader {
 
   private paginatedWheel(dx: number, dy: number, source: WheelSource, now: number): void {
     const range = this.panRange();
+    const hasPanOverflow = range.x > 0 || range.y > 0;
     if (Math.abs(dx) > Math.abs(dy)) {
       if (range.x > 0) {
         this.wheelRiffle = null;
         this.pan = { x: clamp(this.pan.x + dx, 0, range.x), y: this.pan.y };
         this.updatePaginatedLocator();
+      } else if (hasPanOverflow) {
+        this.wheelRiffle = null;
       } else {
         this.swipeBy(this.sign * dx, now);
       }
@@ -855,18 +882,34 @@ export class Reader {
     if (dy === 0) {
       return;
     }
-    // Inviolable invariant: when pan overflow exists (`range.y > 0 || range.x > 0`), wheel pans normally.
-    const canPanY = dy > 0 ? this.pan.y < range.y : this.pan.y > 0;
-    if (range.y > 0 && canPanY) {
+    // Inviolable invariant: when pan overflow exists (`range.y > 0 || range.x > 0`), wheel pans
+    // normally and never enters exponential wheel riffle.
+    if (hasPanOverflow) {
       this.wheelRiffle = null;
-      this.pan = { x: this.pan.x, y: clamp(this.pan.y + dy, 0, range.y) };
-      this.updatePaginatedLocator();
-      return;
-    }
-    if (range.x > 0 && dx !== 0) {
-      this.wheelRiffle = null;
-      this.pan = { x: clamp(this.pan.x + dx, 0, range.x), y: this.pan.y };
-      this.updatePaginatedLocator();
+      const canPanY = dy > 0 ? this.pan.y < range.y : this.pan.y > 0;
+      if (range.y > 0 && canPanY) {
+        this.pan = { x: this.pan.x, y: clamp(this.pan.y + dy, 0, range.y) };
+        this.updatePaginatedLocator();
+        return;
+      }
+      if (range.x > 0 && dx !== 0) {
+        this.pan = { x: clamp(this.pan.x + dx, 0, range.x), y: this.pan.y };
+        this.updatePaginatedLocator();
+        return;
+      }
+      if (source === 'mouse') {
+        if (now - this.lastNotchTurn >= NOTCH_TURN_INTERVAL_MS) {
+          this.lastNotchTurn = now;
+          this.goToScreen(this.screen + (dy > 0 ? 1 : -1), now);
+        }
+        return;
+      }
+      const swipe = this.continueSwipe(now);
+      swipe.travelled += dy;
+      if (!swipe.turned && Math.abs(swipe.travelled) > this.swipeLength()) {
+        swipe.turned = true;
+        this.goToScreen(swipe.start + (dy > 0 ? 1 : -1), now);
+      }
       return;
     }
 
@@ -1467,7 +1510,7 @@ export class Reader {
     const endX = committed
       ? c.isSpread
         ? -c.grab.x
-        : -Math.max(c.grab.x, 1.08 * c.aspect)
+        : -Math.max(c.grab.x, SINGLE_PAGE_EXIT_OVERSHOOT * c.aspect)
       : c.grab.x;
     const endY = c.grab.y;
 
@@ -1645,9 +1688,22 @@ export class Reader {
 
   // --- Motion ---
 
+  /**
+   * Tells the reader its frame loop is stopping: whatever time passes until the next `advance` is
+   * idle time, never a step of an animation. The compositor calls it when it parks the loop.
+   */
+  parkClock(): void {
+    this.clockAtRest = true;
+  }
+
   /** Moves everything forward to `now`. Returns whether anything is still moving. */
   advance(now: number): boolean {
-    const dt = Number.isNaN(this.lastTime) ? 0 : Math.max(0, now - this.lastTime);
+    // Wall-clock time since the last frame, for measurements; after a pause it is the whole pause.
+    const elapsed = Number.isNaN(this.lastTime) ? 0 : Math.max(0, now - this.lastTime);
+    // Time animations move by. A motion that starts from rest is anchored to this, its first drawn
+    // frame, and gets one nominal frame at most, so neither the idle stretch before the input nor a
+    // late first frame can swallow it; a running one is capped so a stall pauses it, not skips it.
+    const dt = Math.min(elapsed, this.clockAtRest ? FIRST_FRAME_STEP_MS : MAX_FRAME_STEP_MS);
     this.lastTime = now;
     this.endSwipe(now);
 
@@ -1668,7 +1724,7 @@ export class Reader {
           Math.abs(remaining) < 0.01 ? this.targetTopPt : this.topPt + remaining * blend;
         this.updateContinuousLocator();
       }
-      this.updateVelocity(dt);
+      this.updateVelocity(elapsed);
     } else {
       this.stepCurl(dt, now);
       this.stepKeyHold(now);
@@ -1677,7 +1733,9 @@ export class Reader {
         this.strip.step(dt);
       }
     }
-    return this.isMoving();
+    const moving = this.isMoving();
+    this.clockAtRest = !moving && !this.hasPendingRiffle();
+    return moving;
   }
 
   private stepKeyHold(now: number): void {
@@ -1790,9 +1848,16 @@ export class Reader {
           this.progCurls.splice(i, 1);
         }
       }
-      for (const leaf of this.progCurls) {
+      for (let i = 0; i < this.progCurls.length; i++) {
+        const leaf = this.progCurls[i];
+        let tNorm = leaf.durationMs > 0 ? leaf.elapsedMs / leaf.durationMs : 1;
+        if (i > 0) {
+          const upper = this.progCurls[i - 1];
+          const upperT = upper.durationMs > 0 ? upper.elapsedMs / upper.durationMs : 1;
+          tNorm = Math.min(tNorm, Math.max(0, upperT - 0.06));
+        }
         leaf.geometry = evaluateProgrammaticCurl(
-          leaf.elapsedMs / leaf.durationMs,
+          tNorm,
           leaf.aspect,
           leaf.isSpread,
           leaf.direction,
@@ -1811,9 +1876,8 @@ export class Reader {
       return;
     }
     if (c.kind === 'drag') {
-      const dtSmooth = now > c.lastSmoothAt ? now - c.lastSmoothAt : dt;
-      if (dtSmooth > 0) {
-        this.integrateDragSmoothTarget(c, dtSmooth, Math.max(now, c.lastSmoothAt));
+      if (now > c.lastSmoothAt) {
+        this.integrateDragSmoothTarget(c, now - c.lastSmoothAt, now);
       }
       return;
     }

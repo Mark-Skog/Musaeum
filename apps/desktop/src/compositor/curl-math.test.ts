@@ -56,66 +56,83 @@ describe('curl-math analytical page-curl geometry', () => {
   });
 
   it('never detaches S_top=(0,0) or S_bot=(0,1) and never invades [-a,0]x[0,1] across an exhaustive extreme cursor grid', () => {
-    const aspects = [0.65, 0.75, 1.15];
+    const aspects = [0.55, 0.75, 1.15];
+    const grabXFactors = [0.84, 1.0];
     const grabYs = [0.02, 0.18, 0.5, 0.78, 0.98];
-    const pointerXs = [-3.0, -1.2, -0.75, -0.35, -0.02, 0.0, 0.15, 0.5, 0.74, 1.5];
+    const pointerXs = [-3.0, -1.5, -0.75, -0.35, -0.02, 0.0, 0.15, 0.5, 0.74, 1.5];
     const pointerYs = [-2.5, -0.8, -0.1, 0.0, 0.25, 0.5, 0.85, 1.0, 1.15, 2.5];
 
     for (const aspect of aspects) {
       const sTop = { x: 0, y: 0 };
       const sBot = { x: 0, y: 1 };
-      const oppTopLeft = { x: -aspect, y: 0 };
-      const oppBotLeft = { x: -aspect, y: 1 };
+      const oppCorners = [
+        { x: 0, y: 0 },
+        { x: 0, y: 1 },
+        { x: -aspect, y: 0 },
+        { x: -aspect, y: 1 },
+      ];
 
-      for (const gy of grabYs) {
-        const grab = { x: aspect, y: gy };
-        const rTop = Math.hypot(grab.x, grab.y);
-        const rBot = Math.hypot(grab.x, grab.y - 1);
+      for (const gxFactor of grabXFactors) {
+        for (const gy of grabYs) {
+          const grab = { x: aspect * gxFactor, y: gy };
+          const rTop = Math.hypot(grab.x, grab.y);
+          const rBot = Math.hypot(grab.x, grab.y - 1);
 
-        for (const px of pointerXs) {
-          for (const py of pointerYs) {
-            const geom = computeCurlGeometry(
-              grab,
-              { x: px, y: py },
-              aspect,
-              true,
-              'forward',
-              false,
-              1.18,
-            );
+          for (const px of pointerXs) {
+            for (const py of pointerYs) {
+              const geom = computeCurlGeometry(
+                grab,
+                { x: px, y: py },
+                aspect,
+                true,
+                'forward',
+                false,
+                1.18,
+              );
 
-            // Both circular tethers hold
-            expect(Math.hypot(geom.target.x, geom.target.y)).toBeLessThanOrEqual(rTop + 1e-6);
-            expect(Math.hypot(geom.target.x, geom.target.y - 1)).toBeLessThanOrEqual(rBot + 1e-6);
-            expect(geom.normalN.x).toBeGreaterThanOrEqual(0);
+              // Both circular tethers hold
+              expect(Math.hypot(geom.target.x, geom.target.y)).toBeLessThanOrEqual(rTop + 1e-6);
+              expect(Math.hypot(geom.target.x, geom.target.y - 1)).toBeLessThanOrEqual(rBot + 1e-6);
+              expect(geom.normalN.x).toBeGreaterThanOrEqual(0);
 
-            // Inviolable spine lock: x(S_top) <= 1e-6 and x(S_bot) <= 1e-6
-            expect(signedCurlDistance(sTop, geom)).toBeLessThanOrEqual(1e-6);
-            expect(signedCurlDistance(sBot, geom)).toBeLessThanOrEqual(1e-6);
+              // Inviolable spine lock: dot(S_top - originC, normalN) <= 1e-6 and dot(S_bot - originC, normalN) <= 1e-6
+              expect(signedCurlDistance(sTop, geom)).toBeLessThanOrEqual(1e-6);
+              expect(signedCurlDistance(sBot, geom)).toBeLessThanOrEqual(1e-6);
 
-            // All 4 corners of the static opposite page `[-a, 0] x [0, 1]` stay strictly in `x <= 0`
-            expect(signedCurlDistance(oppTopLeft, geom)).toBeLessThanOrEqual(1e-6);
-            expect(signedCurlDistance(oppBotLeft, geom)).toBeLessThanOrEqual(1e-6);
+              // All 4 corners of the static opposite page `[-a, 0] x [0, 1]` stay strictly in `x <= 1e-6`
+              for (const corner of oppCorners) {
+                expect(signedCurlDistance(corner, geom)).toBeLessThanOrEqual(1e-6);
+              }
+            }
           }
-        }
 
-        // Exact flat landing at `(-a, grab.y)` in double-spread mode
-        const spreadLanding = constrainCurlTarget(grab, { x: -aspect, y: grab.y }, aspect, true);
-        expect(spreadLanding.x).toBeCloseTo(-aspect, 7);
-        expect(spreadLanding.y).toBeCloseTo(grab.y, 7);
+          // Exact flat landing at `(-grab.x, grab.y)` in double-spread mode
+          const spreadLanding = constrainCurlTarget(grab, { x: -grab.x, y: grab.y }, aspect, true);
+          expect(spreadLanding.x).toBeCloseTo(-grab.x, 7);
+          expect(spreadLanding.y).toBeCloseTo(grab.y, 7);
+        }
       }
 
-      // Single-page mode: spine stays locked while `target.x >= 0`, and fold exits past `x < 0` at commit
-      const singleGrab = { x: aspect, y: 0.12 };
+      // Single-page mode: spine stays locked while `target.x >= 0`, and fold exits completely past `x < 0` at `t = 1`
+      const singleGrab = { x: aspect, y: 0.08 };
       for (const py of [-1.5, 0.0, 0.5, 1.0, 2.2]) {
         const midPull = computeCurlGeometry(singleGrab, { x: 0.25 * aspect, y: py }, aspect, false);
         expect(signedCurlDistance(sTop, midPull)).toBeLessThanOrEqual(1e-6);
         expect(signedCurlDistance(sBot, midPull)).toBeLessThanOrEqual(1e-6);
       }
-      const singleExit = computeCurlGeometry(singleGrab, { x: -1.15 * aspect, y: 1.8 }, aspect, false);
+      const singleExit = computeCurlGeometry(singleGrab, { x: -1.3 * aspect, y: 1.8 }, aspect, false);
       expect(singleExit.originC.x).toBeLessThan(0);
       expect(singleExit.progress).toBe(1);
       expect(singleExit.radiusR).toBe(0);
+      // Every corner of the active single page `[0, a] x [0, 1]` lies strictly in `x > R` at `t = 1` (100% revealed)
+      for (const corner of [
+        { x: 0, y: 0 },
+        { x: 0, y: 1 },
+        { x: aspect, y: 0 },
+        { x: aspect, y: 1 },
+      ]) {
+        expect(signedCurlDistance(corner, singleExit)).toBeGreaterThan(singleExit.radiusR);
+      }
     }
   });
 

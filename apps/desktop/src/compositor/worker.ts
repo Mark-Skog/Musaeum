@@ -132,6 +132,7 @@ class Compositor {
   private readonly around = new PlacedPages(64);
   private readonly wanted = new TileList(2048);
   private readonly neighbours = new TileList(2048);
+  private readonly overlayPreservePages = new Set<number>();
   private readonly annotator: Annotator;
 
   private viewWidth: number;
@@ -495,10 +496,13 @@ class Compositor {
     this.rafId = 0;
     this.frameScheduled = false;
     if (this.destroyed || this.contextLost) {
+      // The loop stops here until something wakes it: the wait is not animation time.
+      this.parkClock();
       return;
     }
     const workStarted = performance.now();
     this.frameNumber++;
+    // The first frame after the loop parked has no interval: the pause was not a frame.
     const frameInterval = this.lastFrameTime > 0 ? now - this.lastFrameTime : 0;
     this.lastFrameTime = now;
 
@@ -532,18 +536,47 @@ class Compositor {
       if (baseCurl.fromScreen !== baseCurl.toScreen) {
         this.reader.placeScreenAt(baseCurl.fromScreen, this.current);
       }
-      if (
-        overlayCurl !== null &&
-        overlayCurl.fromScreen !== baseCurl.toScreen &&
-        overlayCurl.fromScreen !== baseCurl.fromScreen
-      ) {
-        this.reader.placeScreenAt(overlayCurl.fromScreen, this.current);
+      if (overlayCurl !== null) {
+        if (
+          overlayCurl.toScreen !== baseCurl.toScreen &&
+          overlayCurl.toScreen !== baseCurl.fromScreen
+        ) {
+          this.reader.placeScreenAt(overlayCurl.toScreen, this.current);
+        }
+        if (
+          overlayCurl.fromScreen !== baseCurl.toScreen &&
+          overlayCurl.fromScreen !== baseCurl.fromScreen &&
+          overlayCurl.fromScreen !== overlayCurl.toScreen
+        ) {
+          this.reader.placeScreenAt(overlayCurl.fromScreen, this.current);
+        }
       }
       // Keep LRU touches, missing-placeholder tracking and counters fresh without emitting quads.
       this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, NOOP_QUAD_SINK);
       this.annotator.want(this.current, now);
 
-      const baseFbos = this.captureSpreadFbos(baseCurl.fromScreen, baseCurl.toScreen, now, false);
+      let preservePages: ReadonlySet<number> | undefined;
+      if (overlayCurl !== null) {
+        this.overlayPreservePages.clear();
+        const rows = this.reader.spreadRows;
+        for (const scr of [overlayCurl.fromScreen, overlayCurl.toScreen]) {
+          const row = rows[scr];
+          if (row !== undefined) {
+            for (const p of row.pages) {
+              this.overlayPreservePages.add(p);
+            }
+          }
+        }
+        preservePages = this.overlayPreservePages;
+      }
+
+      const baseFbos = this.captureSpreadFbos(
+        baseCurl.fromScreen,
+        baseCurl.toScreen,
+        now,
+        false,
+        preservePages,
+      );
       const overlayFbos =
         overlayCurl !== null
           ? this.captureSpreadFbos(overlayCurl.fromScreen, overlayCurl.toScreen, now, true)
@@ -589,9 +622,20 @@ class Compositor {
       this.frameScheduled = true;
       this.rafId = scope.requestAnimationFrame(this.onFrame);
     } else {
+      this.parkClock();
       this.delivery.notifyOnArrival(() => this.wake());
     }
   };
+
+  /**
+   * The frame loop is parking: neither the reader's animations nor the frame statistics may take
+   * the coming pause for a step. Whatever wakes the loop (a key, the wheel, a tile) then starts
+   * from a clean clock, and a page turn begun after a long look at a page animates from its start.
+   */
+  private parkClock(): void {
+    this.lastFrameTime = 0;
+    this.reader.parkClock();
+  }
 
   /** Drives the reader from a benchmark scenario. Returns false when the scenario has finished. */
   private playScenario(now: number): boolean {
@@ -809,6 +853,7 @@ class Compositor {
     nextSpreadIndex?: number | null,
     nowMs = performance.now(),
     overlay = false,
+    preservePages?: ReadonlySet<number>,
   ): CapturedSpreadFbos {
     const captured = this.renderer.captureSpreadFbos(
       {
@@ -823,7 +868,7 @@ class Compositor {
       },
       currSpreadIndex,
       nextSpreadIndex,
-      { overlay },
+      { overlay, preservePages },
     );
     this.schedulePageFboIdleRelease();
     return captured;
@@ -838,7 +883,7 @@ class Compositor {
       if (this.destroyed || this.contextLost) {
         return;
       }
-      if (!this.reader.isMoving()) {
+      if (!this.reader.isMoving() && this.reader.activeCurls.length === 0) {
         this.renderer.releaseIdlePageFbos(performance.now());
       }
       if (this.renderer.pageFboPool.activeSlotCount > 0) {

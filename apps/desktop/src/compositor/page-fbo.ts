@@ -76,6 +76,8 @@ export interface RenderPageToFboOptions {
   readonly initialPaperColor?: readonly [number, number, number];
   /** When true and `(pageIndex, width, height, revisionKey)` match, skips GPU re-rendering. */
   readonly skipIfCurrent?: boolean;
+  /** Resident page indices needed by an accompanying overlay leaf (evacuated to overlay slots instead of overwritten). */
+  readonly preservePages?: ReadonlySet<number>;
 }
 
 /** Maps logical single/spread/overlay slot names onto at most 6 physical pool indices `[0..5]`. */
@@ -303,19 +305,75 @@ export class PageFboPool {
     const revisionKey = options?.revisionKey ?? `${pageIndex}`;
     const { width, height } = resolvePageFboDimensions(pageRectCss, dpr, this.maxDimension);
     const index = physicalSlotIndex(slot);
-    const existing = this.slots[index];
+    let existing = this.slots[index];
 
+    if (options?.skipIfCurrent === true) {
+      if (
+        existing !== null &&
+        existing.slot === slot &&
+        existing.pageIndex === pageIndex &&
+        existing.width === width &&
+        existing.height === height &&
+        existing.revisionKey === revisionKey
+      ) {
+        existing.lastUsedAt = nowMs;
+        return existing;
+      }
+
+      // Reuse any other physical slot `0..5` that already holds the exact rendered page in O(1)
+      // without issuing GPU draw calls (e.g. `next` -> `curr` across consecutive riffle turns).
+      for (let otherIdx = 0; otherIdx < MAX_PAGE_FBO_SLOTS; otherIdx++) {
+        if (otherIdx === index) {
+          continue;
+        }
+        const other = this.slots[otherIdx];
+        if (
+          other !== null &&
+          other.pageIndex === pageIndex &&
+          other.width === width &&
+          other.height === height &&
+          other.revisionKey === revisionKey
+        ) {
+          const prevOtherSlot = other.slot;
+          this.slots[index] = other;
+          this.slots[otherIdx] = existing;
+          other.slot = slot;
+          other.lastUsedAt = nowMs;
+          if (existing !== null) {
+            existing.slot = prevOtherSlot;
+          }
+          return other;
+        }
+      }
+    }
+
+    // Before overwriting a base slot whose resident page is still needed by `overlayCurl`,
+    // evacuate it into an available `overlay0` / `overlay1` slot so Pass 2 reuses it for free.
+    const preserve = options?.preservePages;
+    existing = this.slots[index];
     if (
-      options?.skipIfCurrent === true &&
+      index < 4 &&
       existing !== null &&
-      existing.slot === slot &&
-      existing.pageIndex === pageIndex &&
-      existing.width === width &&
-      existing.height === height &&
-      existing.revisionKey === revisionKey
+      existing.pageIndex !== pageIndex &&
+      preserve !== undefined &&
+      preserve.has(existing.pageIndex)
     ) {
-      existing.lastUsedAt = nowMs;
-      return existing;
+      for (const ovIdx of [4, 5] as const) {
+        const ovSlotId: PageFboSlotId = ovIdx === 4 ? 'overlay0' : 'overlay1';
+        const ovEntry = this.slots[ovIdx];
+        if (ovEntry === null) {
+          existing.slot = ovSlotId;
+          this.slots[ovIdx] = existing;
+          this.slots[index] = null;
+          break;
+        }
+        if (!preserve.has(ovEntry.pageIndex) && ovEntry.pageIndex !== pageIndex) {
+          existing.slot = ovSlotId;
+          this.slots[ovIdx] = existing;
+          this.slots[index] = ovEntry;
+          break;
+        }
+      }
     }
 
     const { gl } = this;
@@ -556,11 +614,12 @@ export function captureSpreadFbos(
   deps: SpreadFboCaptureDeps,
   currSpreadIndex: number,
   nextSpreadIndex?: number | null,
-  options?: { overlay?: boolean },
+  options?: { overlay?: boolean; preservePages?: ReadonlySet<number> },
 ): CapturedSpreadFbos {
   const { reader, widths, heights, cache, planner, annotator, renderer, frameNumber } = deps;
   const nowMs = deps.nowMs ?? (typeof performance !== 'undefined' ? performance.now() : 0);
   const overlayMode = options?.overlay === true;
+  const preservePages = options?.preservePages;
   const rows = reader.spreadRows;
   const validNext =
     nextSpreadIndex !== undefined &&
@@ -660,10 +719,11 @@ export function captureSpreadFbos(
         const tileScale = unclamped
           ? scale
           : Math.min(fboW / Math.max(1, widths[pageIndex]), fboH / Math.max(1, heights[pageIndex]));
-        planner.renderPageLocal(frameNumber, pageIndex, fboW, fboH, sink, tileScale);
+        const stats = planner.renderPageLocal(frameNumber, pageIndex, fboW, fboH, sink, tileScale);
         annotator.drawPageLocal(sink, pageIndex, fboW, fboH);
+        return stats.exact > 0 || stats.fallback > 0;
       },
-      { revisionKey, nowMs, skipIfCurrent: true },
+      { revisionKey, nowMs, skipIfCurrent: true, preservePages },
     );
     return {
       slot,

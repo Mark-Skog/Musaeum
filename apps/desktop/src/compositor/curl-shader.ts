@@ -198,15 +198,24 @@ void main() {
     cylShadow = 0.28 * radiusFade * axialMask * exp(-max(x - r, 0.0) / penumbra);
   }
 
-  // Shifted folded-flap SDF for soft cast shadow onto lower surfaces (x <= R).
+  // Shifted folded-flap 3D silhouette SDF for C1-continuous cast shadow onto lower surfaces.
   float flapOcclusion = 0.0;
   if (r > 1e-5) {
     vec2 shadowShift = vec2(uMirrorX != 0 ? -0.32 : 0.32, 0.42) * (0.42 * r);
     vec2 qShadow = q - shadowShift;
     float xShadow = dot(qShadow - uOriginC, uNormalN);
-    vec2 pBackShadow = qShadow + (PI * r - 2.0 * xShadow) * uNormalN;
-    float dBackShadow = sdBoxSheet(pBackShadow, uAspectA);
-    flapOcclusion = 0.24 * radiusFade * exp(-max(dBackShadow, 0.0) / max(1e-4, 0.72 * r));
+    vec2 pBackShadow;
+    if (xShadow <= 0.0) {
+      pBackShadow = qShadow + (PI * r - 2.0 * xShadow) * uNormalN;
+    } else {
+      float xClamped = min(xShadow, r);
+      float alphaShadow = PI - asin(clamp(xClamped / r, 0.0, 1.0));
+      pBackShadow = qShadow + (alphaShadow * r - xClamped) * uNormalN;
+    }
+    float dSheetShadow = max(sdBoxSheet(pBackShadow, uAspectA), 0.0);
+    float dCrestShadow = max(xShadow - r, 0.0);
+    float dBackShadow = length(vec2(dSheetShadow, dCrestShadow));
+    flapOcclusion = 0.24 * radiusFade * exp(-dBackShadow / max(1e-4, 0.72 * r));
   }
 
   vec4 oppSample = (uIsSpread != 0)
@@ -223,12 +232,21 @@ void main() {
     vec3 leafRgb = uBackdropColor;
     float leafCov = 0.0;
 
-    // In double-spread mode, keep the upper turn's static opposite page visible until its own
-    // backface lands over [-a, 0] x [0, 1], preventing the newer turn's opposite page from flashing.
+    // In double-spread mode, keep the upper turn's opposite side visible until its own backface
+    // lands over [-a, 0] x [0, 1] (including solo covers where the opposite side is backdrop),
+    // preventing the newer turn's opposite page from flashing early underneath.
     if (oppMask > 0.0) {
       vec4 c0 = compositeConjoint(leafRgb, leafCov, oppSample.rgb, oppMask);
       leafRgb = c0.rgb;
       leafCov = c0.a;
+    } else if (uIsSpread != 0 && uHasStaticOppositeTex == 0) {
+      float dOppEmpty = sdBoxSheet(vec2(q.x + uAspectA, q.y), uAspectA);
+      float oppEmptyMask = 1.0 - smoothstep(-0.65 * aaActive, 0.65 * aaActive, dOppEmpty);
+      if (oppEmptyMask > 0.0) {
+        vec4 cEmpty = compositeConjoint(leafRgb, leafCov, uBackdropColor, oppEmptyMask);
+        leafRgb = cEmpty.rgb;
+        leafCov = cEmpty.a;
+      }
     }
 
     // Unlifted flat front portion of the upper leaf (x < 0).
@@ -649,11 +667,12 @@ export class CurlShaderPipeline {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
-
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
-
-    if (overlayOnly) {
-      gl.disable(gl.BLEND);
+    try {
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
+    } finally {
+      if (overlayOnly) {
+        gl.disable(gl.BLEND);
+      }
     }
 
     // Unbind page FBO textures from units 2..5 so future offscreen renders into those FBOs never

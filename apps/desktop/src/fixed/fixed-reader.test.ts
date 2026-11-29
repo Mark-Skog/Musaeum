@@ -704,6 +704,35 @@ describe('FixedReader session lifecycle and shared-buffer serialization', () => 
       { type: 'turn-hold-stop' },
     ]);
 
+    // Modifier chord (e.g. Ctrl+, opening Preferences) or outside-canvas click also forces turn-hold-stop
+    sentMessages.length = 0;
+    windowHandlers.get('keydown')?.({
+      key: 'PageDown',
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('keydown')?.({
+      key: ',',
+      repeat: false,
+      ctrlKey: true,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: true,
+      target: null,
+      preventDefault: () => {},
+    });
+    expect(sentMessages).toEqual([
+      { type: 'turn-hold-start', step: 1 },
+      { type: 'turn-hold-stop' },
+    ]);
+
     await reader.close();
   });
 });

@@ -547,24 +547,138 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
     expect(renderer.pageFboPool.activeSlotCount).toBe(0);
     expect(renderer.pageFboPool.allocatedBytes).toBe(0);
 
-    // Re-populate all 6 slots and verify TileRenderer.destroy() leaves 0 leaked WebGL2 objects
-    renderer.captureSpreadFbos(
-      { reader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 3000 },
-      2,
-      3,
-      { overlay: false },
-    );
+    // Re-populate via base -> overlay riffle promotion: Spread 1->2 first, then promote to overlay
+    // while Spread 2->3 becomes base with `preservePages: {1, 2, 3, 4}` -> pages 1..4 are 100% reused!
     renderer.captureSpreadFbos(
       { reader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 3000 },
       1,
       2,
+      { overlay: false },
+    );
+    const promotedBase = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 3, nowMs: 3016 },
+      2,
+      3,
+      { overlay: false, preservePages: new Set([1, 2, 3, 4]) },
+    );
+    expect(promotedBase.currLeft?.rerendered).toBe(false);
+    expect(promotedBase.currRight?.rerendered).toBe(false);
+    expect(promotedBase.nextLeft?.rerendered).toBe(true);
+    expect(promotedBase.nextRight?.rerendered).toBe(true);
+
+    const promotedOverlay = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 3, nowMs: 3016 },
+      1,
+      2,
       { overlay: true },
     );
+    expect(promotedOverlay.currLeft?.rerendered).toBe(false);
+    expect(promotedOverlay.currRight?.rerendered).toBe(false);
+    expect(promotedOverlay.nextLeft?.rerendered).toBe(false);
+    expect(promotedOverlay.nextRight?.rerendered).toBe(false);
     expect(renderer.pageFboPool.activeSlotCount).toBe(6);
 
     renderer.destroy();
     expect(renderer.pageFboPool.activeSlotCount).toBe(0);
     expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
+
+  it('animates the first curl after the idle timer freed the page buffers from its start, through a late reallocating frame, then frees them again with 0 leaks', () => {
+    const audit = createAuditedMockGl({ canvasWidth: 1000, canvasHeight: 800 });
+    const widths = new Float32Array(6).fill(600);
+    const heights = new Float32Array(6).fill(800);
+    const reader = new Reader(
+      { widths, heights, pageLayout: null, direction: 'L2R' },
+      { devicePixelRatio: 1, comfortableScale: 1.5, prefersReducedMotion: false, pageTurnStyle: 'curl' },
+      null,
+    );
+    reader.resize(1000, 800);
+    reader.goToPage(2);
+    const renderer = new TileRenderer(audit.canvas, 64 * 1024 * 1024, () => {}, () => {});
+    const cache = new TileCache(renderer.layers);
+    const planner = new FramePlanner(widths, heights, cache);
+    const annotator = new Annotator(widths, heights, () => {});
+    let frameNumber = 0;
+    let lastPageFboUse = 0;
+
+    /** One compositor frame, as `worker.ts` draws it: advance, capture and draw the leaf, and
+     * free the page buffers once nothing moves and they have sat unused for 2 seconds. */
+    const frame = (now: number): { moving: boolean; rerendered: boolean } => {
+      frameNumber++;
+      const moving = reader.advance(now);
+      let rerendered = false;
+      const curl = reader.activeCurl;
+      if (curl !== null) {
+        const fbos = renderer.captureSpreadFbos(
+          { reader, widths, heights, cache, planner, annotator, frameNumber, nowMs: now },
+          curl.fromScreen,
+          curl.toScreen,
+        );
+        rerendered = fbos.curr?.rerendered === true || fbos.next?.rerendered === true;
+        renderer.renderCurlFrame(fbos, curl.geometry);
+        lastPageFboUse = now;
+      }
+      if (!moving && renderer.pageFboPool.activeSlotCount > 0) {
+        renderer.releaseIdlePageFbos(now);
+      }
+      return { moving, rerendered };
+    };
+
+    let now = 1000;
+    frame(now);
+    for (const step of [1, -1] as const) {
+      const from = reader.currentScreen;
+      // The worker keeps drawing for 400 ms after the last motion, then parks; the 2-second idle
+      // timer (`DEFAULT_PAGE_FBO_IDLE_MS + 16`) then frees every page buffer.
+      for (const until = now + 400; now < until; ) {
+        frame((now += 16));
+      }
+      reader.parkClock();
+      if (renderer.pageFboPool.activeSlotCount > 0) {
+        expect(renderer.releaseIdlePageFbos(lastPageFboUse + DEFAULT_PAGE_FBO_IDLE_MS + 16)).toBeGreaterThan(0);
+      }
+      expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+      expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+
+      // 3 seconds after the last frame the reader turns the page.
+      const inputAt = now + 3000;
+      reader.key(step > 0 ? 'ArrowRight' : 'ArrowLeft', false, false, inputAt);
+      expect(reader.currentScreen).toBe(from + step);
+
+      // The first frame is 120 ms late and allocates and captures the page buffers again...
+      now = inputAt + 120;
+      const first = frame(now);
+      expect(first.moving).toBe(true);
+      expect(first.rerendered).toBe(true);
+      expect(renderer.pageFboPool.activeSlotCount).toBeGreaterThanOrEqual(2);
+      expect(reader.activeCurl).not.toBeNull();
+      const progress = [reader.activeCurl!.geometry.progress];
+      expect(progress[0]).toBeLessThan(0.15);
+
+      // ...which makes the next one 90 ms late; then the frames come every 16 ms.
+      now += 90;
+      let moving = frame(now).moving;
+      while (moving) {
+        progress.push(reader.activeCurl?.geometry.progress ?? 1);
+        moving = frame((now += 16)).moving;
+      }
+      expect(progress[1]).toBeLessThan(0.45);
+      expect(progress.filter((p) => p > 0 && p < 1).length).toBeGreaterThanOrEqual(15);
+      for (let at = 1; at < progress.length; at++) {
+        expect(progress[at]).toBeGreaterThanOrEqual(progress[at - 1] - 1e-9);
+      }
+      expect(reader.activeCurl).toBeNull();
+      expect(reader.stripPosition).toBe((from + step) * 1016);
+    }
+
+    // At rest again: 2 seconds later nothing is left of the page buffers.
+    frame((now += 16));
+    expect(renderer.releaseIdlePageFbos(lastPageFboUse + DEFAULT_PAGE_FBO_IDLE_MS)).toBeGreaterThan(0);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+    renderer.destroy();
     expect(audit.liveTextureIds()).toEqual([]);
     expect(audit.liveFboIds()).toEqual([]);
   });

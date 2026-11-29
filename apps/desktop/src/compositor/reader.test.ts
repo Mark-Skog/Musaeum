@@ -411,12 +411,13 @@ describe('physical page curl (Etapa 3B)', () => {
     expect(subject.activeCurl!.toScreen).toBe(1);
     expect(subject.activeCurl!.geometry.radiusR).toBe(0);
 
+    // Frames at 60 Hz: a frame more than 100 ms late is a stall that pauses the leaf, not motion.
     subject.advance(100);
-    subject.advance(320); // 220 ms elapsed (< 440 ms): still mid-curl
+    runFor(subject, 100, 220); // 220 ms elapsed (< 440 ms): still mid-curl
     expect(subject.activeCurl).not.toBeNull();
     expect(subject.activeCurl!.geometry.radiusR).toBeGreaterThan(0.05);
 
-    subject.advance(560); // 460 ms elapsed (>= 440 ms): settled cleanly
+    runFor(subject, 320, 240); // 460 ms elapsed (>= 440 ms): settled cleanly
     expect(subject.activeCurl).toBeNull();
     expect(subject.isMoving()).toBe(false);
 
@@ -428,8 +429,7 @@ describe('physical page curl (Etapa 3B)', () => {
     expect(subject.activeCurl!.fromScreen).toBe(3);
     expect(subject.activeCurl!.toScreen).toBe(4);
     // Fast-cut completes within 150 ms instead of 440 ms
-    subject.advance(800);
-    subject.advance(950);
+    runFor(subject, 800, 150);
     expect(subject.activeCurl).toBeNull();
     expect(subject.isMoving()).toBe(false);
   });
@@ -458,6 +458,9 @@ describe('physical page curl (Etapa 3B)', () => {
     subject.pointerCurlMove(startX - 180, startY - 24, 16);
     const pAtMove = subject.activeCurl!.geometry.progress;
     subject.advance(16);
+    // An earlier VSync timestamp (`14 < 16`) must never double-integrate smoothTarget
+    subject.advance(14);
+    expect(subject.activeCurl!.geometry.progress).toBe(pAtMove);
     subject.advance(32);
     const pAfter1Frame = subject.activeCurl!.geometry.progress;
     subject.advance(64);
@@ -529,9 +532,21 @@ describe('physical page curl (Etapa 3B)', () => {
     subject.turnHoldStop(now);
     expect(subject.hasPendingRiffle()).toBe(false);
     runFor(subject, now, 600);
+    now += 600;
     expect(subject.currentScreen).toBe(screenAtStop);
     expect(subject.activeCurls).toHaveLength(0);
     expect(subject.isMoving()).toBe(false);
+
+    // Reduced motion / 'none' mode under turnHoldStart advances without any leaf animation
+    subject.setReducedMotion(true);
+    subject.turnHoldStart(1, now);
+    expect(subject.activeCurls).toHaveLength(0);
+    now = runFor(subject, now, 550);
+    expect(subject.activeCurls).toHaveLength(0);
+    const stoppedReducedScreen = subject.currentScreen;
+    subject.turnHoldStop(now);
+    runFor(subject, now, 200);
+    expect(subject.currentScreen).toBe(stoppedReducedScreen);
   });
 
   it('accelerates paginated mouse wheel bursts exponentially with 2-leaf flight while keeping Ctrl+Wheel zoom and zoomed pan intact', () => {
@@ -559,7 +574,7 @@ describe('physical page curl (Etapa 3B)', () => {
     expect(subject.activeCurls).toHaveLength(0);
     expect(subject.isMoving()).toBe(false);
 
-    // Invariant: Ctrl + Wheel zooms and zoomed wheel pans without turning pages
+    // Invariant: Ctrl + Wheel zooms and zoomed wheel pans without entering exponential wheel riffle
     const pageBeforeZoom = subject.currentScreen;
     subject.wheel(wheel(now + 500, -300, { ctrlKey: true }));
     runFor(subject, now + 500, 400);
@@ -567,5 +582,213 @@ describe('physical page curl (Etapa 3B)', () => {
     expect(subject.canPanCurrentScreen()).toBe(true);
     subject.wheel(wheel(now + 1000, 80));
     expect(subject.currentScreen).toBe(pageBeforeZoom);
+    expect(subject.hasPendingRiffle()).toBe(false);
+  });
+});
+
+/**
+ * Regression: the first page turn after the reader sat still on a page skipped its animation. The
+ * compositor parks its frame loop once nothing has moved for a while, so the next frame came
+ * seconds after the last one and `advance` handed that whole pause to the turn the key had just
+ * started as one step: the curl leaf's `elapsedMs` passed its duration and the slide's spring
+ * settled, both in the very first frame. Every turn made while the loop still ran looked fine.
+ */
+describe('the first turn after reading a page for a while', () => {
+  type Style = 'curl' | 'slide';
+  type Trigger = 'key' | 'wheel';
+
+  /** One screen along the strip: the 1000 px view plus the 16 px margin between screens. */
+  const STRIDE = 1016;
+  const LAST_RENDER_AT = 1000;
+
+  function resting(style: Style): Reader {
+    const subject = reader();
+    subject.setPageTurnStyle(style);
+    subject.goToPage(2);
+    return subject;
+  }
+
+  function trigger(subject: Reader, how: Trigger, step: 1 | -1, at: number): void {
+    if (how === 'key') {
+      subject.key(step > 0 ? 'ArrowRight' : 'ArrowLeft', false, false, at);
+    } else {
+      subject.wheel(wheel(at, step * 120));
+    }
+  }
+
+  /** How far along the turn is as drawn: the leaf's progress for a curl, the strip's share of the
+   * way for a slide; 1 once it has landed. */
+  function drawnProgress(subject: Reader, style: Style, from: number, to: number): number {
+    if (style === 'curl') {
+      const curl = subject.activeCurl;
+      return curl === null ? 1 : curl.geometry.progress;
+    }
+    return (subject.stripPosition - from) / (to - from);
+  }
+
+  interface Played {
+    progress: number[];
+    landedAt: number;
+  }
+
+  /**
+   * Runs the frames the worker would after waking: `firstFrameAt`, then the given late frames (a
+   * frame held up by page buffers being allocated again), then one every 16 ms until all is still.
+   */
+  function play(
+    subject: Reader,
+    style: Style,
+    from: number,
+    to: number,
+    firstFrameAt: number,
+    lateGapsMs: number[] = [],
+  ): Played {
+    const progress: number[] = [];
+    let now = firstFrameAt;
+    for (let frame = 0; frame < 400; frame++) {
+      const moving = subject.advance(now);
+      progress.push(drawnProgress(subject, style, from, to));
+      if (!moving) {
+        return { progress, landedAt: now };
+      }
+      now += lateGapsMs[frame] ?? 16;
+    }
+    throw new Error('the turn never landed');
+  }
+
+  function expectAnimatedFromItsStart(played: Played, style: Style): void {
+    const { progress } = played;
+    // The first frame after waking draws the turn at its very start, never landed.
+    expect(progress[0]).toBeGreaterThanOrEqual(0);
+    expect(progress[0]).toBeLessThan(0.15);
+    // Many smooth frames in between, always onward, none of them a leap.
+    const between = progress.filter((p) => p > 0 && p < 1);
+    expect(between.length).toBeGreaterThanOrEqual(style === 'curl' ? 15 : 20);
+    for (let at = 1; at < progress.length; at++) {
+      expect(progress[at]).toBeGreaterThanOrEqual(progress[at - 1] - 1e-9);
+    }
+    expect(progress.at(-1)).toBe(1);
+  }
+
+  for (const style of ['curl', 'slide'] as const) {
+    for (const how of ['key', 'wheel'] as const) {
+      for (const step of [1, -1] as const) {
+        const label = `${style} · ${how} · ${step > 0 ? 'next' : 'previous'} page`;
+
+        it(`animates from its start after 10 s idle (${label})`, () => {
+          const subject = resting(style);
+          // The last frame before the pause; then the worker parks its loop for 10 seconds.
+          subject.advance(LAST_RENDER_AT);
+          subject.parkClock();
+          const inputAt = LAST_RENDER_AT + 10_000;
+          const from = subject.stripPosition;
+          const to = (subject.currentScreen + step) * STRIDE;
+
+          trigger(subject, how, step, inputAt);
+          expect(subject.currentScreen).toBe(2 + step);
+          const played = play(subject, style, from, to, inputAt + 16);
+
+          expectAnimatedFromItsStart(played, style);
+          const tookMs = played.landedAt - inputAt;
+          if (style === 'curl') {
+            // A programmatic leaf lasts `clamp(440 ms × wind variant, 360, 452)`: all of it shows.
+            expect(tookMs).toBeGreaterThanOrEqual(360 - 16);
+            expect(tookMs).toBeLessThanOrEqual(452 + 16);
+          } else {
+            // The spring's own curve: about half a second from a whole screen away to rest.
+            expect(tookMs).toBeGreaterThan(300);
+            expect(tookMs).toBeLessThan(900);
+          }
+          expect(subject.stripPosition).toBe(to);
+          expect(subject.isMoving()).toBe(false);
+        });
+
+        it(`animates from its start after 3 s idle and a late, reallocating first frame (${label})`, () => {
+          const subject = resting(style);
+          subject.advance(LAST_RENDER_AT);
+          subject.parkClock();
+          // Long enough for the 2-second idle timer to have freed the page buffers, so the first
+          // curl frame has to allocate and capture them again before anything else is drawn.
+          const inputAt = LAST_RENDER_AT + 3000;
+          const from = subject.stripPosition;
+          const to = (subject.currentScreen + step) * STRIDE;
+
+          trigger(subject, how, step, inputAt);
+          // The first frame comes 120 ms after the input, and the capture makes the next one 90 ms late.
+          const played = play(subject, style, from, to, inputAt + 120, [90]);
+
+          expectAnimatedFromItsStart(played, style);
+          // The 90 ms hitch moves the turn on by one capped step (50 ms), not by the whole hitch.
+          expect(played.progress[1]).toBeLessThan(0.45);
+          expect(subject.stripPosition).toBe(to);
+        });
+      }
+    }
+  }
+
+  it('starts a turn made while the loop still runs from its start too, the same as after a pause', () => {
+    for (const style of ['curl', 'slide'] as const) {
+      const subject = resting(style);
+      const from = subject.stripPosition;
+      subject.advance(LAST_RENDER_AT);
+      // Within the 400 ms the worker keeps drawing after the last motion.
+      subject.advance(LAST_RENDER_AT + 16);
+      subject.key('ArrowRight', false, false, LAST_RENDER_AT + 20);
+      const played = play(subject, style, from, from + STRIDE, LAST_RENDER_AT + 32);
+      expectAnimatedFromItsStart(played, style);
+    }
+  });
+
+  it('resumes a turn the loop stopped mid-way where it was, without skipping ahead', () => {
+    const subject = resting('slide');
+    const from = subject.stripPosition;
+    subject.key('ArrowRight', false, false, 0);
+    let now = runFor(subject, 0, 48);
+    const before = drawnProgress(subject, 'slide', from, from + STRIDE);
+    expect(before).toBeGreaterThan(0);
+    expect(before).toBeLessThan(0.5);
+    // The loop stops (a lost GPU context) and only comes back 5 seconds later.
+    subject.parkClock();
+    now += 5000;
+    subject.advance(now);
+    const after = drawnProgress(subject, 'slide', from, from + STRIDE);
+    expect(after).toBeGreaterThan(before);
+    expect(after - before).toBeLessThan(0.15);
+    expect(subject.isMoving()).toBe(true);
+  });
+
+  it('smooths the first mouse wheel of continuous reading after a pause instead of jumping', () => {
+    const subject = reader();
+    subject.setMode('continuous');
+    subject.advance(LAST_RENDER_AT);
+    subject.parkClock();
+    subject.wheel(wheel(LAST_RENDER_AT + 10_000, 100));
+    subject.advance(LAST_RENDER_AT + 10_016);
+    const target = 100 / subject.currentScale;
+    expect(subject.scrollPt).toBeGreaterThan(0);
+    expect(subject.scrollPt).toBeLessThan(target * 0.5);
+    runFor(subject, LAST_RENDER_AT + 10_016, 800);
+    expect(subject.scrollPt).toBeCloseTo(target, 6);
+  });
+
+  it("still swaps at once after a pause with the 'none' style or under reduced motion", () => {
+    const none = resting('curl');
+    none.setPageTurnStyle('none');
+    const reduced = resting('curl');
+    reduced.setReducedMotion(true);
+    for (const subject of [none, reduced]) {
+      subject.advance(LAST_RENDER_AT);
+      subject.parkClock();
+      subject.key('ArrowRight', false, false, LAST_RENDER_AT + 10_000);
+      // Already there before any frame, with nothing left to move.
+      expect(shown(subject).map((page) => page.page)).toEqual([3]);
+      expect(subject.activeCurl).toBeNull();
+      expect(subject.isMoving()).toBe(false);
+      subject.wheel(wheel(LAST_RENDER_AT + 10_300, -120));
+      expect(shown(subject).map((page) => page.page)).toEqual([2]);
+      subject.advance(LAST_RENDER_AT + 10_316);
+      expect(subject.isMoving()).toBe(false);
+      expect(subject.stripPosition).toBe(2 * STRIDE);
+    }
   });
 });

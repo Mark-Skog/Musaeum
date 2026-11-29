@@ -308,6 +308,10 @@ function forwardInput(
   currentTool: () => Tool,
   shortcuts: boolean,
   signal: AbortSignal,
+  controls?: {
+    stopKeyHoldRef: { current: (() => void) | null };
+    cancelCurlRef: { current: (() => boolean) | null };
+  },
 ): void {
   const at = (event: MouseEvent): { x: number; y: number } => {
     const box = canvas.getBoundingClientRect();
@@ -333,9 +337,9 @@ function forwardInput(
     send({ type: 'turn-hold-stop' });
   };
 
-  const cancelCurlGesture = (): void => {
+  const cancelCurlGesture = (): boolean => {
     if (curlGesture === null) {
-      return;
+      return false;
     }
     const { pointerId } = curlGesture;
     curlGesture = null;
@@ -343,7 +347,13 @@ function forwardInput(
       canvas.releasePointerCapture(pointerId);
     }
     send({ type: 'pointer-curl-cancel' });
+    return true;
   };
+
+  if (controls !== undefined) {
+    controls.stopKeyHoldRef.current = stopKeyHold;
+    controls.cancelCurlRef.current = cancelCurlGesture;
+  }
 
   canvas.addEventListener(
     'wheel',
@@ -488,13 +498,22 @@ function forwardInput(
     );
   }
   window.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (event.target !== canvas) {
+        stopKeyHold();
+      }
+    },
+    { signal, capture: true },
+  );
+  window.addEventListener(
     'keyup',
     (event) => {
       if (heldTurnKey !== null && (event.key === heldTurnKey || READER_KEYS.has(event.key))) {
         stopKeyHold();
       }
     },
-    { signal },
+    { signal, capture: true },
   );
   window.addEventListener(
     'keydown',
@@ -508,6 +527,17 @@ function forwardInput(
           return;
         }
       }
+      if (
+        heldTurnKey !== null &&
+        (event.ctrlKey ||
+          event.altKey ||
+          event.metaKey ||
+          event.key === 'Control' ||
+          event.key === 'Alt' ||
+          event.key === 'Meta')
+      ) {
+        stopKeyHold();
+      }
       if (hasOpenOverlayOrMenu()) {
         stopKeyHold();
         return;
@@ -517,9 +547,11 @@ function forwardInput(
         target !== null &&
         (['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName) || target.isContentEditable);
       if (typing && target.id !== 'page-turn') {
+        stopKeyHold();
         return;
       }
       if (event.defaultPrevented) {
+        stopKeyHold();
         return;
       }
       const plain = !event.ctrlKey && !event.altKey && !event.metaKey;
@@ -605,6 +637,8 @@ export class FixedReader {
   private readonly inspections: ((inspection: Inspection) => void)[] = [];
   private readonly savedStates: SavedReadingState[] = [];
   private readonly listeners = new AbortController();
+  private readonly stopKeyHoldRef: { current: (() => void) | null } = { current: null };
+  private readonly cancelCurlRef: { current: (() => boolean) | null } = { current: null };
   private pump: RingPump | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private mainRafId = 0;
@@ -907,6 +941,10 @@ export class FixedReader {
       () => this.activeTool,
       config.shortcuts,
       this.listeners.signal,
+      {
+        stopKeyHoldRef: this.stopKeyHoldRef,
+        cancelCurlRef: this.cancelCurlRef,
+      },
     );
 
     let lastFrame = 0;
@@ -1011,7 +1049,16 @@ export class FixedReader {
 
   /** Guarantees any held directional turn key stops advancing pages immediately. */
   stopTurnHold(): void {
-    this.send({ type: 'turn-hold-stop' });
+    if (this.stopKeyHoldRef.current !== null) {
+      this.stopKeyHoldRef.current();
+    } else {
+      this.send({ type: 'turn-hold-stop' });
+    }
+  }
+
+  /** Cancels an active margin pointer-curl drag if one is in progress (`true` if cancelled). */
+  cancelActiveCurlGesture(): boolean {
+    return this.cancelCurlRef.current?.() ?? false;
   }
 
   /** How many shared slots arrived damaged, for the benchmark report. */

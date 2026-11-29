@@ -62,7 +62,7 @@ export const CURL_MARGIN_MAX_CSS_PX = 84;
 export const CURL_MARGIN_WIDTH_FRACTION = 0.16;
 
 const EPSILON = 1e-7;
-const SINGLE_EXIT_OVERSHOOT = 1.08;
+export const SINGLE_PAGE_EXIT_OVERSHOOT = 1.24;
 
 const clamp = (value: number, low: number, high: number): number =>
   Math.min(high, Math.max(low, value));
@@ -143,7 +143,7 @@ function estimateRadiusForMargin(
   }
   const landingSpanX = isSpread
     ? 2 * gx
-    : gx + Math.max(gx, SINGLE_EXIT_OVERSHOOT * aspectA);
+    : gx + Math.max(gx, SINGLE_PAGE_EXIT_OVERSHOOT * aspectA);
   const landingProgress = clamp(vx / Math.max(EPSILON, landingSpanX), 0, 1);
   const rTarget = clamp(0.135 * aspectA, 0.06, 0.22) * clamp(radiusScale, 0.5, 1.5);
   const liftEnvelope = smoothstep(0, 0.18, dist / aspectA);
@@ -173,11 +173,12 @@ function projectWithCylinderArcMargin(
   );
   cand = { x: Math.min(cand.x, gx), y: cand.y };
 
-  // Two fixed-point projection steps reserve exact arc slack `PI * rEst * ||grab - target||` so
-  // the cylinder fold never detaches from `S_top = (0, 0)` or `S_bot = (0, 1)`.
+  // Two fixed-point projection steps reserve exact arc slack `PI * rEst * ||grab - target||`
+  // (bounded by `gx^2` so the two spine disks always intersect cleanly at `(0, gy)`) so the
+  // cylinder fold never detaches from `S_top = (0, 0)` or `S_bot = (0, 1)`.
   for (let iter = 0; iter < 2; iter++) {
     const { dist, rEst } = estimateRadiusForMargin(gx, gy, cand, aspectA, isSpread, radiusScale);
-    const arcSlack = Math.PI * rEst * dist;
+    const arcSlack = Math.min(gx * gx, Math.PI * rEst * dist);
     const rTopEff = Math.sqrt(Math.max(0, rTopSq0 - arcSlack));
     const rBotEff = Math.sqrt(Math.max(0, rBotSq0 - arcSlack));
     const ix = Math.sqrt(Math.max(0, gx * gx - arcSlack));
@@ -218,14 +219,14 @@ export function constrainCurlTarget(
 
   // Single-page final exit sweep (`px < 0`): smoothly transitions from the radius-aware spine
   // tether at `px = 0` to a full leftward sweep so the fold crosses `x = 0` completely at `t = 1`.
-  const exitLimitX = -Math.max(gx, SINGLE_EXIT_OVERSHOOT * a);
+  const exitLimitX = -Math.max(gx, SINGLE_PAGE_EXIT_OVERSHOOT * a);
   const sweep = smoothstep(0, exitLimitX, px);
   const guidedY = py + (gy - py) * sweep;
   const tethered = projectWithCylinderArcMargin(px, guidedY, gx, gy, a, false, radiusScale);
-  const sweptX = clamp(px, -1.4 * a, gx);
+  const sweptX = clamp(px, -1.5 * a, gx);
   return {
     x: Math.min(gx, tethered.x + (sweptX - tethered.x) * sweep),
-    y: tethered.y,
+    y: tethered.y + (gy - tethered.y) * sweep,
   };
 }
 
@@ -260,15 +261,15 @@ export function computeCurlGeometry(
 
   const landingSpanX = isSpread
     ? 2 * safeGrab.x
-    : safeGrab.x + Math.max(safeGrab.x, SINGLE_EXIT_OVERSHOOT * aspectA);
+    : safeGrab.x + Math.max(safeGrab.x, SINGLE_PAGE_EXIT_OVERSHOOT * aspectA);
   const landingProgress = clamp(vx / Math.max(EPSILON, landingSpanX), 0, 1);
-  // In single-page mode, dragging across one single-page width (`landingProgress = 0.5`) already
-  // represents 72% of the turn gesture so releasing past ~halfway across the page commits naturally.
+  // In single-page mode, dragging across ~half the page width crosses `CURL_COMMIT_PROGRESS = 0.38`
+  // naturally while reaching exact `progress = 1` at the full exit sweep (`landingProgress = 1`).
   const gestureProgress = isSpread
     ? landingProgress
     : landingProgress < 0.5
-      ? landingProgress * 1.44
-      : 0.72 + (landingProgress - 0.5) * 0.56;
+      ? landingProgress * 1.64
+      : 0.82 + (landingProgress - 0.5) * 0.36;
   const liftHint = Math.min(0.12, dist / Math.max(EPSILON, 2 * aspectA));
   const progress = dist <= EPSILON ? 0 : clamp(Math.max(gestureProgress, liftHint), 0, 1);
 
@@ -309,7 +310,7 @@ export function computeCurlGeometry(
     radiusR = Math.min(rDesired, rSpineMax);
   } else {
     // Single-page exit sweep (`target.x < 0`): smoothly releases the spine lock as the fold exits `x = 0`.
-    const exitLimitX = -Math.max(safeGrab.x, SINGLE_EXIT_OVERSHOOT * aspectA);
+    const exitLimitX = -Math.max(safeGrab.x, SINGLE_PAGE_EXIT_OVERSHOOT * aspectA);
     const exitPhase = smoothstep(0, 0.45 * exitLimitX, target.x);
     const cap = rSpineMax + (rDesired - rSpineMax) * exitPhase;
     radiusR = Math.min(rDesired, Math.max(0, cap));
@@ -405,7 +406,7 @@ export function evaluateProgrammaticCurl(
   const radiusScale = variant?.radiusScale ?? 1;
 
   const grab: Point2D = { x: a, y: grabY };
-  const endX = isSpread ? -a : -SINGLE_EXIT_OVERSHOOT * a;
+  const endX = isSpread ? -a : -SINGLE_PAGE_EXIT_OVERSHOOT * a;
   const rawX = a + (endX - a) * s;
   const arcLift = baseLift * Math.sin(Math.PI * s) * (1 - 0.35 * s);
   const pointer: Point2D = { x: rawX, y: grabY - arcLift };

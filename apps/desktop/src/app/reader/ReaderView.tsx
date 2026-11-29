@@ -1681,7 +1681,10 @@ export function ReaderView({
             id: 'reader-book-details',
             label: t('common.tabs.bookDetails'),
             shortcut: 'Alt+Enter',
-            onSelect: () => onOpenBookDetails?.(book, surface.current),
+            onSelect: () => {
+              fixed.current?.stopTurnHold();
+              onOpenBookDetails?.(book, surface.current);
+            },
           },
           {
             id: 'reader-reveal',
@@ -1744,12 +1747,17 @@ export function ReaderView({
         document.querySelector('.modal-overlay') === null
       ) {
         event.preventDefault();
+        fixed.current?.stopTurnHold();
         onOpenBookDetails?.(book, surface.current);
         return;
       }
       if (event.ctrlKey && (event.key === 'c' || event.key === 'C') && (selection?.kind === 'fixed' || selection?.kind === 'region')) {
         event.preventDefault();
         copySelection(selection);
+        return;
+      }
+      if (event.key === 'Escape' && fixed.current?.cancelActiveCurlGesture() === true) {
+        event.preventDefault();
         return;
       }
       if (event.key === 'Escape' && (selection !== null || activeMark !== null)) {
@@ -1943,7 +1951,16 @@ export function ReaderView({
         >
           {entries.length > 0 ? t('reader.annotations.count', { count: entries.length }) : t('reader.annotations')}
         </Button>
-        <Button id="open-preferences" className="button" aria-label={t('prefs.title')} aria-keyshortcuts="Control+Comma" onPress={onPreferences}>
+        <Button
+          id="open-preferences"
+          className="button"
+          aria-label={t('prefs.title')}
+          aria-keyshortcuts="Control+Comma"
+          onPress={() => {
+            fixed.current?.stopTurnHold();
+            onPreferences?.();
+          }}
+        >
           <span aria-hidden="true">⚙</span>
         </Button>
         <div className="reader-position" aria-live="polite">

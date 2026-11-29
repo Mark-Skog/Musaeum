@@ -522,8 +522,13 @@ export class TileRenderer implements QuadSink {
     pageIndex: number,
     pageRectCss: PageRectCss,
     dpr: number,
-    drawTilesAndAnnotations: (sink: TileRenderer, width: number, height: number) => void,
-    options?: { revisionKey?: string; nowMs?: number; skipIfCurrent?: boolean },
+    drawTilesAndAnnotations: (sink: TileRenderer, width: number, height: number) => boolean | void,
+    options?: {
+      revisionKey?: string;
+      nowMs?: number;
+      skipIfCurrent?: boolean;
+      preservePages?: ReadonlySet<number>;
+    },
   ): PageFboSlot {
     if (this.destroyed) {
       throw new Error('TileRenderer has been destroyed');
@@ -540,7 +545,7 @@ export class TileRenderer implements QuadSink {
         const { gl } = this;
         this.quadCount = 0;
         this.markCount = 1;
-        drawTilesAndAnnotations(this, ctx.width, ctx.height);
+        const hasTilePixels = drawTilesAndAnnotations(this, ctx.width, ctx.height);
 
         gl.useProgram(this.tileProgram);
         gl.bindVertexArray(this.tileVertexArray);
@@ -557,6 +562,9 @@ export class TileRenderer implements QuadSink {
           }
           this.quadCount = 0;
           this.markCount = 1;
+          if (hasTilePixels === false) {
+            return [PAPER_COLOR[0], PAPER_COLOR[1], PAPER_COLOR[2]];
+          }
           return sampleBorderPaperColor(gl, ctx.width, ctx.height, PAPER_COLOR);
         }
 
@@ -609,6 +617,7 @@ export class TileRenderer implements QuadSink {
         revisionKey: options?.revisionKey,
         nowMs: options?.nowMs,
         skipIfCurrent: options?.skipIfCurrent,
+        preservePages: options?.preservePages,
         mainViewport: [0, 0, mainWidth, mainHeight],
         restoreClearColor: [BACKDROP_COLOR[0], BACKDROP_COLOR[1], BACKDROP_COLOR[2], 1],
       },
@@ -644,7 +653,7 @@ export class TileRenderer implements QuadSink {
     deps: Omit<SpreadFboCaptureDeps, 'renderer'>,
     currSpreadIndex: number,
     nextSpreadIndex?: number | null,
-    options?: { overlay?: boolean },
+    options?: { overlay?: boolean; preservePages?: ReadonlySet<number> },
   ): CapturedSpreadFbos {
     return captureSpreadFbos({ ...deps, renderer: this }, currSpreadIndex, nextSpreadIndex, options);
   }
