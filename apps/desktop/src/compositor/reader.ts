@@ -12,8 +12,23 @@
  */
 
 import type { PageTurnStyle } from '../protocol';
-import { WheelClassifier, type WheelInput, type WheelSource } from './input';
 import {
+  computeCurlGeometry,
+  CURL_MARGIN_MAX_CSS_PX,
+  CURL_MARGIN_WIDTH_FRACTION,
+  type CurlDirection,
+  type CurlGeometry,
+  evaluateProgrammaticCurl,
+  FAST_CUT_CURL_DURATION_MS,
+  isCurlMirroredX,
+  type Point2D,
+  PROGRAMMATIC_CURL_DURATION_MS,
+  shouldCommitCurl,
+} from './curl-math';
+import { WheelClassifier, type WheelInput, type WheelSource } from './input';
+import type { CurlZoneBand, CurlZones } from './messages';
+import {
+  BLANK,
   buildRows,
   type PageLayoutHint,
   planSpreads,
@@ -126,6 +141,8 @@ const clamp = (value: number, low: number, high: number): number =>
 class VelocityTracker {
   private readonly samples: { t: number; x: number }[] = [];
 
+  constructor(private readonly windowMs = 100) {}
+
   reset(t: number, x: number): void {
     this.samples.length = 0;
     this.samples.push({ t, x });
@@ -133,14 +150,14 @@ class VelocityTracker {
 
   add(t: number, x: number): void {
     this.samples.push({ t, x });
-    while (this.samples.length > 2 && t - this.samples[0].t > 100) {
+    while (this.samples.length > 2 && t - this.samples[0].t > this.windowMs) {
       this.samples.shift();
     }
   }
 
-  /** Units per second over the 100 ms before `at`. Nothing recent means standing still. */
+  /** Units per second over `windowMs` before `at`. Nothing recent means standing still. */
   speed(at: number): number {
-    const recent = this.samples.filter((sample) => at - sample.t <= 100);
+    const recent = this.samples.filter((sample) => at - sample.t <= this.windowMs);
     if (recent.length < 2) {
       return 0;
     }
@@ -150,6 +167,60 @@ class VelocityTracker {
     return dt > 0 ? ((last.x - first.x) / dt) * 1000 : 0;
   }
 }
+
+export interface ActiveCurlFrame {
+  readonly fromScreen: number;
+  readonly toScreen: number;
+  readonly direction: CurlDirection;
+  readonly geometry: CurlGeometry;
+}
+
+const CURL_SPRING_SCALE = 1000;
+const CURL_SPRING_STIFFNESS = 22;
+const CURL_FLICK_WINDOW_MS = 60;
+const RAPID_TURN_WINDOW_MS = 1000;
+const RAPID_TURN_THRESHOLD = 3;
+
+type CurlState =
+  | {
+      kind: 'programmatic';
+      fromScreen: number;
+      toScreen: number;
+      direction: CurlDirection;
+      isSpread: boolean;
+      aspect: number;
+      elapsedMs: number;
+      durationMs: number;
+      geometry: CurlGeometry;
+    }
+  | {
+      kind: 'drag';
+      fromScreen: number;
+      toScreen: number;
+      direction: CurlDirection;
+      isSpread: boolean;
+      mirrorX: boolean;
+      spineX: number;
+      topY: number;
+      pageHeight: number;
+      aspect: number;
+      grab: Point2D;
+      pointer: Point2D;
+      geometry: CurlGeometry;
+    }
+  | {
+      kind: 'settling';
+      fromScreen: number;
+      toScreen: number;
+      direction: CurlDirection;
+      committed: boolean;
+      isSpread: boolean;
+      aspect: number;
+      grab: Point2D;
+      springX: Spring;
+      springY: Spring;
+      geometry: CurlGeometry;
+    };
 
 export class Reader {
   readonly pageCount: number;
@@ -201,6 +272,11 @@ export class Reader {
   private readonly dragVelocity = new VelocityTracker();
   private swipe: Swipe | null = null;
   private readonly swipeVelocity = new VelocityTracker();
+  private curl: CurlState | null = null;
+  private readonly curlVelocityScreenX = new VelocityTracker(CURL_FLICK_WINDOW_MS);
+  private readonly curlVelocityCanonY = new VelocityTracker(CURL_FLICK_WINDOW_MS);
+  private readonly recentTurnTimes: number[] = [];
+  private readonly curlScratch = new PlacedPages(8);
   private lastNotchTurn = Number.NEGATIVE_INFINITY;
   private lastTime = Number.NaN;
 
@@ -276,6 +352,7 @@ export class Reader {
       return;
     }
     this.zoomAnchor = null;
+    this.curl = null;
     if (this.mode.kind === 'continuous') {
       const scale = this.continuousScale(this.zoom);
       const position = this.continuous.positionOf(locator, scale, this.view);
@@ -330,8 +407,6 @@ export class Reader {
 
   /**
    * Sets the page-turn style (`'curl' | 'slide' | 'none'`).
-   * In Etapa 3A, `'curl'` uses the clean spring-slide fallback while exposing `'curl'` as the
-   * effective style for status reporting, adjacent-spread pre-warming, and Etapa 3B shader hookup.
    */
   setPageTurnStyle(style: PageTurnStyle, animationPreference?: boolean): void {
     if (style === 'curl' || style === 'slide') {
@@ -364,9 +439,21 @@ export class Reader {
   private applyAnimation(): void {
     if (this.mode.kind === 'paginated') {
       this.mode = { kind: 'paginated', animate: this.animates };
+      if (!this.animates || this.turnStyle !== 'curl') {
+        this.abortCurlToCurrentScreen();
+      }
       if (!this.animates) {
         this.strip.snap(this.screen * this.stride);
       }
+    } else {
+      this.curl = null;
+    }
+  }
+
+  private abortCurlToCurrentScreen(): void {
+    if (this.curl !== null) {
+      this.curl = null;
+      this.strip.snap(this.screen * this.stride);
     }
   }
 
@@ -383,6 +470,7 @@ export class Reader {
     if (target === this.zoomTarget) {
       return;
     }
+    this.abortCurlToCurrentScreen();
     const at = anchor ?? { x: this.view.width / 2, y: this.view.height / 2 };
     if (this.zoomAnchor === null || this.zoomAnchor.x !== at.x || this.zoomAnchor.y !== at.y) {
       this.zoomAnchor = { x: at.x, y: at.y, locator: this.locatorUnder(at.x, at.y) };
@@ -431,14 +519,14 @@ export class Reader {
   // --- Navigation ---
 
   /** Turns one screen in reading order: +1 is the next one. */
-  turn(step: 1 | -1): void {
+  turn(step: 1 | -1, now?: number): void {
     if (this.mode.kind === 'continuous') {
       const scale = this.continuousScale(this.zoom);
       const screenPt = (this.view.height - LINE_CSS_PX * this.dpr) / scale;
       this.scrollContinuous(step * screenPt, true);
       return;
     }
-    this.goToScreen(this.screen + step);
+    this.goToScreen(this.screen + step, now);
   }
 
   /** Shows a point of a page, as fractions of the page as shown, a little below the top. */
@@ -454,14 +542,64 @@ export class Reader {
     this.moveTo(this.locator);
   }
 
-  private goToScreen(screen: number): void {
+  private resolveTime(now?: number): number {
+    if (now !== undefined && Number.isFinite(now)) {
+      return now;
+    }
+    return Number.isNaN(this.lastTime) ? 0 : this.lastTime;
+  }
+
+  private goToScreen(screen: number, now?: number, allowProgrammaticCurl = true): void {
     const target = clamp(screen, 0, this.rows.length - 1);
     if (this.mode.kind !== 'paginated') {
       return;
     }
+    const prevScreen = this.screen;
+    const delta = target - prevScreen;
     this.screen = target;
     this.pan = { x: 0, y: 0 };
     this.locator = { page: this.rows[target].pages[0], u: 0, v: 0 };
+
+    if (
+      allowProgrammaticCurl &&
+      this.mode.animate &&
+      this.turnStyle === 'curl' &&
+      Math.abs(delta) === 1 &&
+      this.panRange().x === 0
+    ) {
+      const at = this.resolveTime(now);
+      while (this.recentTurnTimes.length > 0 && at - this.recentTurnTimes[0] > RAPID_TURN_WINDOW_MS) {
+        this.recentTurnTimes.shift();
+      }
+      this.recentTurnTimes.push(at);
+      const durationMs =
+        this.recentTurnTimes.length > RAPID_TURN_THRESHOLD
+          ? FAST_CUT_CURL_DURATION_MS
+          : PROGRAMMATIC_CURL_DURATION_MS;
+      const direction: CurlDirection = delta > 0 ? 'forward' : 'backward';
+      const frame = this.resolveCurlSheetFrame(prevScreen, target, direction);
+      this.curl = {
+        kind: 'programmatic',
+        fromScreen: prevScreen,
+        toScreen: target,
+        direction,
+        isSpread: frame.isSpread,
+        aspect: frame.aspect,
+        elapsedMs: 0,
+        durationMs,
+        geometry: evaluateProgrammaticCurl(
+          0,
+          frame.aspect,
+          frame.isSpread,
+          direction,
+          this.direction === 'rtl',
+        ),
+      };
+      this.strip.target = target * this.stride;
+      return;
+    }
+
+    this.curl = null;
     if (this.mode.animate) {
       // Retargeting keeps the velocity, so turning again mid-slide continues smoothly.
       this.strip.target = target * this.stride;
@@ -542,7 +680,7 @@ export class Reader {
     if (source === 'mouse') {
       if (now - this.lastNotchTurn >= NOTCH_TURN_INTERVAL_MS) {
         this.lastNotchTurn = now;
-        this.goToScreen(this.screen + (dy > 0 ? 1 : -1));
+        this.goToScreen(this.screen + (dy > 0 ? 1 : -1), now);
       }
       return;
     }
@@ -551,7 +689,7 @@ export class Reader {
     swipe.travelled += dy;
     if (!swipe.turned && Math.abs(swipe.travelled) > this.swipeLength()) {
       swipe.turned = true;
-      this.goToScreen(swipe.start + (dy > 0 ? 1 : -1));
+      this.goToScreen(swipe.start + (dy > 0 ? 1 : -1), now);
     }
   }
 
@@ -573,10 +711,10 @@ export class Reader {
     if (this.mode.kind !== 'paginated') {
       return;
     }
-    if (!this.mode.animate) {
+    if (!this.mode.animate || this.turnStyle === 'curl') {
       if (!swipe.turned && Math.abs(swipe.travelled) > this.swipeLength()) {
         swipe.turned = true;
-        this.goToScreen(swipe.start + Math.sign(swipe.travelled));
+        this.goToScreen(swipe.start + Math.sign(swipe.travelled), now);
       }
       return;
     }
@@ -664,7 +802,7 @@ export class Reader {
     } else if (Math.abs(displacement) > SWIPE_COMMIT_FRACTION * this.stride) {
       step = Math.sign(displacement);
     }
-    this.goToScreen(from + step);
+    this.goToScreen(from + step, undefined, false);
     // The page carries on at the speed it was let go with.
     this.strip.velocity = speed;
   }
@@ -672,6 +810,366 @@ export class Reader {
   private endGestures(): void {
     this.dragging = null;
     this.swipe = null;
+    this.abortCurlToCurrentScreen();
+  }
+
+  /** Whether the current paginated screen overflows viewport bounds and therefore pans on drag. */
+  canPanCurrentScreen(): boolean {
+    if (this.mode.kind !== 'paginated' || this.pageCount === 0) {
+      return false;
+    }
+    const range = this.panRange();
+    return range.x > 0 || range.y > 0;
+  }
+
+  /**
+   * Computes outer-margin drag hit zones (`min(84px, 16% of page width)`) in device pixels when
+   * paginated `'curl'` is active without horizontal pan overflow; otherwise `null`.
+   */
+  curlZones(): CurlZones | null {
+    if (
+      this.pageCount === 0 ||
+      this.mode.kind !== 'paginated' ||
+      this.effectivePageTurnStyle !== 'curl' ||
+      this.panRange().x > 0
+    ) {
+      return null;
+    }
+    const row = this.rows[this.screen];
+    if (row === undefined) {
+      return null;
+    }
+    this.curlScratch.clear();
+    this.placeScreenAt(this.screen, this.curlScratch);
+    if (this.curlScratch.count === 0) {
+      return null;
+    }
+
+    let leftIdx = 0;
+    let rightIdx = 0;
+    let minLeft = Number.POSITIVE_INFINITY;
+    let maxRight = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < this.curlScratch.count; i++) {
+      const page = this.curlScratch.pages[i];
+      const scale = this.curlScratch.scales[i];
+      const x = this.curlScratch.x[i];
+      const right = x + this.widths[page] * scale;
+      if (x < minLeft) {
+        minLeft = x;
+        leftIdx = i;
+      }
+      if (right > maxRight) {
+        maxRight = right;
+        rightIdx = i;
+      }
+    }
+
+    const hasLeftOuter = row.slots.length === 1 || row.slots[0] !== BLANK;
+    const hasRightOuter = row.slots.length === 1 || row.slots[1] !== BLANK;
+    const maxBandPx = CURL_MARGIN_MAX_CSS_PX * this.dpr;
+
+    let leftBand: CurlZoneBand | null = null;
+    if (hasLeftOuter) {
+      const lp = this.curlScratch.pages[leftIdx];
+      const ls = this.curlScratch.scales[leftIdx];
+      const lw = this.widths[lp] * ls;
+      const lh = this.heights[lp] * ls;
+      const lx = Math.round(this.curlScratch.x[leftIdx]);
+      const ly = Math.round(this.curlScratch.y[leftIdx]);
+      const bandW = Math.min(maxBandPx, CURL_MARGIN_WIDTH_FRACTION * lw);
+      leftBand = {
+        minX: Math.round(lx),
+        maxX: Math.round(lx + bandW),
+        minY: Math.round(ly),
+        maxY: Math.round(ly + lh),
+      };
+    }
+
+    let rightBand: CurlZoneBand | null = null;
+    if (hasRightOuter) {
+      const rp = this.curlScratch.pages[rightIdx];
+      const rs = this.curlScratch.scales[rightIdx];
+      const rw = this.widths[rp] * rs;
+      const rh = this.heights[rp] * rs;
+      const rx = Math.round(this.curlScratch.x[rightIdx]);
+      const ry = Math.round(this.curlScratch.y[rightIdx]);
+      const rightEdge = rx + rw;
+      const bandW = Math.min(maxBandPx, CURL_MARGIN_WIDTH_FRACTION * rw);
+      rightBand = {
+        minX: Math.round(rightEdge - bandW),
+        maxX: Math.round(rightEdge),
+        minY: Math.round(ry),
+        maxY: Math.round(ry + rh),
+      };
+    }
+
+    const canForward = this.screen + 1 < this.rows.length;
+    const canBackward = this.screen - 1 >= 0;
+    const isRtl = this.direction === 'rtl';
+
+    return {
+      forward: canForward ? (isRtl ? leftBand : rightBand) : null,
+      backward: canBackward ? (isRtl ? rightBand : leftBand) : null,
+    };
+  }
+
+  private resolveCurlSheetFrame(
+    fromScreen: number,
+    toScreen: number,
+    direction: CurlDirection,
+  ): {
+    isSpread: boolean;
+    mirrorX: boolean;
+    spineX: number;
+    topY: number;
+    pageWidth: number;
+    pageHeight: number;
+    aspect: number;
+  } {
+    const currRow = this.rows[fromScreen];
+    const nextRow = this.rows[toScreen];
+    const doubleSpread =
+      currRow.slots.length > 1 || (nextRow !== undefined && nextRow.slots.length > 1);
+    const mirrorX = isCurlMirroredX(direction, this.direction === 'rtl');
+
+    this.curlScratch.clear();
+    this.placeScreenAt(fromScreen, this.curlScratch);
+
+    let targetPage = currRow.pages[0] ?? 0;
+    let isSpread = false;
+    if (doubleSpread) {
+      const preferredSlot = mirrorX ? 0 : 1;
+      if (currRow.slots.length > preferredSlot && currRow.slots[preferredSlot] !== BLANK) {
+        targetPage = currRow.slots[preferredSlot];
+        isSpread = true;
+      } else {
+        targetPage = currRow.pages[0] ?? 0;
+        isSpread = false;
+      }
+    }
+
+    let vpX = 0;
+    let vpY = 0;
+    let vpW = Math.max(1, this.view.width * 0.8);
+    let vpH = Math.max(1, this.view.height * 0.9);
+    for (let i = 0; i < this.curlScratch.count; i++) {
+      if (this.curlScratch.pages[i] === targetPage) {
+        const s = this.curlScratch.scales[i];
+        vpX = Math.round(this.curlScratch.x[i]);
+        vpY = Math.round(this.curlScratch.y[i]);
+        vpW = Math.max(1, this.widths[targetPage] * s);
+        vpH = Math.max(1, this.heights[targetPage] * s);
+        break;
+      }
+    }
+
+    return {
+      isSpread,
+      mirrorX,
+      spineX: mirrorX ? vpX + vpW : vpX,
+      topY: vpY,
+      pageWidth: vpW,
+      pageHeight: vpH,
+      aspect: vpW / vpH,
+    };
+  }
+
+  /**
+   * Starts an interactive margin page-curl drag if `(x, y)` lies inside the forward or backward
+   * outer-margin band of the current paginated screen. Returns `true` when started.
+   */
+  pointerCurlStart(x: number, y: number, now: number): boolean {
+    const zones = this.curlZones();
+    if (zones === null) {
+      return false;
+    }
+    const tolerance = 8 * this.dpr;
+    const inBand = (band: CurlZoneBand | null): boolean =>
+      band !== null &&
+      x >= band.minX - tolerance &&
+      x <= band.maxX + tolerance &&
+      y >= band.minY - tolerance &&
+      y <= band.maxY + tolerance;
+
+    let direction: CurlDirection | null = null;
+    if (inBand(zones.forward)) {
+      direction = 'forward';
+    } else if (inBand(zones.backward)) {
+      direction = 'backward';
+    }
+    if (direction === null) {
+      return false;
+    }
+
+    this.dragging = null;
+    this.swipe = null;
+    this.abortCurlToCurrentScreen();
+
+    const fromScreen = this.screen;
+    const toScreen = fromScreen + (direction === 'forward' ? 1 : -1);
+    if (toScreen < 0 || toScreen >= this.rows.length) {
+      return false;
+    }
+
+    const frame = this.resolveCurlSheetFrame(fromScreen, toScreen, direction);
+    const rawQx = (frame.mirrorX ? frame.spineX - x : x - frame.spineX) / frame.pageHeight;
+    const rawQy = (y - frame.topY) / frame.pageHeight;
+    const grab: Point2D = {
+      x: clamp(rawQx, 0.5 * frame.aspect, frame.aspect),
+      y: clamp(rawQy, 0.02, 0.98),
+    };
+    const geometry = computeCurlGeometry(
+      grab,
+      grab,
+      frame.aspect,
+      frame.isSpread,
+      direction,
+      this.direction === 'rtl',
+    );
+
+    this.curlVelocityScreenX.reset(now, x / frame.pageHeight);
+    this.curlVelocityCanonY.reset(now, grab.y);
+    this.curl = {
+      kind: 'drag',
+      fromScreen,
+      toScreen,
+      direction,
+      isSpread: frame.isSpread,
+      mirrorX: frame.mirrorX,
+      spineX: frame.spineX,
+      topY: frame.topY,
+      pageHeight: frame.pageHeight,
+      aspect: frame.aspect,
+      grab,
+      pointer: grab,
+      geometry,
+    };
+    return true;
+  }
+
+  /** Updates an active interactive margin page-curl drag to `(x, y)` in device pixels. */
+  pointerCurlMove(x: number, y: number, now: number): void {
+    const c = this.curl;
+    if (c === null || c.kind !== 'drag') {
+      return;
+    }
+    const qx = (c.mirrorX ? c.spineX - x : x - c.spineX) / c.pageHeight;
+    const qy = (y - c.topY) / c.pageHeight;
+    const pointer: Point2D = { x: qx, y: qy };
+    this.curlVelocityScreenX.add(now, x / c.pageHeight);
+    this.curlVelocityCanonY.add(now, qy);
+    c.pointer = pointer;
+    c.geometry = computeCurlGeometry(
+      c.grab,
+      pointer,
+      c.aspect,
+      c.isSpread,
+      c.direction,
+      this.direction === 'rtl',
+    );
+  }
+
+  /**
+   * Releases an interactive margin page-curl drag, committing or canceling via `shouldCommitCurl`
+   * over the recent 60 ms flick velocity and settling smoothly on a critically damped spring.
+   */
+  pointerCurlEnd(x: number, y: number, now: number): void {
+    if (this.curl === null || this.curl.kind !== 'drag') {
+      return;
+    }
+    this.pointerCurlMove(x, y, now);
+    const c = this.curl;
+    const isRtl = this.direction === 'rtl';
+    const velocityScreenX = this.curlVelocityScreenX.speed(now);
+    const velocityCanonX = c.mirrorX ? -velocityScreenX : velocityScreenX;
+    const velocityCanonY = this.curlVelocityCanonY.speed(now);
+    const committed = shouldCommitCurl(c.geometry.progress, velocityScreenX, c.direction, isRtl);
+
+    if (committed) {
+      this.screen = c.toScreen;
+      this.pan = { x: 0, y: 0 };
+      this.locator = { page: this.rows[c.toScreen].pages[0], u: 0, v: 0 };
+      this.strip.snap(c.toScreen * this.stride);
+    } else {
+      this.strip.snap(c.fromScreen * this.stride);
+    }
+
+    const endX = committed
+      ? c.isSpread
+        ? -c.grab.x
+        : -Math.max(c.grab.x, 1.08 * c.aspect)
+      : c.grab.x;
+    const endY = c.grab.y;
+
+    const springX = new Spring(c.geometry.target.x * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springX.velocity = velocityCanonX * CURL_SPRING_SCALE;
+    springX.target = endX * CURL_SPRING_SCALE;
+
+    const springY = new Spring(c.geometry.target.y * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springY.velocity = velocityCanonY * CURL_SPRING_SCALE;
+    springY.target = endY * CURL_SPRING_SCALE;
+
+    if (springX.atRest && springY.atRest) {
+      this.curl = null;
+      return;
+    }
+
+    this.curl = {
+      kind: 'settling',
+      fromScreen: c.fromScreen,
+      toScreen: c.toScreen,
+      direction: c.direction,
+      committed,
+      isSpread: c.isSpread,
+      aspect: c.aspect,
+      grab: c.grab,
+      springX,
+      springY,
+      geometry: c.geometry,
+    };
+  }
+
+  /** Smoothly cancels an active pointer curl drag (`Escape`, `pointercancel`, or window `blur`). */
+  pointerCurlCancel(_now?: number): void {
+    const c = this.curl;
+    if (c === null || c.kind !== 'drag') {
+      return;
+    }
+    this.strip.snap(c.fromScreen * this.stride);
+    if (c.geometry.progress < 0.005) {
+      this.curl = null;
+      return;
+    }
+    const springX = new Spring(c.geometry.target.x * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springX.target = c.grab.x * CURL_SPRING_SCALE;
+    const springY = new Spring(c.geometry.target.y * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springY.target = c.grab.y * CURL_SPRING_SCALE;
+    this.curl = {
+      kind: 'settling',
+      fromScreen: c.fromScreen,
+      toScreen: c.toScreen,
+      direction: c.direction,
+      committed: false,
+      isSpread: c.isSpread,
+      aspect: c.aspect,
+      grab: c.grab,
+      springX,
+      springY,
+      geometry: c.geometry,
+    };
+  }
+
+  /** Active physical page-curl frame descriptor, or `null` when at rest / in another mode. */
+  get activeCurl(): ActiveCurlFrame | null {
+    if (this.curl === null || this.mode.kind !== 'paginated' || !this.mode.animate) {
+      return null;
+    }
+    return {
+      fromScreen: this.curl.fromScreen,
+      toScreen: this.curl.toScreen,
+      direction: this.curl.direction,
+      geometry: this.curl.geometry,
+    };
   }
 
   /** Keyboard navigation. Returns whether the key meant something here. */
@@ -690,7 +1188,7 @@ export class Reader {
     }
     return this.mode.kind === 'continuous'
       ? this.continuousKey(key, shift)
-      : this.pageKey(key, shift);
+      : this.pageKey(key, shift, now);
   }
 
   private continuousKey(key: string, shift: boolean): boolean {
@@ -720,28 +1218,28 @@ export class Reader {
     }
   }
 
-  private pageKey(key: string, shift: boolean): boolean {
+  private pageKey(key: string, shift: boolean, now: number): boolean {
     const forward = this.direction === 'rtl' ? 'ArrowLeft' : 'ArrowRight';
     const backward = this.direction === 'rtl' ? 'ArrowRight' : 'ArrowLeft';
     switch (key) {
       case forward:
       case 'PageDown':
       case 'ArrowDown':
-        this.goToScreen(this.screen + 1);
+        this.goToScreen(this.screen + 1, now);
         return true;
       case ' ':
-        this.goToScreen(this.screen + (shift ? -1 : 1));
+        this.goToScreen(this.screen + (shift ? -1 : 1), now);
         return true;
       case backward:
       case 'PageUp':
       case 'ArrowUp':
-        this.goToScreen(this.screen - 1);
+        this.goToScreen(this.screen - 1, now);
         return true;
       case 'Home':
-        this.goToScreen(0);
+        this.goToScreen(0, now, false);
         return true;
       case 'End':
-        this.goToScreen(this.rows.length - 1);
+        this.goToScreen(this.rows.length - 1, now, false);
         return true;
       default:
         return false;
@@ -774,10 +1272,51 @@ export class Reader {
         this.updateContinuousLocator();
       }
       this.updateVelocity(dt);
-    } else if (this.dragging === null) {
-      this.strip.step(dt);
+    } else {
+      if (this.dragging === null) {
+        this.strip.step(dt);
+      }
+      this.stepCurl(dt);
     }
     return this.isMoving();
+  }
+
+  private stepCurl(dt: number): void {
+    const c = this.curl;
+    if (c === null) {
+      return;
+    }
+    const isRtl = this.direction === 'rtl';
+    if (c.kind === 'programmatic') {
+      c.elapsedMs += dt;
+      if (c.elapsedMs >= c.durationMs) {
+        this.curl = null;
+        this.strip.snap(this.screen * this.stride);
+        return;
+      }
+      c.geometry = evaluateProgrammaticCurl(
+        c.elapsedMs / c.durationMs,
+        c.aspect,
+        c.isSpread,
+        c.direction,
+        isRtl,
+      );
+      return;
+    }
+    if (c.kind === 'settling') {
+      c.springX.step(dt);
+      c.springY.step(dt);
+      if (c.springX.atRest && c.springY.atRest) {
+        this.curl = null;
+        this.strip.snap(this.screen * this.stride);
+        return;
+      }
+      const ptr: Point2D = {
+        x: c.springX.position / CURL_SPRING_SCALE,
+        y: c.springY.position / CURL_SPRING_SCALE,
+      };
+      c.geometry = computeCurlGeometry(c.grab, ptr, c.aspect, c.isSpread, c.direction, isRtl);
+    }
   }
 
   /**
@@ -803,7 +1342,9 @@ export class Reader {
 
   isMoving(): boolean {
     const camera =
-      this.mode.kind === 'continuous' ? this.topPt !== this.targetTopPt : !this.strip.atRest;
+      this.mode.kind === 'continuous'
+        ? this.topPt !== this.targetTopPt
+        : !this.strip.atRest || this.curl !== null;
     return (
       this.zoom !== this.zoomTarget || camera || this.dragging !== null || this.swipe !== null
     );

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { Annotator } from './annotator';
+import { evaluateProgrammaticCurl } from './curl-math';
+import { resolveCurlSheets } from './curl-shader';
 import { FramePlanner } from './frame-planner';
 import {
   DEFAULT_PAGE_FBO_IDLE_MS,
@@ -111,6 +113,7 @@ function createAuditedMockGl(options?: {
     uniform1f: () => {},
     uniform2f: () => {},
     uniform3fv: () => {},
+    uniform4f: () => {},
     createTexture: () => {
       const tex = { id: nextHandle++ };
       createdTextures.push(tex);
@@ -433,7 +436,28 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
     expect(updatedCapture.currRight?.rerendered).toBe(false);
     expect(updatedCapture.nextRight?.rerendered).toBe(false);
 
-    // Tab suspension / close calls `renderer.destroy()`, deleting tileTexture + frameTexture + all 4 page FBOs
+    // Exercise full curl shader pass over the 4 spread FBOs + solo cover `[BLANK, 0]` resolution
+    const forwardGeom = evaluateProgrammaticCurl(0.5, 0.75, true, 'forward', false);
+    const resolvedSpread = resolveCurlSheets(updatedCapture, forwardGeom, 1400, 900);
+    expect(resolvedSpread.front?.pageIndex).toBe(2);
+    expect(resolvedSpread.back?.pageIndex).toBe(3);
+    expect(resolvedSpread.under?.pageIndex).toBe(4);
+    expect(resolvedSpread.staticOpposite?.pageIndex).toBe(1);
+    renderer.renderCurlFrame(updatedCapture, forwardGeom);
+
+    const coverCapture = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 4, nowMs: 148 },
+      0,
+      1,
+    );
+    const resolvedCover = resolveCurlSheets(coverCapture, forwardGeom, 1400, 900);
+    expect(resolvedCover.front?.pageIndex).toBe(0);
+    expect(resolvedCover.staticOpposite).toBeNull();
+    expect(resolvedCover.back?.pageIndex).toBe(1);
+    expect(resolvedCover.under?.pageIndex).toBe(2);
+    renderer.renderCurlFrame(coverCapture, forwardGeom);
+
+    // Tab suspension / close calls `renderer.destroy()`, deleting tileTexture + frameTexture + curlDummyTexture + all 4 page FBOs
     renderer.destroy();
     expect(renderer.pageFboPool.activeSlotCount).toBe(0);
     expect(renderer.pageFboPool.allocatedBytes).toBe(0);

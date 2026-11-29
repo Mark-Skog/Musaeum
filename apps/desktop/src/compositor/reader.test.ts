@@ -326,3 +326,104 @@ describe('continuous scrolling', () => {
     expect(subject.locator.page).toBe(2);
   });
 });
+
+describe('physical page curl (Etapa 3B)', () => {
+  it('exposes outer-margin curlZones (min(84px, 16%)), disables them on horizontal zoom pan, and mirrors in RTL', () => {
+    const ltr = reader();
+    const zones0 = ltr.curlZones()!;
+    expect(zones0).not.toBeNull();
+    // On page 0: backward is null, forward is on the right outer margin (`<= 84px`)
+    expect(zones0.backward).toBeNull();
+    expect(zones0.forward).not.toBeNull();
+    const bandWidth = zones0.forward!.maxX - zones0.forward!.minX;
+    expect(bandWidth).toBeLessThanOrEqual(84);
+    expect(bandWidth).toBeGreaterThan(50);
+
+    // Center of page (~72%) rejects `pointerCurlStart`
+    expect(ltr.pointerCurlStart(500, 400, 0)).toBe(false);
+    expect(ltr.activeCurl).toBeNull();
+
+    // Zooming in with horizontal pan overflow disables `curlZones` so drag pans normally
+    ltr.setZoom(2.5, 0, undefined, false);
+    expect(ltr.canPanCurrentScreen()).toBe(true);
+    expect(ltr.curlZones()).toBeNull();
+
+    // RTL puts forward zone on the LEFT outer margin
+    const rtl = reader({ direction: 'R2L' });
+    const rtlZones = rtl.curlZones()!;
+    expect(rtlZones.backward).toBeNull();
+    expect(rtlZones.forward).not.toBeNull();
+    expect(rtlZones.forward!.minX).toBeLessThan(350);
+  });
+
+  it('commits margin drag past 38% or flick without frame jump, and cancels cleanly on short drag or Escape', () => {
+    const subject = reader();
+    const forwardBand = subject.curlZones()!.forward!;
+    const grabX = forwardBand.maxX - 12;
+    const grabY = (forwardBand.minY + forwardBand.maxY) * 0.75;
+
+    // 1. Short slow drag (< 38%) springs smoothly back to screen 0 without changing page
+    expect(subject.pointerCurlStart(grabX, grabY, 0)).toBe(true);
+    subject.pointerCurlMove(grabX - 60, grabY - 10, 40);
+    const beforeShortRelease = subject.activeCurl!.geometry.target;
+    subject.pointerCurlEnd(grabX - 60, grabY - 10, 120);
+    // Zero frame jump at exact moment of release
+    expect(subject.activeCurl!.geometry.target.x).toBeCloseTo(beforeShortRelease.x, 6);
+    expect(subject.currentScreen).toBe(0);
+    runFor(subject, 120, 900);
+    expect(subject.activeCurl).toBeNull();
+    expect(subject.currentScreen).toBe(0);
+
+    // 2. Escape / cancel mid-drag returns to screen 0 even past 50%
+    expect(subject.pointerCurlStart(grabX, grabY, 1200)).toBe(true);
+    subject.pointerCurlMove(grabX - 420, grabY - 20, 1250);
+    expect(subject.activeCurl!.geometry.progress).toBeGreaterThan(0.38);
+    subject.pointerCurlCancel(1260);
+    expect(subject.currentScreen).toBe(0);
+    runFor(subject, 1260, 900);
+    expect(subject.activeCurl).toBeNull();
+    expect(subject.currentScreen).toBe(0);
+
+    // 3. Brisk flick within 60 ms commits to screen 1 and settles cleanly
+    expect(subject.pointerCurlStart(grabX, grabY, 2400)).toBe(true);
+    subject.pointerCurlMove(grabX - 45, grabY, 2420);
+    subject.pointerCurlEnd(grabX - 110, grabY, 2450);
+    expect(subject.currentScreen).toBe(1);
+    expect(subject.activeCurl).not.toBeNull();
+    runFor(subject, 2450, 900);
+    expect(subject.activeCurl).toBeNull();
+    expect(subject.isMoving()).toBe(false);
+    expect(subject.locator.page).toBe(1);
+  });
+
+  it('runs ~440ms programmatic curl on keyboard turns and switches to fast-cut on rapid key repeat (> 3/s)', () => {
+    const subject = reader();
+    subject.key('ArrowRight', false, false, 100);
+    expect(subject.activeCurl).not.toBeNull();
+    expect(subject.activeCurl!.fromScreen).toBe(0);
+    expect(subject.activeCurl!.toScreen).toBe(1);
+    expect(subject.activeCurl!.geometry.radiusR).toBe(0);
+
+    subject.advance(100);
+    subject.advance(320); // 220 ms elapsed (< 440 ms): still mid-curl
+    expect(subject.activeCurl).not.toBeNull();
+    expect(subject.activeCurl!.geometry.radiusR).toBeGreaterThan(0.05);
+
+    subject.advance(560); // 460 ms elapsed (>= 440 ms): settled cleanly
+    expect(subject.activeCurl).toBeNull();
+    expect(subject.isMoving()).toBe(false);
+
+    // Rapid key repeat (> 3 turns within 1 second): finishes previous turn immediately and fast-cuts
+    subject.key('ArrowRight', false, false, 600);
+    subject.key('ArrowRight', false, false, 700);
+    subject.key('ArrowRight', false, false, 800);
+    expect(subject.currentScreen).toBe(4);
+    expect(subject.activeCurl!.fromScreen).toBe(3);
+    expect(subject.activeCurl!.toScreen).toBe(4);
+    // Fast-cut completes within 150 ms instead of 440 ms
+    subject.advance(800);
+    subject.advance(950);
+    expect(subject.activeCurl).toBeNull();
+    expect(subject.isMoving()).toBe(false);
+  });
+});

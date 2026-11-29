@@ -55,6 +55,18 @@ export interface WheelMessage {
   timeMs: number;
 }
 
+export interface CurlZoneBand {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+export interface CurlZones {
+  readonly forward: CurlZoneBand | null;
+  readonly backward: CurlZoneBand | null;
+}
+
 export type ToWorker =
   | InitMessage
   | ProbeRequest
@@ -62,6 +74,10 @@ export type ToWorker =
   | WheelMessage
   | { type: 'key'; key: string; ctrl: boolean; shift: boolean }
   | { type: 'pointer'; phase: 'down' | 'move' | 'up'; x: number; y: number }
+  | { type: 'pointer-curl-start'; x: number; y: number }
+  | { type: 'pointer-curl-move'; x: number; y: number }
+  | { type: 'pointer-curl-end'; x: number; y: number }
+  | { type: 'pointer-curl-cancel' }
   | { type: 'set-mode'; mode: ModeKind }
   | { type: 'set-animation'; on: boolean }
   | { type: 'set-page-turn-style'; pageTurnStyle: PageTurnStyle; animationPreference?: boolean }
@@ -116,6 +132,8 @@ export interface ReaderStatus {
   animationPreference: boolean;
   /** Effective page-turn style right now (`'none'` in continuous mode or reduced motion). */
   pageTurnStyle?: PageTurnStyle;
+  /** Outer margin drag hit-zones in device pixels when paginated `'curl'` is active without pan overflow. */
+  curlZones?: CurlZones | null;
   spreads: SpreadsSetting;
   zoom: number;
   page: number;

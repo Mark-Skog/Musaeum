@@ -228,7 +228,15 @@ export function collectTargetAndNeighbours(params: {
   neighbours.clear();
 
   targetScratch.clear();
-  reader.placeTarget(targetScratch);
+  const activeCurl = reader.activeCurl;
+  if (activeCurl !== null) {
+    reader.placeScreenAt(activeCurl.fromScreen, targetScratch);
+    if (activeCurl.toScreen !== activeCurl.fromScreen) {
+      reader.placeScreenAt(activeCurl.toScreen, targetScratch);
+    }
+  } else {
+    reader.placeTarget(targetScratch);
+  }
   const visibleTileCount = planner.collectWanted(targetScratch, viewWidth, viewHeight, wanted, 0);
 
   let totalNeighbourCells = 0;

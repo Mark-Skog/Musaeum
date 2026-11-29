@@ -5,6 +5,8 @@
  */
 
 import { TILE_SIZE } from '../protocol';
+import type { CurlGeometry } from './curl-math';
+import { CurlShaderPipeline } from './curl-shader';
 import type { QuadSink } from './frame-planner';
 import {
   type CapturedSpreadFbos,
@@ -139,6 +141,7 @@ export class TileRenderer implements QuadSink {
   private markVertexArray: WebGLVertexArrayObject | null = null;
   private markBuffer: WebGLBuffer | null = null;
   private markViewportUniform: WebGLUniformLocation | null = null;
+  private curlShader: CurlShaderPipeline | null = null;
   private readonly contextListeners = new AbortController();
   private destroyed = false;
   /** Marks dropped because a frame had more than `MAX_MARKS`. Should stay at zero. */
@@ -187,6 +190,7 @@ export class TileRenderer implements QuadSink {
         }
         event.preventDefault();
         this.pageFboPool.resetAfterContextLoss();
+        this.curlShader?.resetAfterContextLoss();
         onContextLost();
       },
       { signal },
@@ -274,6 +278,15 @@ export class TileRenderer implements QuadSink {
     gl.enableVertexAttribArray(3);
     gl.vertexAttribPointer(3, 3, gl.FLOAT, false, markStride, 44);
     gl.vertexAttribDivisor(3, 1);
+
+    if (this.curlShader === null) {
+      this.curlShader = new CurlShaderPipeline(gl, linkProgram);
+    } else {
+      this.curlShader.recreate(linkProgram);
+    }
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
     gl.bindVertexArray(this.tileVertexArray);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.tileBuffer);
     gl.useProgram(program);
@@ -636,6 +649,28 @@ export class TileRenderer implements QuadSink {
   }
 
   /**
+   * Draws one physical page-curl frame directly to the main canvas from `CapturedSpreadFbos` and
+   * `CurlGeometry`, then restores the tile program and unit-0 texture array bindings.
+   */
+  renderCurlFrame(fbos: CapturedSpreadFbos, geometry: CurlGeometry): void {
+    if (this.destroyed || this.curlShader === null) {
+      return;
+    }
+    this.quadCount = 0;
+    this.markCount = 1;
+    const width = Math.max(1, this.canvas.width);
+    const height = Math.max(1, this.canvas.height);
+    this.curlShader.draw(width, height, fbos, geometry, BACKDROP_COLOR);
+
+    const { gl } = this;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tileTexture);
+    gl.useProgram(this.tileProgram);
+    gl.bindVertexArray(this.tileVertexArray);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.tileBuffer);
+  }
+
+  /**
    * Explicitly deletes all GPU textures, buffers, vertex arrays, shader programs and framebuffers,
    * shrinks the `OffscreenCanvas` to `0x0`, and releases the WebGL2 context immediately without
    * triggering a spurious `webglcontextrestored` cycle.
@@ -650,6 +685,8 @@ export class TileRenderer implements QuadSink {
     this.markCount = 1;
 
     this.pageFboPool.destroy();
+    this.curlShader?.destroy();
+    this.curlShader = null;
 
     const { gl } = this;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);

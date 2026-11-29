@@ -33,7 +33,12 @@ import {
   RingDelivery,
   type TileConsumer,
 } from './delivery';
-import { FramePlanner, TileList, wantedScale } from './frame-planner';
+import {
+  FramePlanner,
+  type QuadSink,
+  TileList,
+  wantedScale,
+} from './frame-planner';
 import { Annotator } from './annotator';
 import { parseGeometry } from './layout';
 import type {
@@ -68,6 +73,11 @@ const IDLE_AFTER_MS = 400;
 const SAVE_AFTER_MS = 400;
 const HUD_INTERVAL_MS = 500;
 const CLOCK_SAMPLES = 16;
+
+const NOOP_QUAD_SINK: QuadSink = {
+  plate(): void {},
+  tile(): void {},
+};
 
 function post(message: FromWorker): void {
   scope.postMessage(message);
@@ -248,11 +258,13 @@ class Compositor {
         reader.key(message.key, message.ctrl, message.shift, now);
         break;
       case 'pointer': {
-        // A press on text selects; anywhere else it pans, as it always did.
+        // A press on text selects; anywhere else it pans (or slides in `'slide'` mode).
         const placed = this.current;
         if (message.phase === 'down') {
           if (!this.annotator.pointerDown(message.x, message.y, now, placed)) {
-            reader.pointerDown(message.x, message.y, now);
+            if (reader.effectivePageTurnStyle !== 'curl' || reader.canPanCurrentScreen()) {
+              reader.pointerDown(message.x, message.y, now);
+            }
           }
         } else if (message.phase === 'move') {
           if (!this.annotator.pointerMove(message.x, message.y, placed)) {
@@ -263,6 +275,18 @@ class Compositor {
         }
         break;
       }
+      case 'pointer-curl-start':
+        reader.pointerCurlStart(message.x, message.y, now);
+        break;
+      case 'pointer-curl-move':
+        reader.pointerCurlMove(message.x, message.y, now);
+        break;
+      case 'pointer-curl-end':
+        reader.pointerCurlEnd(message.x, message.y, now);
+        break;
+      case 'pointer-curl-cancel':
+        reader.pointerCurlCancel(now);
+        break;
       case 'chars':
         this.annotator.setChars(message.page, message.buffer);
         break;
@@ -303,7 +327,7 @@ class Compositor {
         reader.setSpreads(message.spreads);
         break;
       case 'turn':
-        reader.turn(message.step);
+        reader.turn(message.step, now);
         break;
       case 'go-to-page':
         if (Number.isSafeInteger(message.page) && message.page >= 0 && message.page < reader.pageCount) {
@@ -491,15 +515,30 @@ class Compositor {
       after.v !== before.v ||
       after.u !== before.u;
 
-    this.current.clear();
-    this.reader.placeCurrent(this.current);
+    const activeCurl = this.reader.activeCurl;
     const { viewWidth, viewHeight } = this;
-    this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, this.renderer);
-    // Marks and the selection go over the very pages this frame drew.
-    this.annotator.want(this.current, now);
-    this.annotator.draw(this.renderer, this.current);
-    this.updateDemand(now);
-    this.renderer.flush();
+    if (activeCurl !== null) {
+      this.current.clear();
+      this.reader.placeScreenAt(activeCurl.fromScreen, this.current);
+      if (activeCurl.toScreen !== activeCurl.fromScreen) {
+        this.reader.placeScreenAt(activeCurl.toScreen, this.current);
+      }
+      // Keep LRU touches, missing-placeholder tracking and counters fresh without emitting quads.
+      this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, NOOP_QUAD_SINK);
+      this.annotator.want(this.current, now);
+      const fbos = this.captureSpreadFbos(activeCurl.fromScreen, activeCurl.toScreen, now);
+      this.updateDemand(now);
+      this.renderer.renderCurlFrame(fbos, activeCurl.geometry);
+    } else {
+      this.current.clear();
+      this.reader.placeCurrent(this.current);
+      this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, this.renderer);
+      // Marks and the selection go over the very pages this frame drew.
+      this.annotator.want(this.current, now);
+      this.annotator.draw(this.renderer, this.current);
+      this.updateDemand(now);
+      this.renderer.flush();
+    }
 
     const workMs = performance.now() - workStarted;
     this.measureFrame(now, frameInterval, workMs, uploadMs, moved);
@@ -610,6 +649,7 @@ class Compositor {
       animating: reader.mode.kind === 'paginated' && reader.mode.animate,
       animationPreference: reader.animationPreference,
       pageTurnStyle: reader.effectivePageTurnStyle,
+      curlZones: reader.curlZones(),
       spreads: reader.spreads,
       zoom: reader.zoomFactor,
       page: snapshot.page,

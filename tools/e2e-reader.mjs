@@ -29,6 +29,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { closeApp } from './lib/cdp.mjs';
+
 const root = resolve(import.meta.dirname, '..');
 
 function parseArguments(argv) {
@@ -215,23 +217,7 @@ async function launch(app, args) {
 
 /** Closes the window the way its close button would, and waits for the program to end. */
 async function close(reader) {
-  reader.cdp.close();
-  execFileSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      `$p = Get-Process -Id ${reader.child.pid} -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() }`,
-    ],
-    { windowsHide: true },
-  );
-  const code = await Promise.race([reader.exited, delay(15_000).then(() => 'timeout')]);
-  if (code === 'timeout') {
-    reader.child.kill();
-    throw new Error('the reader did not close when asked');
-  }
-  return code;
+  return closeApp(reader);
 }
 
 const inspect = (cdp) => cdp.evaluate('window.musaeumE2E.inspect()');

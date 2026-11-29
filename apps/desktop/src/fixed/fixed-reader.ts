@@ -12,7 +12,13 @@ import type { RegionSelection, Tool } from '../compositor/annotator';
 import { invoke } from '@tauri-apps/api/core';
 
 import { Samples } from '../bench/metrics';
-import type { FromWorker, Inspection, ReaderStatus, ToWorker } from '../compositor/messages';
+import type {
+  CurlZoneBand,
+  FromWorker,
+  Inspection,
+  ReaderStatus,
+  ToWorker,
+} from '../compositor/messages';
 import { type DeliveryEvidence, type DeliveryPlan, planDelivery } from '../delivery-select';
 import { mainThreadSeesHostWrites, probeSharedBuffer } from '../probe';
 import {
@@ -246,6 +252,28 @@ async function openFirstWorkingPath(
   throw new Error(`no delivery path can be used: ${JSON.stringify(plan.rejected)}`);
 }
 
+function hasOpenOverlayOrMenu(): boolean {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return false;
+  }
+  return document.querySelector('.modal-overlay, .context-menu-portal, .popover') !== null;
+}
+
+function pointInCurlBand(
+  x: number,
+  y: number,
+  band: CurlZoneBand | null | undefined,
+): boolean {
+  return (
+    band !== null &&
+    band !== undefined &&
+    x >= band.minX &&
+    x <= band.maxX &&
+    y >= band.minY &&
+    y <= band.maxY
+  );
+}
+
 /**
  * Sends what the pointer and the keyboard do to the compositor, in device pixels. `status` gives
  * what the reading bar last showed, which the shortcuts that act like its controls start from.
@@ -254,6 +282,7 @@ function forwardInput(
   canvas: HTMLCanvasElement,
   send: (message: ToWorker) => void,
   status: () => ReaderStatus | null,
+  currentTool: () => Tool,
   shortcuts: boolean,
   signal: AbortSignal,
 ): void {
@@ -264,6 +293,26 @@ function forwardInput(
       y: (event.clientY - box.top) * devicePixelRatio,
     };
   };
+
+  let curlGesture: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    dragged: boolean;
+  } | null = null;
+
+  const cancelCurlGesture = (): void => {
+    if (curlGesture === null) {
+      return;
+    }
+    const { pointerId } = curlGesture;
+    curlGesture = null;
+    if (typeof canvas.hasPointerCapture === 'function' && canvas.hasPointerCapture(pointerId)) {
+      canvas.releasePointerCapture(pointerId);
+    }
+    send({ type: 'pointer-curl-cancel' });
+  };
+
   canvas.addEventListener(
     'wheel',
     (event) => {
@@ -288,8 +337,30 @@ function forwardInput(
       if (event.button !== 0) {
         return;
       }
+      const pt = at(event);
+      const shown = status();
+      const zones = shown?.curlZones ?? null;
+      const canStartMarginCurl =
+        shown !== null &&
+        shown.mode === 'paginated' &&
+        shown.pageTurnStyle === 'curl' &&
+        currentTool() === 'text' &&
+        zones !== null &&
+        !hasOpenOverlayOrMenu() &&
+        (pointInCurlBand(pt.x, pt.y, zones.forward) || pointInCurlBand(pt.x, pt.y, zones.backward));
+
       canvas.setPointerCapture(event.pointerId);
-      send({ type: 'pointer', phase: 'down', ...at(event) });
+      if (canStartMarginCurl) {
+        curlGesture = {
+          pointerId: event.pointerId,
+          startX: pt.x,
+          startY: pt.y,
+          dragged: false,
+        };
+        send({ type: 'pointer-curl-start', x: pt.x, y: pt.y });
+        return;
+      }
+      send({ type: 'pointer', phase: 'down', ...pt });
     },
     { signal },
   );
@@ -299,29 +370,86 @@ function forwardInput(
   canvas.addEventListener(
     'pointermove',
     (event) => {
+      const pt = at(event);
+      if (curlGesture !== null && curlGesture.pointerId === event.pointerId) {
+        if (
+          !curlGesture.dragged &&
+          Math.hypot(pt.x - curlGesture.startX, pt.y - curlGesture.startY) >= 4 * devicePixelRatio
+        ) {
+          curlGesture.dragged = true;
+        }
+        send({ type: 'pointer-curl-move', x: pt.x, y: pt.y });
+        return;
+      }
       if (canvas.hasPointerCapture(event.pointerId)) {
-        send({ type: 'pointer', phase: 'move', ...at(event) });
+        send({ type: 'pointer', phase: 'move', ...pt });
       } else if (event.timeStamp - lastHover > 60) {
         lastHover = event.timeStamp;
-        send({ type: 'hover', ...at(event) });
+        send({ type: 'hover', ...pt });
       }
     },
     { signal },
   );
-  const end = (event: PointerEvent): void => {
-    if (event.type === 'pointerup' && event.button !== 0 && !canvas.hasPointerCapture(event.pointerId)) {
-      return;
-    }
-    if (canvas.hasPointerCapture(event.pointerId)) {
-      canvas.releasePointerCapture(event.pointerId);
-    }
-    send({ type: 'pointer', phase: 'up', ...at(event) });
-  };
-  canvas.addEventListener('pointerup', end, { signal });
-  canvas.addEventListener('pointercancel', end, { signal });
+  canvas.addEventListener(
+    'pointerup',
+    (event: PointerEvent) => {
+      const pt = at(event);
+      if (curlGesture !== null && curlGesture.pointerId === event.pointerId) {
+        const { dragged, startX, startY } = curlGesture;
+        curlGesture = null;
+        if (canvas.hasPointerCapture(event.pointerId)) {
+          canvas.releasePointerCapture(event.pointerId);
+        }
+        if (dragged) {
+          send({ type: 'pointer-curl-end', x: pt.x, y: pt.y });
+        } else {
+          // Stationary click inside the outer margin: cancel curl and pass click through cleanly.
+          send({ type: 'pointer-curl-cancel' });
+          send({ type: 'pointer', phase: 'down', x: startX, y: startY });
+          send({ type: 'pointer', phase: 'up', ...pt });
+        }
+        return;
+      }
+      if (event.button !== 0 && !canvas.hasPointerCapture(event.pointerId)) {
+        return;
+      }
+      if (canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+      send({ type: 'pointer', phase: 'up', ...pt });
+    },
+    { signal },
+  );
+  canvas.addEventListener(
+    'pointercancel',
+    (event: PointerEvent) => {
+      if (curlGesture !== null && curlGesture.pointerId === event.pointerId) {
+        cancelCurlGesture();
+        return;
+      }
+      if (canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+      send({ type: 'pointer', phase: 'up', ...at(event) });
+    },
+    { signal },
+  );
+  window.addEventListener(
+    'blur',
+    () => {
+      cancelCurlGesture();
+    },
+    { signal },
+  );
   window.addEventListener(
     'keydown',
     (event) => {
+      if (event.key === 'Escape' && curlGesture !== null) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        cancelCurlGesture();
+        return;
+      }
       const target = event.target as HTMLElement | null;
       const typing =
         target !== null &&
@@ -362,6 +490,7 @@ function forwardInput(
 export class FixedReader {
   private finished = false;
   private lastStatus: ReaderStatus | null = null;
+  private activeTool: Tool = 'text';
   private readonly inspections: ((inspection: Inspection) => void)[] = [];
   private readonly savedStates: SavedReadingState[] = [];
   private readonly listeners = new AbortController();
@@ -664,6 +793,7 @@ export class FixedReader {
       canvas,
       (message) => this.send(message),
       () => this.lastStatus,
+      () => this.activeTool,
       config.shortcuts,
       this.listeners.signal,
     );
@@ -751,6 +881,7 @@ export class FixedReader {
   }
 
   setTool(tool: Tool): void {
+    this.activeTool = tool;
     this.send({ type: 'set-tool', tool });
   }
 

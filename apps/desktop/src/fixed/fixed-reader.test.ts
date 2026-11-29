@@ -524,6 +524,139 @@ describe('FixedReader session lifecycle and shared-buffer serialization', () => 
     expect(activeSessions).toBe(0);
     expect(closeCalls).toEqual([1, 2]);
   });
+
+  it('disambiguates outer-margin pointer-curl drags from center text selection and cancels on Escape', async () => {
+    installDefaultHostMock();
+    const sentMessages: ToWorker[] = [];
+    const canvasHandlers = new Map<string, (ev: Record<string, unknown>) => void>();
+    const windowHandlers = new Map<string, (ev: Record<string, unknown>) => void>();
+    let capturedId: number | null = null;
+
+    class CapturingWorker {
+      private readonly listeners = new Set<(event: MessageEvent<FromWorker>) => void>();
+
+      addEventListener(type: string, cb: EventListenerOrEventListenerObject): void {
+        if (type === 'message' && typeof cb === 'function') {
+          this.listeners.add(cb as (event: MessageEvent<FromWorker>) => void);
+        }
+      }
+      removeEventListener(type: string, cb: EventListenerOrEventListenerObject): void {
+        if (type === 'message' && typeof cb === 'function') {
+          this.listeners.delete(cb as (event: MessageEvent<FromWorker>) => void);
+        }
+      }
+      terminate(): void {
+        this.listeners.clear();
+      }
+      private emit(data: FromWorker): void {
+        for (const listener of [...this.listeners]) {
+          listener({ data } as MessageEvent<FromWorker>);
+        }
+      }
+      postMessage(raw: ToWorker): void {
+        sentMessages.push(raw);
+        queueMicrotask(() => {
+          if (raw.type === 'init') {
+            this.emit({ type: 'ready', gpu: 'mock', pageCount: 10, clockRttMs: 0.1 });
+            this.emit({
+              type: 'status',
+              mode: 'paginated',
+              animating: true,
+              animationPreference: true,
+              pageTurnStyle: 'curl',
+              curlZones: {
+                forward: { minX: 620, maxX: 700, minY: 40, maxY: 560 },
+                backward: null,
+              },
+              spreads: 'single',
+              zoom: 1,
+              page: 0,
+              pageCount: 10,
+              u: 0,
+              v: 0,
+              progress: 0,
+            });
+          } else if (raw.type === 'flush') {
+            this.emit({ type: 'flushed' });
+          }
+        });
+      }
+    }
+
+    (globalThis as Record<string, unknown>).Worker = CapturingWorker;
+    ((globalThis as Record<string, unknown>).window as Record<string, unknown>).addEventListener = (
+      type: string,
+      cb: (ev: Record<string, unknown>) => void,
+    ) => {
+      windowHandlers.set(type, cb);
+    };
+
+    const testCanvas = {
+      clientWidth: 800,
+      clientHeight: 600,
+      style: { cursor: '' },
+      addEventListener: (type: string, cb: (ev: Record<string, unknown>) => void) => {
+        canvasHandlers.set(type, cb);
+      },
+      setPointerCapture: (id: number) => {
+        capturedId = id;
+      },
+      hasPointerCapture: (id: number) => capturedId === id,
+      releasePointerCapture: () => {
+        capturedId = null;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      transferControlToOffscreen: () => ({ width: 800, height: 600 }) as unknown as OffscreenCanvas,
+    } as unknown as HTMLCanvasElement;
+
+    const { FixedReader } = await import('./fixed-reader');
+    const reader = await FixedReader.open({
+      options: { ...makeOptions(), delivery: 'a' },
+      canvas: testCanvas,
+      document: 'curl-disambig.pdf',
+      pageTurnStyle: 'curl',
+      shortcuts: false,
+      bench: null,
+    });
+    await reader.ready();
+    sentMessages.length = 0;
+
+    // 1. Drag in center of page (400, 300) -> normal `pointer` events for text selection/annotations
+    canvasHandlers.get('pointerdown')?.({ button: 0, pointerId: 1, clientX: 400, clientY: 300 });
+    canvasHandlers.get('pointermove')?.({ button: 0, pointerId: 1, clientX: 350, clientY: 300, timeStamp: 16 });
+    canvasHandlers.get('pointerup')?.({ type: 'pointerup', button: 0, pointerId: 1, clientX: 350, clientY: 300 });
+    expect(sentMessages.map((m) => m.type)).toEqual(['pointer', 'pointer', 'pointer']);
+
+    sentMessages.length = 0;
+
+    // 2. Drag from outer right margin (660, 480) -> `pointer-curl-start` -> `pointer-curl-move` -> `pointer-curl-end`
+    canvasHandlers.get('pointerdown')?.({ button: 0, pointerId: 2, clientX: 660, clientY: 480 });
+    canvasHandlers.get('pointermove')?.({ button: 0, pointerId: 2, clientX: 520, clientY: 460, timeStamp: 32 });
+    canvasHandlers.get('pointerup')?.({ type: 'pointerup', button: 0, pointerId: 2, clientX: 380, clientY: 450 });
+    expect(sentMessages.map((m) => m.type)).toEqual([
+      'pointer-curl-start',
+      'pointer-curl-move',
+      'pointer-curl-end',
+    ]);
+
+    sentMessages.length = 0;
+
+    // 3. Escape mid-drag -> `pointer-curl-cancel`
+    canvasHandlers.get('pointerdown')?.({ button: 0, pointerId: 3, clientX: 660, clientY: 480 });
+    canvasHandlers.get('pointermove')?.({ button: 0, pointerId: 3, clientX: 500, clientY: 470, timeStamp: 64 });
+    windowHandlers.get('keydown')?.({
+      key: 'Escape',
+      preventDefault: () => {},
+      stopImmediatePropagation: () => {},
+    });
+    expect(sentMessages.map((m) => m.type)).toEqual([
+      'pointer-curl-start',
+      'pointer-curl-move',
+      'pointer-curl-cancel',
+    ]);
+
+    await reader.close();
+  });
 });
 
 describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', () => {
@@ -608,6 +741,7 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       uniform1f: () => {},
       uniform2f: () => {},
       uniform3fv: () => {},
+      uniform4f: () => {},
       createTexture: () => ({ kind: 'texture', id: nextHandle++ }),
       activeTexture: () => {},
       bindTexture: () => {},
@@ -664,18 +798,18 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       () => restoredCount++,
     );
 
-    // 4 shaders compiled across 2 programs, immediately detached & deleted after linking
-    expect(deletedShaders).toHaveLength(4);
+    // 6 shaders compiled across 3 programs (tile, mark, curl), immediately detached & deleted after linking
+    expect(deletedShaders).toHaveLength(6);
 
     // Destroy deterministically releases every GPU allocation and loses the WebGL2 context once
     renderer.destroy();
     renderer.destroy(); // Idempotent
 
-    expect(deletedTextures).toHaveLength(2); // tile 2D_ARRAY + frame 2D texture
+    expect(deletedTextures).toHaveLength(3); // tile 2D_ARRAY + frame 2D + curl 1x1 dummy 2D texture
     expect(deletedFramebuffers).toHaveLength(1);
-    expect(deletedBuffers).toHaveLength(2); // tileBuffer + markBuffer
-    expect(deletedVaos).toHaveLength(2); // tileVertexArray + markVertexArray
-    expect(deletedPrograms).toHaveLength(2); // tileProgram + markProgram
+    expect(deletedBuffers).toHaveLength(3); // tileBuffer + markBuffer + curlBuffer
+    expect(deletedVaos).toHaveLength(3); // tileVertexArray + markVertexArray + curlVertexArray
+    expect(deletedPrograms).toHaveLength(3); // tileProgram + markProgram + curlProgram
     expect(fakeOffscreen.width).toBe(0);
     expect(fakeOffscreen.height).toBe(0);
     expect(loseContextCalls).toBe(1);
@@ -683,11 +817,17 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
     expect(restoredCount).toBe(0);
   });
 
-  it('deletes 100% of PageFboPool textures and framebuffers on releaseIdle() and TileRenderer.destroy()', async () => {
+  it('deletes 100% of PageFboPool and CurlShaderPipeline GPU resources after full curl rendering, releaseIdle(), and TileRenderer.destroy()', async () => {
     const createdTextures: { id: number }[] = [];
     const deletedTextures: { id: number }[] = [];
     const createdFbos: { id: number }[] = [];
     const deletedFbos: { id: number }[] = [];
+    const createdBuffers: { id: number }[] = [];
+    const deletedBuffers: { id: number }[] = [];
+    const createdVaos: { id: number }[] = [];
+    const deletedVaos: { id: number }[] = [];
+    const createdPrograms: { id: number }[] = [];
+    const deletedPrograms: { id: number }[] = [];
     let nextHandle = 1;
 
     const mockGl = {
@@ -730,19 +870,24 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       getShaderParameter: () => true,
       getShaderInfoLog: () => '',
       deleteShader: () => {},
-      createProgram: () => ({ id: nextHandle++ }),
+      createProgram: () => {
+        const p = { id: nextHandle++ };
+        createdPrograms.push(p);
+        return p;
+      },
       attachShader: () => {},
       detachShader: () => {},
       linkProgram: () => {},
       getProgramParameter: () => true,
       getProgramInfoLog: () => '',
       useProgram: () => {},
-      deleteProgram: () => {},
+      deleteProgram: (p: { id: number }) => deletedPrograms.push(p),
       getUniformLocation: () => ({ id: nextHandle++ }),
       uniform1i: () => {},
       uniform1f: () => {},
       uniform2f: () => {},
       uniform3fv: () => {},
+      uniform4f: () => {},
       createTexture: () => {
         const t = { id: nextHandle++ };
         createdTextures.push(t);
@@ -756,17 +901,25 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       generateMipmap: () => {},
       pixelStorei: () => {},
       deleteTexture: (t: { id: number }) => deletedTextures.push(t),
-      createBuffer: () => ({ id: nextHandle++ }),
+      createBuffer: () => {
+        const b = { id: nextHandle++ };
+        createdBuffers.push(b);
+        return b;
+      },
       bindBuffer: () => {},
       bufferData: () => {},
       bufferSubData: () => {},
-      deleteBuffer: () => {},
-      createVertexArray: () => ({ id: nextHandle++ }),
+      deleteBuffer: (b: { id: number }) => deletedBuffers.push(b),
+      createVertexArray: () => {
+        const v = { id: nextHandle++ };
+        createdVaos.push(v);
+        return v;
+      },
       bindVertexArray: () => {},
       enableVertexAttribArray: () => {},
       vertexAttribPointer: () => {},
       vertexAttribDivisor: () => {},
-      deleteVertexArray: () => {},
+      deleteVertexArray: (v: { id: number }) => deletedVaos.push(v),
       createFramebuffer: () => {
         const f = { id: nextHandle++ };
         createdFbos.push(f);
@@ -797,7 +950,35 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       () => {},
     );
 
-    // Allocate 4 spread FBOs with tiles + marks
+    const { evaluateProgrammaticCurl } = await import('../compositor/curl-math');
+    const { Annotator } = await import('../compositor/annotator');
+    const { FramePlanner } = await import('../compositor/frame-planner');
+    const { Reader } = await import('../compositor/reader');
+    const { TileCache } = await import('../compositor/tile-cache');
+
+    const widths = new Float32Array([600, 600, 600, 600]);
+    const heights = new Float32Array([800, 800, 800, 800]);
+    const docReader = new Reader(
+      { widths, heights, pageLayout: 'TwoPageRight', direction: 'L2R' },
+      { devicePixelRatio: 1, comfortableScale: 1.5, prefersReducedMotion: false, pageTurnStyle: 'curl' },
+      null,
+    );
+    docReader.resize(1280, 800);
+    docReader.goToPage(1);
+    const cache = new TileCache(renderer.layers);
+    const planner = new FramePlanner(widths, heights, cache);
+    const annotator = new Annotator(widths, heights, () => {});
+
+    // Exercise asymmetric odd-final-page double-spread FBO capture (spread 1=[1,2] -> spread 2=[3,BLANK]) + curl shader draw pass
+    const spreadFbos = renderer.captureSpreadFbos(
+      { reader: docReader, widths, heights, cache, planner, annotator, frameNumber: 1, nowMs: 100 },
+      1,
+      2,
+    );
+    renderer.renderCurlFrame(spreadFbos, evaluateProgrammaticCurl(0.45, 0.75, true, 'forward', false));
+    expect(renderer.pageFboPool.activeSlotCount).toBe(3);
+
+    // Also exercise full 4-slot double-spread FBOs + curl shader draw pass
     for (const [slot, page] of [
       ['currLeft', 0],
       ['currRight', 1],
@@ -824,9 +1005,15 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
     expect(renderer.pageFboPool.activeSlotCount).toBe(0);
     expect(renderer.pageFboPool.allocatedBytes).toBe(0);
 
-    // Allocate 2 single-page FBOs (`curr`, `next`), then immediately destroy renderer on tab close
-    renderer.renderPageToFbo('curr', 4, { x: 0, y: 0, width: 500, height: 700 }, 1, (s, w, h) => s.plate(0, 0, w, h), { nowMs: 3000 });
-    renderer.renderPageToFbo('next', 5, { x: 0, y: 0, width: 500, height: 700 }, 1, (s, w, h) => s.plate(0, 0, w, h), { nowMs: 3000 });
+    // Exercise single-page curl render (`curr`, `next`), then immediately destroy renderer on tab close
+    docReader.setSpreads('single');
+    docReader.goToPage(0);
+    const singleFbos = renderer.captureSpreadFbos(
+      { reader: docReader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 3000 },
+      0,
+      1,
+    );
+    renderer.renderCurlFrame(singleFbos, evaluateProgrammaticCurl(0.35, 0.75, false, 'forward', false));
     expect(renderer.pageFboPool.activeSlotCount).toBe(2);
 
     renderer.destroy();
@@ -835,6 +1022,15 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
     );
     expect(deletedFbos.map((f) => f.id).sort((a, b) => a - b)).toEqual(
       createdFbos.map((f) => f.id).sort((a, b) => a - b),
+    );
+    expect(deletedBuffers.map((b) => b.id).sort((a, b) => a - b)).toEqual(
+      createdBuffers.map((b) => b.id).sort((a, b) => a - b),
+    );
+    expect(deletedVaos.map((v) => v.id).sort((a, b) => a - b)).toEqual(
+      createdVaos.map((v) => v.id).sort((a, b) => a - b),
+    );
+    expect(deletedPrograms.map((p) => p.id).sort((a, b) => a - b)).toEqual(
+      createdPrograms.map((p) => p.id).sort((a, b) => a - b),
     );
   });
 });
