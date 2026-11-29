@@ -42,7 +42,9 @@ import {
   openBooksInTabs,
   openBookTab,
   prevTab,
+  type BookTab,
   type ReaderTabSnapshot,
+  reorderBookTab,
   selectTabByIndex,
   setTabSnapshot,
   type TabId,
@@ -88,6 +90,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
   const lastLibraryLocationRef = useRef<string | null>(null);
   const opened = useRef(0);
   const libraryActionsRef = useRef<((action: LibraryMenuAction) => void) | null>(null);
+  const openBookDetailsRef = useRef<((book: BookRow, restoreFocusTo?: HTMLElement | null) => void) | null>(null);
   const [exchangeBusy, setExchangeBusy] = useState(false);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [pendingBulkOpen, setPendingBulkOpen] = useState<BookRow[] | null>(null);
@@ -198,6 +201,21 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
     consumedTargets.current.clear();
     transitionTabs(closeAllBookTabs);
   }, [transitionTabs]);
+
+  const handleReorderTab = useCallback((fromIndex: number, toIndex: number) => {
+    setTabs((prev) => reorderBookTab(prev, fromIndex, toIndex));
+  }, []);
+
+  const handleOpenTabDetails = useCallback((tab: BookTab, triggerEl: HTMLElement | null) => {
+    const row = tab.book ?? rows.current.rows.find((candidate) => candidate.documentId === tab.documentId);
+    if (row !== undefined) {
+      openBookDetailsRef.current?.(row, triggerEl);
+    }
+  }, []);
+
+  const handleOpenReaderDetails = useCallback((book: BookRow, restoreFocusTo?: HTMLElement | null) => {
+    openBookDetailsRef.current?.(book, restoreFocusTo);
+  }, []);
 
   const copyBookFiles = useCallback(
     (documentIds: number[]) => {
@@ -656,6 +674,8 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
           onCloseOtherTabs={handleCloseOtherTabs}
           onCloseTabsToRight={handleCloseTabsToRight}
           onCloseAllTabs={handleCloseAllTabs}
+          onReorderTab={handleReorderTab}
+          onTabDetails={handleOpenTabDetails}
           onCopyTabFile={(docId) => copyBookFiles([docId])}
           onRevealTabFile={revealBookFile}
           onMenuAction={handleTitleBarMenuAction}
@@ -684,6 +704,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
               calibreRequest={calibreRequest}
               onPreferences={openPreferences}
               actionsRef={libraryActionsRef}
+              openBookDetailsRef={openBookDetailsRef}
               onExchangeBusyChange={setExchangeBusy}
               onWorkSaved={handleWorkSaved}
               onRootRemoved={handleRootRemoved}
@@ -718,6 +739,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
                 consumedTargets.current.set(activeTab.id, activeTab.targetSeq);
               }}
               onPreferences={openPreferences}
+              onOpenBookDetails={handleOpenReaderDetails}
               isFullscreen={chrome.fullscreen}
               onToggleFullscreen={() => void chrome.toggleFullscreen()}
               onReaderShortcut={handleReaderShortcut}

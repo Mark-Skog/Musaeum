@@ -594,6 +594,33 @@ export function mergeWorksInTabs(
   return changed ? { ...state, bookTabs: nextBookTabs } : state;
 }
 
+/**
+ * Moves a book tab from `fromIndex` to `toIndex` within `state.bookTabs`, preserving `'home'`
+ * immutably at position 0, `activeTabId`, and every `ReaderTabSnapshot`.
+ * Out-of-bounds, non-integer, or equal indices return `state` unchanged without mutation.
+ */
+export function reorderBookTab(state: TabsState, fromIndex: number, toIndex: number): TabsState {
+  const count = state.bookTabs.length;
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    fromIndex >= count ||
+    toIndex < 0 ||
+    toIndex >= count ||
+    fromIndex === toIndex
+  ) {
+    return state;
+  }
+  const nextBookTabs = [...state.bookTabs];
+  const [moved] = nextBookTabs.splice(fromIndex, 1);
+  nextBookTabs.splice(toIndex, 0, moved);
+  return {
+    ...state,
+    bookTabs: nextBookTabs,
+  };
+}
+
 /** Clears a one-shot navigation target once the reader has jumped to it. */
 export function clearTabTarget(state: TabsState, tabId: string): TabsState {
   const idx = state.bookTabs.findIndex((tab) => tab.id === tabId);

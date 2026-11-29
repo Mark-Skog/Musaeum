@@ -18,6 +18,7 @@ export const common = {
   'common.tabs.closeOthers': 'Fechar outras abas',
   'common.tabs.closeRight': 'Fechar abas à direita',
   'common.tabs.closeAll': 'Fechar todas as abas',
+  'common.tabs.bookDetails': 'Detalhes do livro…',
   'common.tabs.goHome': 'Ir para a Biblioteca',
   'common.tabs.confirmBulkTitle': 'Abrir {count} livros em abas?',
   'common.tabs.confirmBulkMessage': 'Apenas o primeiro livro será carregado agora; as demais abas ficarão suspensas até serem selecionadas.',

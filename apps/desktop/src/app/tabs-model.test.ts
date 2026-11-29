@@ -26,6 +26,7 @@ import {
   orderedTabIds,
   prevTab,
   type ReaderTabSnapshot,
+  reorderBookTab,
   resolveFixedSnapshotZoom,
   selectTabByIndex,
   setTabSnapshot,
@@ -314,5 +315,47 @@ describe('tabs-model pure state machine', () => {
     // Close other tabs / tabs to right from `'home'` closes all book tabs
     expect(closeOtherTabs(state, HOME_TAB_ID).bookTabs).toEqual([]);
     expect(closeTabsToRight(state, HOME_TAB_ID).bookTabs).toEqual([]);
+  });
+
+  it('reorders book tabs immutably while keeping Home at index 0, activeTabId, and snapshots intact', () => {
+    let state = createInitialTabsState();
+    expect(reorderBookTab(state, 0, 1)).toBe(state);
+
+    for (let id = 1; id <= 4; id++) {
+      state = openBookTab(state, sampleBook(id, `Book ${id}`));
+    }
+    const snap2: ReaderTabSnapshot = { layout: 'fixed', page: 7, zoom: 1.5, fitMode: 'manual' };
+    const snap4: ReaderTabSnapshot = { layout: 'flow', readerCfi: 'epubcfi(/6/4!/4/2)', progress: 0.42 };
+    state = setTabSnapshot(state, bookTabId(2), snap2);
+    state = setTabSnapshot(state, bookTabId(4), snap4);
+    state = activateTab(state, bookTabId(2));
+
+    const originalOrder = state.bookTabs.map((t) => t.documentId);
+    expect(originalOrder).toEqual([1, 2, 3, 4]);
+
+    // Out-of-bounds, non-integer, or equal indices return exact same state without mutating bookTabs
+    expect(reorderBookTab(state, 1, 1)).toBe(state);
+    expect(reorderBookTab(state, -1, 2)).toBe(state);
+    expect(reorderBookTab(state, 0, 4)).toBe(state);
+    expect(reorderBookTab(state, 4, 0)).toBe(state);
+    expect(reorderBookTab(state, 1.5, 2)).toBe(state);
+    expect(reorderBookTab(state, Number.NaN, 1)).toBe(state);
+    expect(state.bookTabs.map((t) => t.documentId)).toEqual([1, 2, 3, 4]);
+
+    // Move index 0 (`doc:1`) forward to index 2 -> [2, 3, 1, 4]
+    const movedForward = reorderBookTab(state, 0, 2);
+    expect(movedForward.bookTabs.map((t) => t.documentId)).toEqual([2, 3, 1, 4]);
+    expect(orderedTabIds(movedForward)).toEqual(['home', 'doc:2', 'doc:3', 'doc:1', 'doc:4']);
+    expect(movedForward.activeTabId).toBe(bookTabId(2));
+    expect(movedForward.bookTabs[0].snapshot).toEqual(snap2);
+    expect(movedForward.bookTabs[3].snapshot).toEqual(snap4);
+
+    // Move index 3 (`doc:4`) backward to index 0 -> [4, 2, 3, 1]; Home still stays at index 0 in orderedTabIds
+    const movedBackward = reorderBookTab(movedForward, 3, 0);
+    expect(movedBackward.bookTabs.map((t) => t.documentId)).toEqual([4, 2, 3, 1]);
+    expect(orderedTabIds(movedBackward)[0]).toBe(HOME_TAB_ID);
+    expect(movedBackward.activeTabId).toBe(bookTabId(2));
+    expect(movedBackward.bookTabs[0].snapshot).toEqual(snap4);
+    expect(movedBackward.bookTabs[1].snapshot).toEqual(snap2);
   });
 });

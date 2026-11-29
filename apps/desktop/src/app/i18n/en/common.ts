@@ -20,6 +20,7 @@ export const common: Record<keyof typeof pt, string> = {
   'common.tabs.closeOthers': 'Close other tabs',
   'common.tabs.closeRight': 'Close tabs to the right',
   'common.tabs.closeAll': 'Close all tabs',
+  'common.tabs.bookDetails': 'Book details…',
   'common.tabs.goHome': 'Go to Library',
   'common.tabs.confirmBulkTitle': 'Open {count} books in tabs?',
   'common.tabs.confirmBulkMessage': 'Only the first book will load right now; the remaining tabs stay suspended until you switch to them.',

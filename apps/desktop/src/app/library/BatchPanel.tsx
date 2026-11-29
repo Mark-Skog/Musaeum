@@ -6,15 +6,16 @@
  * each, and are added to or taken from all of them.
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Input, Label, TextField, ToggleButton } from 'react-aria-components';
 
 import { api, type BatchSummary, type Credit, type Taxonomy } from '../api';
 import { ExchangeSection, useExchange } from '../ExchangeSection';
+import { focusIsLost, useFocusReturn } from '../focus';
 import { tn, useT } from '../i18n';
 import { ScrollFrame } from '../OverlayScrollbar';
 import { reasonOf } from './dialogs';
-import { Chips, Picker } from './Inspector';
+import { Chips, DetailsModal, Picker } from './Inspector';
 import { type BatchDraft, batchEditOf, categoryPath, emptyBatch, statuses } from './taxonomy-model';
 
 export interface BatchPanelProps {
@@ -50,7 +51,9 @@ export function BatchPanel({ works, books, taxonomy, onSaved, onClose, onMerge }
   const [error, setError] = useState<string | null>(null);
   const exchange = useExchange({ kind: 'works', works }, undefined, 'batch');
   const [saving, setSaving] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [version, setVersion] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
   const key = works.join(',');
 
   useEffect(() => {
@@ -65,16 +68,90 @@ export function BatchPanel({ works, books, taxonomy, onSaved, onClose, onMerge }
     };
     // `key` stands for `works`, which is a new array on every render.
   }, [key, version]);
-  useEffect(() => setDraft(emptyBatch()), [key]);
+  useEffect(() => {
+    setDraft(emptyBatch());
+    setConfirmDiscard(false);
+  }, [key]);
+
+  const summaryReady = summary !== null;
+  const focusInsideModal = useCallback(() => {
+    const host = rootRef.current;
+    if (host === null || !host.isConnected) {
+      return;
+    }
+    (
+      host.querySelector<HTMLElement>('input[data-field="batch-creators"], input:not([disabled]), button:not([disabled])') ??
+      host.closest<HTMLElement>('[role="dialog"]')
+    )?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!summaryReady) {
+      return;
+    }
+    const host = rootRef.current;
+    const dialog = host?.closest('[role="dialog"]');
+    const active = document.activeElement;
+    if (host !== null && (active === null || active === document.body || active === dialog)) {
+      focusInsideModal();
+    }
+  }, [summaryReady, focusInsideModal]);
+
+  const computed = useMemo(() => batchEditOf(draft), [draft]);
+  const { edit, problems, changed } = computed;
+
+  // When Save or Discard disables its button (or Cancel dismisses the inline discard banner),
+  // keep focus inside the dialog so keyboard navigation and Escape continue working.
+  useFocusReturn(confirmDiscard, focusInsideModal);
+  useFocusReturn(changed && !saving, focusInsideModal);
+
+  useEffect(() => {
+    if (
+      summaryReady &&
+      focusIsLost() &&
+      document.querySelector('.select-popover, .popover, .context-menu') === null
+    ) {
+      focusInsideModal();
+    }
+  }, [summaryReady, summary, draft, saving, confirmDiscard, focusInsideModal]);
+
+  useEffect(() => {
+    if (!changed && confirmDiscard) {
+      setConfirmDiscard(false);
+    }
+  }, [changed, confirmDiscard]);
+
+  const requestClose = useCallback(() => {
+    if (saving) {
+      return;
+    }
+    if (changed) {
+      setConfirmDiscard(true);
+      requestAnimationFrame(() => {
+        rootRef.current?.querySelector<HTMLElement>('#confirm-discard-details')?.focus();
+      });
+      return;
+    }
+    onClose();
+  }, [changed, onClose, saving]);
+
+  const label = t('batch.label');
 
   if (summary === null) {
     return (
-      <aside className="inspector batch" aria-label={t('batch.label')} aria-busy={error === null}>
-        <p className="muted">{error ?? t('details.reading')}</p>
-      </aside>
+      <DetailsModal label={label} onRequestClose={onClose}>
+        <div ref={rootRef} className="inspector batch" aria-label={label} aria-busy={error === null}>
+          <header className="inspector-head">
+            <h2>{t('batch.books', { count: books })}</h2>
+            <Button className="button small" aria-label={t('details.close')} onPress={onClose}>
+              ×
+            </Button>
+          </header>
+          <p className="muted">{error ?? t('details.reading')}</p>
+        </div>
+      </DetailsModal>
     );
   }
-  const { edit, problems, changed } = batchEditOf(draft);
   const set = <K extends keyof BatchDraft>(field: K, value: BatchDraft[K]): void => setDraft({ ...draft, [field]: value });
   const placeholder = (field: keyof BatchSummary['same']): string | undefined => (field in summary.same ? undefined : VARIOUS);
   const value = (field: 'creators' | 'series' | 'year' | 'language'): string => draft[field] ?? shownText(summary, field);
@@ -99,7 +176,14 @@ export function BatchPanel({ works, books, taxonomy, onSaved, onClose, onMerge }
         onSaved();
       })
       .catch((reason: unknown) => setError(reasonOf(reason)))
-      .finally(() => setSaving(false));
+      .finally(() => {
+        setSaving(false);
+        requestAnimationFrame(() => {
+          if (focusIsLost()) {
+            focusInsideModal();
+          }
+        });
+      });
   };
   const categoryName = (id: number): string => categoryPath(taxonomy.categories, id);
   const tagName = (id: number): string => taxonomy.tags.find((tag) => tag.id === id)?.name ?? String(id);
@@ -129,13 +213,14 @@ export function BatchPanel({ works, books, taxonomy, onSaved, onClose, onMerge }
     );
 
   return (
-    <aside className="inspector batch" aria-label={t('batch.label')} aria-busy={saving} data-works={summary.works}>
-      <header className="inspector-head">
-        <h2>{t('batch.books', { count: books })}</h2>
-        <Button className="button small" aria-label={t('details.close')} onPress={onClose}>
-          ×
-        </Button>
-      </header>
+    <DetailsModal label={label} onRequestClose={requestClose}>
+      <div ref={rootRef} className="inspector batch" aria-label={label} aria-busy={saving} data-works={summary.works}>
+        <header className="inspector-head">
+          <h2>{t('batch.books', { count: books })}</h2>
+          <Button className="button small" aria-label={t('details.close')} onPress={requestClose}>
+            ×
+          </Button>
+        </header>
       <ScrollFrame target=".inspector-body">
         <div className="inspector-body">
         <p className="muted">
@@ -256,6 +341,19 @@ export function BatchPanel({ works, books, taxonomy, onSaved, onClose, onMerge }
             {error}
           </p>
         ) : null}
+        {confirmDiscard ? (
+          <div className="details-confirm" role="alert">
+            <p>{t('details.unsavedPrompt')}</p>
+            <div className="modal-actions">
+              <Button className="button small" onPress={() => setConfirmDiscard(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button id="confirm-discard-details" className="button small danger" onPress={onClose}>
+                {t('details.discard')}
+              </Button>
+            </div>
+          </div>
+        ) : null}
         <div className="modal-actions">
           <Button className="button" isDisabled={!changed || saving} onPress={() => setDraft(emptyBatch())}>
             {t('details.discard')}
@@ -265,6 +363,7 @@ export function BatchPanel({ works, books, taxonomy, onSaved, onClose, onMerge }
           </Button>
         </div>
       </footer>
-    </aside>
+      </div>
+    </DetailsModal>
   );
 }

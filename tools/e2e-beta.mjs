@@ -271,12 +271,20 @@ async function runSynthetic(work) {
     // 1. Choosing several: Ctrl+click, Shift+click, Ctrl+A, Escape.
     const order = first.rows.map((row) => row.documentId);
     await click(main, `[data-document="${order[0]}"]`);
-    await waitFor(main, "document.querySelector('.inspector[data-work]') !== null", { timeoutMs: 8000, what: 'the details of one book' });
+    await chosen(main, 1, 'one book');
+    const pureClickNoModal = await main.evaluate("document.querySelector('.inspector') === null");
     await click(main, `[data-document="${order[2]}"]`, CTRL);
     const two = await chosen(main, 2, 'two books');
+    await press(main, 'Enter', 1);
     const batchShown = await waitFor(main, "document.querySelector('.inspector.batch[data-works=\"2\"]') !== null", { timeoutMs: 8000, what: 'the details of two books' }).catch(() => false);
     const status = await main.evaluate("document.querySelector('.toolbar-status')?.textContent ?? ''");
-    step('Ctrl+click adds a book to the choice, and the details become those of both', two !== null && batchShown === true && status.includes('2 escolhidos'), { two, status });
+    step('Ctrl+click adds a book to the choice, and the details become those of both', pureClickNoModal && two !== null && batchShown === true && status.includes('2 escolhidos'), {
+      pureClickNoModal,
+      two,
+      status,
+    });
+    await press(main, 'Escape');
+    await waitFor(main, "document.querySelector('.inspector') === null", { timeoutMs: 5000, what: 'the batch modal to close' });
     await click(main, `[data-document="${order[0]}"]`);
     await chosen(main, 1, 'one book again');
     await click(main, `[data-document="${order[3]}"]`, SHIFT);
@@ -296,6 +304,8 @@ async function runSynthetic(work) {
     // 2. Two books edited together.
     await click(main, `[data-document="${ids.vida.documentId}"]`);
     await click(main, `[data-document="${ids.vida2.documentId}"]`, CTRL);
+    await chosen(main, 2, 'two Vidas selected');
+    await press(main, 'Enter', 1);
     await waitFor(main, "document.querySelector('.inspector.batch[data-works=\"2\"]') !== null", { timeoutMs: 8000, what: 'the details of the two Vidas' });
     await typeInto(main, '.inspector input[data-field="batch-series"]', 'Paleontologia');
     await typeInto(main, '.inspector input[data-field="batch-year"]', '1989');
@@ -322,6 +332,8 @@ async function runSynthetic(work) {
       ),
       { edited: edited.map((work) => ({ series: work.series, year: work.year, rating: work.rating, status: work.status, tags: work.tagNames, provenance: work.provenance })) },
     );
+    await press(main, 'Escape');
+    await waitFor(main, "document.querySelector('.inspector') === null", { timeoutMs: 5000, what: 'the batch modal to close' });
     await press(main, 'Escape');
 
     // 3. The books' text.

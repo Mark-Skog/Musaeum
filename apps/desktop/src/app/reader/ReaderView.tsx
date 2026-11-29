@@ -373,6 +373,8 @@ export interface ReaderViewProps {
   onTargetReached?(): void;
   /** Opens the Preferences. */
   onPreferences?(): void;
+  /** Opens the centered `Details` modal for the currently open book. */
+  onOpenBookDetails?(book: BookRow, restoreFocusTo?: HTMLElement | null): void;
   /** Whether the window is currently in `F11` fullscreen. */
   isFullscreen?: boolean;
   /** Toggles `F11` fullscreen from reader shortcuts (including inside flowing books). */
@@ -396,6 +398,7 @@ export function ReaderView({
   targetSeq = 0,
   onTargetReached,
   onPreferences,
+  onOpenBookDetails,
   isFullscreen = false,
   onToggleFullscreen,
   onReaderShortcut,
@@ -1562,6 +1565,12 @@ export function ReaderView({
             onSelect: () => onToggleFullscreen?.(),
           },
           {
+            id: 'reader-book-details',
+            label: t('common.tabs.bookDetails'),
+            shortcut: 'Alt+Enter',
+            onSelect: () => onOpenBookDetails?.(book, surface.current),
+          },
+          {
             id: 'reader-reveal',
             label: t('common.file.reveal'),
             onSelect: () => {
@@ -1575,13 +1584,14 @@ export function ReaderView({
     },
     [
       annotate,
-      book.documentId,
+      book,
       changeMode,
       copySelection,
       entries.length,
       isFullscreen,
       kind,
       mode,
+      onOpenBookDetails,
       onToggleFullscreen,
       openContextMenu,
       panelOpen,
@@ -1604,6 +1614,18 @@ export function ReaderView({
       if (event.altKey && event.key === 'ArrowLeft') {
         event.preventDefault();
         void back();
+        return;
+      }
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        event.key === 'Enter' &&
+        document.querySelector('.modal-overlay') === null
+      ) {
+        event.preventDefault();
+        onOpenBookDetails?.(book, surface.current);
         return;
       }
       if (event.ctrlKey && (event.key === 'c' || event.key === 'C') && (selection?.kind === 'fixed' || selection?.kind === 'region')) {
@@ -1642,7 +1664,7 @@ export function ReaderView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [kind, shortcut, back, selection, activeMark, clearSelection, copySelection]);
+  }, [kind, shortcut, back, book, onOpenBookDetails, selection, activeMark, clearSelection, copySelection]);
 
   const sectionOf = useMemo(() => {
     const info = flow.current?.info;
@@ -1874,6 +1896,7 @@ export function ReaderView({
         ) : null}
             <div
               ref={surface}
+              tabIndex={-1}
               className={ready ? 'reader-surface is-ready' : 'reader-surface'}
               style={kind === 'flow' && style !== null ? { background: THEMES[style.theme].background } : undefined}
               onContextMenu={(event) => {

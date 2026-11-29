@@ -51,6 +51,8 @@ export interface TitleBarProps {
   onCloseOtherTabs?(tabId: string): void;
   onCloseTabsToRight?(tabId: string): void;
   onCloseAllTabs?(): void;
+  onReorderTab?(fromIndex: number, toIndex: number): void;
+  onTabDetails?(tab: BookTab, triggerEl: HTMLElement | null): void;
   onCopyTabFile?(documentId: number): void;
   onRevealTabFile?(documentId: number): void;
   onMenuAction?(action: TitleBarMenuAction): void;
@@ -61,6 +63,33 @@ export interface TitleBarProps {
 }
 
 const EMPTY_TABS: readonly BookTab[] = [];
+const TAB_DRAG_THRESHOLD_PX = 6;
+const STRIP_EDGE_SCROLL_ZONE_PX = 28;
+const STRIP_EDGE_SCROLL_MAX_SPEED_PX = 9;
+
+interface TabSlotMetric {
+  readonly contentLeft: number;
+  readonly width: number;
+  readonly contentCenter: number;
+}
+
+interface DragVisualState {
+  readonly fromIndex: number;
+  readonly overIndex: number;
+  readonly deltaX: number;
+  readonly draggedWidth: number;
+}
+
+function isCloseButtonTarget(target: EventTarget | null): boolean {
+  let node = target as { className?: unknown; parentNode?: unknown } | null;
+  while (node !== null && typeof node === 'object') {
+    if (typeof node.className === 'string' && node.className.split(/\s+/).includes('titlebar-tab-close')) {
+      return true;
+    }
+    node = (node.parentNode as { className?: unknown; parentNode?: unknown } | null) ?? null;
+  }
+  return false;
+}
 
 export const TitleBar = memo(function TitleBar({
   tabs = EMPTY_TABS,
@@ -74,6 +103,8 @@ export const TitleBar = memo(function TitleBar({
   onCloseOtherTabs,
   onCloseTabsToRight,
   onCloseAllTabs,
+  onReorderTab,
+  onTabDetails,
   onCopyTabFile,
   onRevealTabFile,
   onMenuAction,
@@ -87,10 +118,22 @@ export const TitleBar = memo(function TitleBar({
   const stripRef = useRef<HTMLDivElement>(null);
   const tablistRef = useRef<HTMLDivElement>(null);
   const actionsButtonRef = useRef<HTMLButtonElement>(null);
+  const [dragVisual, setDragVisual] = useState<DragVisualState | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressClickRef = useRef(false);
+  const onReorderTabRef = useRef(onReorderTab);
+  onReorderTabRef.current = onReorderTab;
+
+  useEffect(
+    () => () => {
+      dragCleanupRef.current?.();
+    },
+    [],
+  );
 
   // Scroll newly activated book tab smoothly into view inside the horizontal strip.
   useEffect(() => {
-    if (hidden || activeTabId === HOME_TAB_ID) {
+    if (hidden || activeTabId === HOME_TAB_ID || dragVisual !== null) {
       return;
     }
     const strip = stripRef.current;
@@ -108,7 +151,261 @@ export const TitleBar = memo(function TitleBar({
         break;
       }
     }
-  }, [activeTabId, tabs.length, hidden]);
+  }, [activeTabId, tabs.length, hidden, dragVisual]);
+
+  const startTabPointerDrag = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>, fromIndex: number) => {
+      if (event.button !== 0 || tabs.length <= 1 || isCloseButtonTarget(event.target)) {
+        return;
+      }
+      const strip = stripRef.current;
+      const tabEl = event.currentTarget;
+      if (strip === null) {
+        return;
+      }
+      dragCleanupRef.current?.();
+
+      const pointerId = event.pointerId;
+      const startX = event.clientX;
+      let latestClientX = startX;
+      let started = false;
+      let cancelled = false;
+      let overIndex = fromIndex;
+      let initialScrollLeft = strip.scrollLeft;
+      let stripLeft = 0;
+      let stripWidth = strip.clientWidth || 600;
+      let slots: TabSlotMetric[] = [];
+      let autoScrollRaf: number | null = null;
+
+      const measureInitialSlots = (): boolean => {
+        initialScrollLeft = strip.scrollLeft;
+        const sRect = strip.getBoundingClientRect?.() ?? {
+          left: 0,
+          width: strip.clientWidth || 600,
+        };
+        stripLeft = sRect.left;
+        stripWidth = sRect.width > 0 ? sRect.width : strip.clientWidth || 600;
+        const els = strip.querySelectorAll<HTMLElement>('[data-tab-id]');
+        if (els.length <= 1 || fromIndex >= els.length) {
+          return false;
+        }
+        slots = Array.from(els, (el, idx) => {
+          const rect = el.getBoundingClientRect?.() ?? {
+            left: stripLeft + idx * 160 - initialScrollLeft,
+            width: 160,
+          };
+          const width = rect.width > 0 ? rect.width : 160;
+          const contentLeft = rect.left - stripLeft + initialScrollLeft;
+          return {
+            contentLeft,
+            width,
+            contentCenter: contentLeft + width / 2,
+          };
+        });
+        return true;
+      };
+
+      const updateDragPosition = (): void => {
+        if (!started || cancelled || slots.length === 0) {
+          return;
+        }
+        const origin = slots[fromIndex];
+        const minContentLeft = slots[0].contentLeft;
+        const lastSlot = slots[slots.length - 1];
+        const maxContentRight = lastSlot.contentLeft + lastSlot.width;
+
+        const rawContentDx = latestClientX - startX + (strip.scrollLeft - initialScrollLeft);
+        let minDx = minContentLeft - origin.contentLeft;
+        let maxDx = maxContentRight - (origin.contentLeft + origin.width);
+
+        // Also clamp within visible strip viewport so dragged tab never invades Home or window controls
+        if (origin.width <= stripWidth) {
+          const visibleMinDx = strip.scrollLeft - origin.contentLeft;
+          const visibleMaxDx = strip.scrollLeft + stripWidth - (origin.contentLeft + origin.width);
+          minDx = Math.max(minDx, visibleMinDx);
+          maxDx = Math.min(maxDx, visibleMaxDx);
+        }
+        if (maxDx < minDx) {
+          maxDx = minDx;
+        }
+        const clampedDx = Math.min(maxDx, Math.max(minDx, rawContentDx));
+        const draggedCenter = origin.contentLeft + clampedDx + origin.width / 2;
+
+        let nextOver = fromIndex;
+        if (clampedDx > 0) {
+          for (let i = fromIndex + 1; i < slots.length; i++) {
+            if (draggedCenter >= slots[i].contentCenter) {
+              nextOver = i;
+            }
+          }
+        } else if (clampedDx < 0) {
+          for (let i = fromIndex - 1; i >= 0; i--) {
+            if (draggedCenter <= slots[i].contentCenter) {
+              nextOver = i;
+            }
+          }
+        }
+        overIndex = nextOver;
+        setDragVisual({
+          fromIndex,
+          overIndex: nextOver,
+          deltaX: clampedDx,
+          draggedWidth: origin.width,
+        });
+      };
+
+      const stopAutoScroll = (): void => {
+        if (autoScrollRaf !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(autoScrollRaf);
+          autoScrollRaf = null;
+        }
+      };
+
+      const stepAutoScroll = (): void => {
+        autoScrollRaf = null;
+        if (!started || cancelled) {
+          return;
+        }
+        const maxScrollLeft = Math.max(0, strip.scrollWidth - strip.clientWidth);
+        if (maxScrollLeft > 0) {
+          const distLeft = latestClientX - stripLeft;
+          const distRight = stripLeft + stripWidth - latestClientX;
+          let step = 0;
+          if (distLeft < STRIP_EDGE_SCROLL_ZONE_PX && strip.scrollLeft > 0) {
+            const ratio = Math.min(1, (STRIP_EDGE_SCROLL_ZONE_PX - distLeft) / STRIP_EDGE_SCROLL_ZONE_PX);
+            step = -Math.ceil(ratio * STRIP_EDGE_SCROLL_MAX_SPEED_PX);
+          } else if (distRight < STRIP_EDGE_SCROLL_ZONE_PX && strip.scrollLeft < maxScrollLeft) {
+            const ratio = Math.min(1, (STRIP_EDGE_SCROLL_ZONE_PX - distRight) / STRIP_EDGE_SCROLL_ZONE_PX);
+            step = Math.ceil(ratio * STRIP_EDGE_SCROLL_MAX_SPEED_PX);
+          }
+          if (step !== 0) {
+            const nextScroll = Math.min(maxScrollLeft, Math.max(0, strip.scrollLeft + step));
+            if (nextScroll !== strip.scrollLeft) {
+              strip.scrollLeft = nextScroll;
+              updateDragPosition();
+            }
+            if (typeof requestAnimationFrame === 'function') {
+              autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+            }
+          }
+        }
+      };
+
+      const releaseCaptureSafe = (): void => {
+        try {
+          if (typeof tabEl.hasPointerCapture === 'function' ? tabEl.hasPointerCapture(pointerId) : true) {
+            tabEl.releasePointerCapture?.(pointerId);
+          }
+        } catch {
+          // Ignore if pointer capture was already released.
+        }
+      };
+
+      const armClickSuppression = (): void => {
+        suppressClickRef.current = true;
+        window.setTimeout?.(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      };
+
+      const cleanup = (): void => {
+        stopAutoScroll();
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('keydown', onKeyDown, true);
+        if (dragCleanupRef.current === cleanup) {
+          dragCleanupRef.current = null;
+        }
+      };
+
+      const onPointerMove = (moveEvent: PointerEvent): void => {
+        if (moveEvent.pointerId !== undefined && pointerId !== undefined && moveEvent.pointerId !== pointerId) {
+          return;
+        }
+        if (cancelled) {
+          return;
+        }
+        latestClientX = moveEvent.clientX;
+        if (!started) {
+          if (Math.abs(latestClientX - startX) < TAB_DRAG_THRESHOLD_PX) {
+            return;
+          }
+          if (!measureInitialSlots()) {
+            cleanup();
+            return;
+          }
+          started = true;
+          try {
+            tabEl.setPointerCapture?.(pointerId);
+          } catch {
+            // Ignore in synthetic test harnesses without pointer capture state.
+          }
+        }
+        moveEvent.preventDefault?.();
+        updateDragPosition();
+        if (autoScrollRaf === null && strip.scrollWidth > strip.clientWidth && typeof requestAnimationFrame === 'function') {
+          autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+        }
+      };
+
+      const onPointerUp = (upEvent: PointerEvent): void => {
+        if (upEvent.pointerId !== undefined && pointerId !== undefined && upEvent.pointerId !== pointerId) {
+          return;
+        }
+        const wasStarted = started;
+        const wasCancelled = cancelled;
+        const targetIndex = overIndex;
+        cleanup();
+        if (wasStarted) {
+          releaseCaptureSafe();
+          armClickSuppression();
+          setDragVisual(null);
+          if (!wasCancelled && targetIndex !== fromIndex) {
+            onReorderTabRef.current?.(fromIndex, targetIndex);
+          }
+        }
+      };
+
+      const onPointerCancel = (cancelEvent: PointerEvent): void => {
+        if (cancelEvent.pointerId !== undefined && pointerId !== undefined && cancelEvent.pointerId !== pointerId) {
+          return;
+        }
+        const wasStarted = started;
+        cleanup();
+        if (wasStarted) {
+          releaseCaptureSafe();
+          setDragVisual(null);
+        }
+      };
+
+      const onKeyDown = (keyEvent: KeyboardEvent): void => {
+        if (keyEvent.key === 'Escape' && started && !cancelled) {
+          keyEvent.preventDefault();
+          keyEvent.stopPropagation();
+          cancelled = true;
+          cleanup();
+          releaseCaptureSafe();
+          armClickSuppression();
+          setDragVisual(null);
+        }
+      };
+
+      dragCleanupRef.current = () => {
+        cleanup();
+        if (started) {
+          releaseCaptureSafe();
+          setDragVisual(null);
+        }
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('keydown', onKeyDown, true);
+    },
+    [tabs.length],
+  );
 
   const handleStripWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
     const strip = stripRef.current;
@@ -280,20 +577,52 @@ export const TitleBar = memo(function TitleBar({
         </button>
         <div
           ref={stripRef}
-          className="titlebar-tab-strip"
+          className={dragVisual !== null ? 'titlebar-tab-strip is-dragging' : 'titlebar-tab-strip'}
           role="presentation"
           onWheel={handleStripWheel}
         >
           {tabs.map((tab, index) => {
             const isActive = activeTabId === tab.id;
             const closeTabLabel = t('common.tabs.closeTab', { title: tab.title });
+            let dragClass = '';
+            let dragTransform: string | undefined;
+            if (dragVisual !== null) {
+              if (index === dragVisual.fromIndex) {
+                dragClass = ' dragging';
+                dragTransform = `translate(${Math.round(dragVisual.deltaX)}px, 0)`;
+              } else {
+                dragClass = ' drag-neighbor';
+                if (
+                  dragVisual.fromIndex < dragVisual.overIndex &&
+                  index > dragVisual.fromIndex &&
+                  index <= dragVisual.overIndex
+                ) {
+                  dragTransform = `translate(${-Math.round(dragVisual.draggedWidth)}px, 0)`;
+                } else if (
+                  dragVisual.fromIndex > dragVisual.overIndex &&
+                  index >= dragVisual.overIndex &&
+                  index < dragVisual.fromIndex
+                ) {
+                  dragTransform = `translate(${Math.round(dragVisual.draggedWidth)}px, 0)`;
+                }
+              }
+            }
             return (
               <div
                 key={tab.id}
                 data-tab-id={tab.id}
                 title={tab.title}
                 role="presentation"
-                className={isActive ? 'titlebar-tab titlebar-book-tab active' : 'titlebar-tab titlebar-book-tab'}
+                className={`${isActive ? 'titlebar-tab titlebar-book-tab active' : 'titlebar-tab titlebar-book-tab'}${dragClass}`}
+                style={dragTransform !== undefined ? { transform: dragTransform } : undefined}
+                onPointerDown={(event) => startTabPointerDrag(event, index)}
+                onClickCapture={(event) => {
+                  if (suppressClickRef.current) {
+                    suppressClickRef.current = false;
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                }}
                 onMouseDown={(event) => {
                   if (event.button === 1) {
                     event.preventDefault();
@@ -338,6 +667,12 @@ export const TitleBar = memo(function TitleBar({
                         id: 'tab-close-all',
                         label: t('common.tabs.closeAll'),
                         onSelect: () => onCloseAllTabs?.(),
+                      },
+                      { kind: 'separator', id: 'tab-sep-details' },
+                      {
+                        id: 'tab-book-details',
+                        label: t('common.tabs.bookDetails'),
+                        onSelect: () => onTabDetails?.(tab, triggerBtn),
                       },
                       { kind: 'separator', id: 'tab-sep-file' },
                       {

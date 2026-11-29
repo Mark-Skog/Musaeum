@@ -133,13 +133,45 @@ async function rowMenu(main, label, item) {
   await clickText(main, '[role="menuitem"]', item);
 }
 
+/** Triggers a sidebar action directly when its section is visible, or via "+ Organizar" when empty. */
+async function sidebarAction(main, label) {
+  checkStillQuiet();
+  const hasDirect = await main.evaluate(
+    `(() => {
+      const wanted = ${JSON.stringify(label)};
+      return [...document.querySelectorAll('.sidebar button')].some(
+        (b) => b.textContent.trim() === wanted || b.getAttribute('aria-label') === wanted,
+      );
+    })()`,
+  );
+  if (hasDirect) {
+    await clickText(main, '.sidebar button', label);
+    return;
+  }
+  await click(main, '.side-organize-button');
+  await clickText(main, '[role="menuitem"]', label);
+}
+
+async function closeDetailsIfOpen(main) {
+  if (await main.evaluate("document.querySelector('.inspector') !== null")) {
+    await press(main, 'Escape');
+    await waitFor(main, "document.querySelector('.inspector') === null", { timeoutMs: 5000, what: 'the details modal to close' });
+  }
+}
+
 async function selectBook(main, title) {
+  await closeDetailsIfOpen(main);
   const list = await rows(main);
   const row = list.rows.find((candidate) => candidate.title === title);
   if (row === undefined) {
     throw new Error(`${title} is not listed`);
   }
   await click(main, `[data-document="${row.documentId}"]`);
+  await waitFor(main, `window.musaeumApp.selection().some((b) => b.documentId === ${row.documentId})`, {
+    timeoutMs: 5000,
+    what: `${title} selected`,
+  });
+  await press(main, 'Enter', 1);
   await waitFor(main, `document.querySelector('.inspector[data-work="${row.workId}"]') !== null`, { timeoutMs: 8000, what: `the details of ${title}` });
   return row;
 }
@@ -187,13 +219,13 @@ async function run(work) {
     });
 
     // 1. Categories: a tree, a rename, a move, and no place under itself to move one to.
-    await click(main, '[aria-label="Nova categoria"]');
+    await sidebarAction(main, 'Nova categoria');
     await nameDialog(main, 'Ciências');
     await rowMenu(main, 'Ciências', 'Nova subcategoria…');
     await nameDialog(main, 'Biologia');
     await rowMenu(main, 'Ciências', 'Nova subcategoria…');
     await nameDialog(main, 'Física');
-    await click(main, '[aria-label="Nova categoria"]');
+    await sidebarAction(main, 'Nova categoria');
     await nameDialog(main, 'Literatura');
     await rowMenu(main, 'Física', 'Renomear…');
     await nameDialog(main, 'Física Moderna');
@@ -217,9 +249,9 @@ async function run(work) {
     await waitFor(main, "document.querySelector('.library-dialog') === null", { timeoutMs: 5000, what: 'the dialog to close' });
 
     // 2. A collection and a custom field, through the side.
-    await click(main, '[aria-label="Nova coleção"]');
+    await sidebarAction(main, 'Nova coleção');
     await nameDialog(main, 'Para as férias');
-    await clickText(main, 'button', 'Campos personalizados…');
+    await sidebarAction(main, 'Campos personalizados…');
     await typeInto(main, '.field-add input', 'Situação');
     await click(main, '.field-add .select-button');
     await clickText(main, '[role="option"]', 'Lista de opções');
@@ -281,14 +313,20 @@ async function run(work) {
       await save(main);
     }
 
-    // A click on the chosen book keeps it chosen, as in a file manager; Escape puts the details away.
+    // A click on the chosen book keeps it chosen without opening Details, as in a file manager;
+    // Escape closes the centered Details modal and leaves Cosmos chosen on the shelf.
+    await closeDetailsIfOpen(main);
     await click(main, `[data-document="${cosmos.documentId}"]`);
-    await delay(600);
-    step('a click on the chosen book keeps it chosen', (await main.evaluate(`document.querySelector('.inspector[data-work="${cosmos.workId}"]') !== null`)) === true);
+    await delay(200);
+    step(
+      'a click on the chosen book keeps it chosen',
+      (await main.evaluate(`window.musaeumApp.selection().length === 1 && window.musaeumApp.selection()[0].workId === ${cosmos.workId} && document.querySelector('.inspector') === null`)) === true,
+    );
+    await press(main, 'Enter', 1);
+    await waitFor(main, `document.querySelector('.inspector[data-work="${cosmos.workId}"]') !== null`, { timeoutMs: 8000, what: 'the details of Cosmos' });
     await press(main, 'Escape');
     const putAway = await waitFor(main, "document.querySelector('.inspector') === null", { timeoutMs: 5000, what: 'the details put away' }).catch(() => false);
     step('Escape puts the details away', putAway === true);
-    await selectBook(main, 'Cosmos');
 
     // 4. Each filter of the side.
     await clickText(main, '.folder-item .folder-name', 'Ciências');
@@ -302,16 +340,17 @@ async function run(work) {
     titles = await listed(main, 'collection', tree.collections[0].id);
     step('a collection lists its books in its order', JSON.stringify(titles) === JSON.stringify(['Vida Maravilhosa (ed. revista)', 'Dom Casmurro', 'Cosmos']), { titles });
     // Cosmos was chosen before the category, which does not list it, so it is no longer chosen here.
-    step('a book left behind by the filter is not chosen on returning', (await main.evaluate("document.querySelector('.inspector') === null")) === true);
+    step('a book left behind by the filter is not chosen on returning', (await main.evaluate("window.musaeumApp.selection().length === 0 && document.querySelector('.inspector') === null")) === true);
     // Moved up in the collection, from the editor.
     await selectBook(main, 'Cosmos');
     await clickText(main, '.inspector button', '↑ Subir');
     const moved = ['Vida Maravilhosa (ed. revista)', 'Cosmos', 'Dom Casmurro'];
     const reordered = await waitFor(main, `(() => { const t = window.musaeumApp.rows().rows.map((r) => r.title); return JSON.stringify(t) === ${JSON.stringify(JSON.stringify(moved))} ? t : null; })()`, { timeoutMs: 8000, what: 'the new order' }).catch(() => null);
     step('a book moves up in its collection, and only it', reordered !== null, { titles: reordered ?? (await rows(main)).rows.map((row) => row.title) });
+    await closeDetailsIfOpen(main);
 
     // 5. A smart collection, written in its dialog.
-    await click(main, '[aria-label="Nova coleção inteligente"]');
+    await sidebarAction(main, 'Nova coleção inteligente');
     await typeInto(main, '.library-dialog input', 'Divulgação');
     await click(main, '.rule [data-picker="Campo"] .select-button');
     await clickText(main, '[role="option"]', 'Autor');

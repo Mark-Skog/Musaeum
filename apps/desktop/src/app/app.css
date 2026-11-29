@@ -222,7 +222,8 @@
 .color-choice,
 .merge-choice,
 .tick,
-.switch {
+.switch,
+.star {
   position: relative;
 }
 
@@ -499,6 +500,10 @@ body.app-mode {
   -webkit-app-region: no-drag;
 }
 
+.titlebar-tab-strip.is-dragging {
+  scroll-behavior: auto;
+}
+
 .titlebar-tab-strip::-webkit-scrollbar {
   display: none;
 }
@@ -578,6 +583,20 @@ body.app-mode {
   min-width: 112px;
   max-width: 220px;
   padding-right: 6px;
+}
+
+.titlebar-book-tab.dragging {
+  z-index: 3;
+  box-shadow: var(--shadow);
+  will-change: transform;
+}
+
+.titlebar-book-tab.drag-neighbor {
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .titlebar-tab-trigger {
@@ -921,7 +940,7 @@ body.app-mode {
   display: grid;
   /* minmax(0, …): a column of covers is as wide as the window leaves it, never as wide as its
      content, or the grid would lay every cover out in one row. */
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   min-height: 0;
 }
 
@@ -1321,6 +1340,7 @@ body.app-mode {
   position: absolute;
   inset: 0;
   background: #2a2a2c;
+  outline: none;
 }
 
 .reader-flow .reader-surface {
@@ -1573,15 +1593,19 @@ body.app-mode {
   background: var(--overlay);
 }
 
+.details-overlay {
+  z-index: 35;
+}
+
 .modal-overlay[data-entering] {
-  animation: fade-in var(--duration) var(--ease);
+  animation: fade-in 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* Only the way in is animated. React Aria keeps an overlay that is going away until its animation
    ends, and a popover kept that way takes the next Escape, which the dialog under it never gets: a
    list and its dialog closed by two quick presses of Escape would leave the dialog open. */
 .modal-overlay[data-entering] .modal {
-  animation: rise-in var(--duration) var(--ease);
+  animation: rise-in 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes fade-in {
@@ -1593,7 +1617,7 @@ body.app-mode {
 @keyframes rise-in {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.99);
+    transform: translateY(6px) scale(0.975);
   }
 }
 
@@ -2172,27 +2196,52 @@ body.app-mode {
   font-weight: 700;
 }
 
-/* The editor */
+/* The Details modal (single-book Inspector & multi-book BatchPanel) */
+
+.details-modal {
+  width: min(620px, calc(100vw - 48px));
+  max-width: min(620px, calc(100vw - 48px));
+  max-height: min(82vh, 760px);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+
+.details-dialog {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  max-height: min(82vh, 760px);
+  outline: none;
+}
 
 .inspector {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
   min-width: 0;
-  border-left: 1px solid var(--line);
+  max-height: min(82vh, 760px);
   background: var(--surface);
+  color: var(--text);
 }
 
 .inspector > .muted {
-  padding: 14px;
+  margin: 0;
+  padding: 18px 20px;
 }
 
 .inspector-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  gap: 12px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -2204,24 +2253,47 @@ body.app-mode {
 .inspector-body {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px 14px;
+  padding: 14px 20px 18px;
 }
 
 .inspector-foot {
+  flex: none;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: 10px;
+  padding: 12px 20px 14px;
   border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.details-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.details-confirm p {
+  margin: 0;
+  font-size: var(--text-sm);
 }
 
 .file-line {
+  flex: none;
   margin: 0;
+  padding: 2px 0;
   font-size: var(--text-sm);
+  line-height: 1.45;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3113,37 +3185,6 @@ textarea.text-input {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   text-align: right;
-}
-
-/* Animated right-hand details host mirrored from .sidebar-shell so open/close glides cleanly. */
-.inspector-shell {
-  position: relative;
-  width: clamp(300px, 26vw, 360px);
-  min-height: 0;
-  overflow: hidden;
-  transition: width 270ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.inspector-shell.closed {
-  width: 0;
-}
-
-.inspector-inner {
-  display: flex;
-  flex-direction: column;
-  width: clamp(300px, 26vw, 360px);
-  height: 100%;
-  min-height: 0;
-  opacity: 1;
-  transform: translateX(0);
-  transition:
-    transform 270ms cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.inspector-shell.closed .inspector-inner {
-  transform: translateX(16px);
-  opacity: 0;
 }
 
 /* Unified context menu (all app surfaces) and non-intrusive clipboard feedback toast. */

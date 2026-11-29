@@ -6,7 +6,7 @@
  * several, and the details then change all of them at once. A double click or Enter opens a book.
  */
 
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Button,
   Cell,
@@ -37,7 +37,7 @@ import { type ContextMenuEntry, findEditableTarget, useContextMenu } from '../Co
 import { tn, useLocale, useT } from '../i18n';
 import { type ExchangeAction, reasonText, runExchange } from '../exchange';
 import { useExchange } from '../ExchangeSection';
-import { onEscape, useFocusReturn } from '../focus';
+import { focusIsLost, useFocusReturn } from '../focus';
 import { OverlayScrollbar } from '../OverlayScrollbar';
 import { isMotionReduced, updatePreferences, usePreferences } from '../preferences/store';
 import { expDamp } from '../scrollbar';
@@ -70,7 +70,6 @@ const SEARCH_AFTER_MS = 90;
 const RESIZE_DAMPING_K = 20;
 const RESIZE_SETTLE_EPSILON = 0.5;
 const GRID_REFLOW_MS = 340;
-const INSPECTOR_CLOSE_MS = 280;
 
 const TABLE_LAYOUT_OPTIONS = { rowHeight: 36, headingHeight: 34 };
 
@@ -320,39 +319,9 @@ interface Chosen {
 
 export type SearchIn = 'titles' | 'text';
 
-export interface InspectorShellProps {
-  open: boolean;
-  onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
-  children: ReactNode;
-}
-
-/**
- * Animated right-hand details host kept mounted in the DOM so open/close glides smoothly without
- * snapping grid columns; keeps last rendered content briefly during close while `inert` +
- * `aria-hidden` prevent interaction or focus.
- */
-export function InspectorShell({ open, onKeyDown, children }: InspectorShellProps): React.JSX.Element {
-  const [retained, setRetained] = useState<ReactNode>(open ? children : null);
-
-  useEffect(() => {
-    if (open) {
-      setRetained(children);
-      return;
-    }
-    if (isMotionReduced()) {
-      setRetained(null);
-      return;
-    }
-    const timer = setTimeout(() => setRetained(null), INSPECTOR_CLOSE_MS);
-    return () => clearTimeout(timer);
-  }, [open, children]);
-
-  return (
-    <div className={open ? 'inspector-shell' : 'inspector-shell closed'} inert={!open || undefined} aria-hidden={!open || undefined} onKeyDown={onKeyDown}>
-      <div className="inspector-inner">{open ? children : retained}</div>
-    </div>
-  );
-}
+type DetailsModalTarget =
+  | { readonly kind: 'selection'; readonly restoreFocusTo: HTMLElement | null }
+  | { readonly kind: 'book'; readonly book: BookRow; readonly restoreFocusTo: HTMLElement | null };
 
 /** What the library keeps while a book is open, so it comes back as it was left. */
 export interface LibraryMemory {
@@ -387,6 +356,8 @@ export interface LibraryViewProps {
   onPreferences?(): void;
   /** Exposes library menu actions to the unified top-left gear menu in `TitleBar`. */
   actionsRef?: React.MutableRefObject<((action: LibraryMenuAction) => void) | null>;
+  /** Exposes opening the centered `Details` modal for an arbitrary book (e.g. from `TitleBar` or `ReaderView`). */
+  openBookDetailsRef?: React.MutableRefObject<((book: BookRow, restoreFocusTo?: HTMLElement | null) => void) | null>;
   /** Reports whether library-wide JSON-LD export/import is currently busy. */
   onExchangeBusyChange?(busy: boolean): void;
   /** Synchronizes open book tabs when a work's title is edited in the Inspector. */
@@ -422,6 +393,7 @@ export function LibraryView({
   calibreRequest = null,
   onPreferences,
   actionsRef,
+  openBookDetailsRef,
   onExchangeBusyChange,
   onWorkSaved,
   onRootRemoved,
@@ -447,10 +419,11 @@ export function LibraryView({
   const [coverWidth, setCoverWidth] = useState(prefCoverWidth);
   const [fieldsOpen, setFieldsOpen] = useState(false);
   const [foldersOpen, setFoldersOpen] = useState(false);
+  const [detailsModal, setDetailsModal] = useState<DetailsModalTarget | null>(null);
 
   const zoomSaveTimerRef = useRef<number | null>(null);
   const reflowTimerRef = useRef<number | null>(null);
-  const prevReflowRef = useRef<{ collapsed: boolean; panelOpen: boolean; coverWidth: number } | null>(null);
+  const prevReflowRef = useRef<{ collapsed: boolean; coverWidth: number } | null>(null);
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const resizerRef = useRef<HTMLDivElement>(null);
@@ -670,7 +643,8 @@ export function LibraryView({
         filterRef.current.kind !== 'review'
       ) {
         event.preventDefault();
-        focusInspectorPanelRef.current();
+        event.stopPropagation();
+        openSelectionDetailsRef.current();
         return;
       }
       if (event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) {
@@ -698,8 +672,8 @@ export function LibraryView({
         onCopyFilesRef.current?.([...chosenRef.current.keys()]);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [active, info?.open, toggleSidebar]);
 
   const startResize = useCallback(
@@ -902,16 +876,60 @@ export function LibraryView({
   chosenRef.current = chosen;
   const onCopyFilesRef = useRef(onCopyFiles);
   onCopyFilesRef.current = onCopyFiles;
-  const focusInspectorPanel = useCallback(() => {
-    requestAnimationFrame(() => {
-      const target = bodyRef.current?.querySelector<HTMLElement>(
-        '.inspector-shell:not(.closed) input, .inspector-shell:not(.closed) button, .inspector-shell:not(.closed) [tabindex="0"]',
-      );
-      target?.focus();
+
+  const openSelectionDetails = useCallback((explicitRestore?: HTMLElement | null) => {
+    const activeEl = document.activeElement as HTMLElement | null;
+    const restoreFocusTo =
+      explicitRestore ??
+      (activeEl !== null && shelf.current?.contains(activeEl) ? activeEl : null);
+    setDetailsModal({ kind: 'selection', restoreFocusTo });
+  }, []);
+  const openSelectionDetailsRef = useRef(openSelectionDetails);
+  openSelectionDetailsRef.current = openSelectionDetails;
+
+  const openExternalBookDetails = useCallback((book: BookRow, restoreFocusTo?: HTMLElement | null) => {
+    setDetailsModal({
+      kind: 'book',
+      book,
+      restoreFocusTo: restoreFocusTo ?? (document.activeElement as HTMLElement | null),
     });
   }, []);
-  const focusInspectorPanelRef = useRef(focusInspectorPanel);
-  focusInspectorPanelRef.current = focusInspectorPanel;
+
+  useEffect(() => {
+    if (openBookDetailsRef === undefined) {
+      return;
+    }
+    openBookDetailsRef.current = openExternalBookDetails;
+    return () => {
+      if (openBookDetailsRef.current === openExternalBookDetails) {
+        openBookDetailsRef.current = null;
+      }
+    };
+  }, [openBookDetailsRef, openExternalBookDetails]);
+
+  const closeDetailsModal = useCallback(() => {
+    setDetailsModal((prev) => {
+      if (prev === null) {
+        return null;
+      }
+      const target = prev.restoreFocusTo;
+      const returnToShelf = prev.kind === 'selection';
+      const restore = (): void => {
+        if (target !== null && target.isConnected && target.closest('[hidden], [inert]') === null) {
+          target.focus();
+          return;
+        }
+        if (returnToShelf) {
+          focusShelf();
+        }
+      };
+      restore();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(restore);
+      }
+      return null;
+    });
+  }, [focusShelf]);
 
   const openBook = useCallback((key: Key) => {
     const book = byIdRef.current.get(Number(key));
@@ -960,7 +978,12 @@ export function LibraryView({
   // One work chosen (one book, or its formats) is edited as itself; more, all at once.
   const single = works.length === 1 ? (current.find((book) => book.row !== null)?.row ?? null) : null;
   const reviewing = filter.kind === 'review';
-  const panelOpen = info?.open === true && !reviewing && (works.length >= 2 || single !== null);
+
+  useEffect(() => {
+    if (detailsModal?.kind === 'selection' && (reviewing || (works.length < 2 && single === null))) {
+      setDetailsModal(null);
+    }
+  }, [detailsModal, reviewing, single, works.length]);
 
   useEffect(() => {
     const host = shelf.current;
@@ -1007,11 +1030,11 @@ export function LibraryView({
     };
     grid.addEventListener('scroll', stopReflow, { passive: true });
     const prev = prevReflowRef.current;
-    prevReflowRef.current = { collapsed: sidebarCollapsed, panelOpen, coverWidth };
+    prevReflowRef.current = { collapsed: sidebarCollapsed, coverWidth };
     if (
       prev !== null &&
       !isMotionReduced() &&
-      (prev.collapsed !== sidebarCollapsed || prev.panelOpen !== panelOpen || prev.coverWidth !== coverWidth)
+      (prev.collapsed !== sidebarCollapsed || prev.coverWidth !== coverWidth)
     ) {
       grid.classList.add('is-reflowing');
       if (reflowTimerRef.current !== null) {
@@ -1025,7 +1048,7 @@ export function LibraryView({
     return () => {
       grid.removeEventListener('scroll', stopReflow);
     };
-  }, [info?.open, reviewing, inText, view, sidebarCollapsed, panelOpen, coverWidth]);
+  }, [info?.open, reviewing, inText, view, sidebarCollapsed, coverWidth]);
 
   const runLibraryAction = useCallback(
     (action: LibraryMenuAction): void => {
@@ -1213,7 +1236,7 @@ export function LibraryView({
                 id: 'book-details',
                 label: t('library.menu.details'),
                 shortcut: 'Alt+Enter',
-                onSelect: () => focusInspectorPanel(),
+                onSelect: () => openSelectionDetails(itemEl),
               },
               {
                 kind: 'submenu',
@@ -1336,7 +1359,7 @@ export function LibraryView({
                 id: 'multi-details',
                 label: tn('library.menu.batchDetails', count),
                 shortcut: 'Alt+Enter',
-                onSelect: () => focusInspectorPanel(),
+                onSelect: () => openSelectionDetails(itemEl),
               },
               {
                 kind: 'submenu',
@@ -1502,7 +1525,6 @@ export function LibraryView({
       changed,
       chosen,
       current,
-      focusInspectorPanel,
       inText,
       notifyToast,
       onChanged,
@@ -1513,6 +1535,7 @@ export function LibraryView({
       onRevealFile,
       openContextMenu,
       openDocumentIds,
+      openSelectionDetails,
       reviewing,
       runWorksExchange,
       select,
@@ -1546,12 +1569,29 @@ export function LibraryView({
   const selection: Selection = last !== null && last.size === chosen.size && [...last].every((key) => chosen.has(Number(key))) ? last : new Set<Key>(chosen.keys());
   const forget = (): void => {
     allAsked.current++;
+    given.current = null;
     setChosen(new Map());
   };
-  // A click on the chosen book keeps it chosen, as in a file manager; Escape puts the details away.
+  // Escape on the shelf (when no modal or context menu is open) clears selection while keeping focus on the shelf.
   const putAway = (event: React.KeyboardEvent): void => {
-    if (event.key === 'Escape' && chosen.size > 0) {
+    if (
+      event.key === 'Escape' &&
+      chosen.size > 0 &&
+      detailsModal === null &&
+      document.querySelector('.modal-overlay, .context-menu') === null
+    ) {
+      event.preventDefault();
       forget();
+      if (focusIsLost() || !shelf.current?.contains(document.activeElement)) {
+        focusShelf();
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (focusIsLost() || !shelf.current?.contains(document.activeElement)) {
+            focusShelf();
+          }
+        });
+      }
     }
   };
   const filtered = query !== '' || filter.kind !== 'all';
@@ -1569,23 +1609,53 @@ export function LibraryView({
       };
     }
   }
-  const panel = reviewing ? null : works.length >= 2 ? (
-    <BatchPanel works={works} books={current.length} taxonomy={taxonomy} onSaved={changed} onClose={forget} onMerge={setMerging} />
-  ) : single !== null ? (
-    <Inspector
-      key={single.workId}
-      book={single}
-      taxonomy={taxonomy}
-      place={place}
-      onSaved={(saved) => {
-        changed();
-        if (saved !== undefined) {
-          onWorkSaved?.(saved.id, saved.title);
-        }
-      }}
-      onClose={forget}
-    />
-  ) : null;
+  const detailsDialog =
+    detailsModal === null ? null : detailsModal.kind === 'book' ? (
+      <Inspector
+        key={`ext-${detailsModal.book.workId}`}
+        book={detailsModal.book}
+        taxonomy={taxonomy}
+        place={null}
+        onSaved={(saved) => {
+          changed();
+          if (saved !== undefined) {
+            onWorkSaved?.(saved.id, saved.title);
+            setDetailsModal((prev) =>
+              prev?.kind === 'book' && prev.book.workId === saved.id
+                ? { ...prev, book: { ...prev.book, title: saved.title } }
+                : prev,
+            );
+          }
+        }}
+        onClose={closeDetailsModal}
+      />
+    ) : reviewing ? null : works.length >= 2 ? (
+      <BatchPanel
+        works={works}
+        books={current.length}
+        taxonomy={taxonomy}
+        onSaved={changed}
+        onClose={closeDetailsModal}
+        onMerge={(toMerge) => {
+          setDetailsModal(null);
+          setMerging(toMerge);
+        }}
+      />
+    ) : single !== null ? (
+      <Inspector
+        key={single.workId}
+        book={single}
+        taxonomy={taxonomy}
+        place={place}
+        onSaved={(saved) => {
+          changed();
+          if (saved !== undefined) {
+            onWorkSaved?.(saved.id, saved.title);
+          }
+        }}
+        onClose={closeDetailsModal}
+      />
+    ) : null;
   const merged = (keep: number): void => {
     const mergedIds = merging ?? [];
     setMerging(null);
@@ -1605,9 +1675,6 @@ export function LibraryView({
   ].join(' · ');
 
   const bodyClasses = ['library-body'];
-  if (panelOpen) {
-    bodyClasses.push('with-inspector');
-  }
   if (sidebarCollapsed) {
     bodyClasses.push('sidebar-collapsed');
   }
@@ -1759,11 +1826,8 @@ export function LibraryView({
           )}
           <OverlayScrollbar hostRef={shelf} target=".book-grid, .book-table, .review, .text-results" watchKey={shelfWatchKey} />
         </main>
-        {/* Escape in the details goes back to the books; Escape there puts the details away. */}
-        <InspectorShell open={panel !== null} onKeyDown={onEscape(focusShelf)}>
-          {panel}
-        </InspectorShell>
       </div>
+      {detailsDialog}
       {merging !== null ? <MergeDialog works={merging} onClose={() => setMerging(null)} onMerged={merged} /> : null}
       {fieldsOpen ? <FieldsDialog fields={taxonomy.fields} onClose={() => setFieldsOpen(false)} onChanged={changed} /> : null}
       {foldersOpen ? <FoldersDialog roots={info.roots} onClose={() => setFoldersOpen(false)} onAddFolders={addFolders} onRemoveRoot={removeRoot} /> : null}
