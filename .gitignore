@@ -35,3 +35,6 @@ coverage/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+e2e-report.json
+e2e-shots/
