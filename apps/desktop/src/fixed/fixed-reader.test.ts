@@ -655,6 +655,55 @@ describe('FixedReader session lifecycle and shared-buffer serialization', () => 
       'pointer-curl-cancel',
     ]);
 
+    sentMessages.length = 0;
+
+    // 4. Held ArrowRight sends 1 `turn-hold-start`, ignores OS auto-repeat, and sends mandatory `turn-hold-stop` on keyup / blur
+    windowHandlers.get('keydown')?.({
+      key: 'ArrowRight',
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('keydown')?.({
+      key: 'ArrowRight',
+      repeat: true,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('keyup')?.({ key: 'ArrowRight' });
+    expect(sentMessages).toEqual([
+      { type: 'turn-hold-start', step: 1 },
+      { type: 'turn-hold-stop' },
+    ]);
+
+    sentMessages.length = 0;
+    windowHandlers.get('keydown')?.({
+      key: 'ArrowLeft',
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('blur')?.({});
+    expect(sentMessages).toEqual([
+      { type: 'turn-hold-start', step: -1 },
+      { type: 'turn-hold-stop' },
+    ]);
+
     await reader.close();
   });
 });
@@ -720,6 +769,8 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       COLOR_ATTACHMENT0: 0x8ce0,
       DEPTH_TEST: 0x0b71,
       BLEND: 0x0be2,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
       getParameter: (param: number) => (param === 0x88ff ? 256 : 'Mock GPU'),
       getExtension: (name: string) => (name === 'WEBGL_lose_context' ? loseContextExt : null),
       createShader: () => ({ kind: 'shader', id: nextHandle++ }),
@@ -768,7 +819,9 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       drawArraysInstanced: () => {},
       generateMipmap: () => {},
       clear: () => {},
+      enable: () => {},
       disable: () => {},
+      blendFunc: () => {},
       clearColor: () => {},
       viewport: () => {},
     } as unknown as WebGL2RenderingContext;
@@ -861,6 +914,8 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       TRIANGLE_STRIP: 0x0005,
       DEPTH_TEST: 0x0b71,
       BLEND: 0x0be2,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
       getParameter: (param: number) => (param === 0x88ff ? 256 : param === 0x0d33 ? 4096 : 'Mock GPU'),
       getExtension: (name: string) =>
         name === 'WEBGL_lose_context' ? { loseContext: () => {} } : null,
@@ -929,7 +984,9 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       framebufferTexture2D: () => {},
       deleteFramebuffer: (f: { id: number }) => deletedFbos.push(f),
       drawArraysInstanced: () => {},
+      enable: () => {},
       disable: () => {},
+      blendFunc: () => {},
       clearColor: () => {},
       clear: () => {},
       viewport: () => {},
@@ -1015,6 +1072,36 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
     );
     renderer.renderCurlFrame(singleFbos, evaluateProgrammaticCurl(0.35, 0.75, false, 'forward', false));
     expect(renderer.pageFboPool.activeSlotCount).toBe(2);
+
+    // Exercise 6-slot 2-leaf overlay curl render (`baseFbos` + `overlayFbos` with `uOverlayOnly = 1`),
+    // then immediately destroy renderer on tab close and verify 0 leaked WebGL2 objects
+    docReader.setSpreads('double');
+    const widths6 = new Float32Array([600, 600, 600, 600, 600, 600, 600]);
+    const heights6 = new Float32Array([800, 800, 800, 800, 800, 800, 800]);
+    const spreadReader6 = new Reader(
+      { widths: widths6, heights: heights6, pageLayout: 'TwoPageRight', direction: 'L2R' },
+      { devicePixelRatio: 1, comfortableScale: 1.5, prefersReducedMotion: false, pageTurnStyle: 'curl' },
+      null,
+    );
+    spreadReader6.resize(1280, 800);
+    spreadReader6.goToPage(3);
+    const planner6 = new FramePlanner(widths6, heights6, cache);
+    const annotator6 = new Annotator(widths6, heights6, () => {});
+    const baseFbos6 = renderer.captureSpreadFbos(
+      { reader: spreadReader6, widths: widths6, heights: heights6, cache, planner: planner6, annotator: annotator6, frameNumber: 3, nowMs: 3200 },
+      2,
+      3,
+      { overlay: false },
+    );
+    const overlayFbos6 = renderer.captureSpreadFbos(
+      { reader: spreadReader6, widths: widths6, heights: heights6, cache, planner: planner6, annotator: annotator6, frameNumber: 3, nowMs: 3200 },
+      1,
+      2,
+      { overlay: true },
+    );
+    expect(renderer.pageFboPool.activeSlotCount).toBe(6);
+    renderer.renderCurlFrame(baseFbos6, evaluateProgrammaticCurl(0.25, 0.75, true, 'forward', false), false);
+    renderer.renderCurlFrame(overlayFbos6, evaluateProgrammaticCurl(0.75, 0.75, true, 'forward', false), true);
 
     renderer.destroy();
     expect(deletedTextures.map((t) => t.id).sort((a, b) => a - b)).toEqual(

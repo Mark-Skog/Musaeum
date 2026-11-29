@@ -329,6 +329,12 @@ class Compositor {
       case 'turn':
         reader.turn(message.step, now);
         break;
+      case 'turn-hold-start':
+        reader.turnHoldStart(message.step, now);
+        break;
+      case 'turn-hold-stop':
+        reader.turnHoldStop(now);
+        break;
       case 'go-to-page':
         if (Number.isSafeInteger(message.page) && message.page >= 0 && message.page < reader.pageCount) {
           reader.goToPage(message.page);
@@ -515,20 +521,39 @@ class Compositor {
       after.v !== before.v ||
       after.u !== before.u;
 
-    const activeCurl = this.reader.activeCurl;
+    const activeCurls = this.reader.activeCurls;
     const { viewWidth, viewHeight } = this;
-    if (activeCurl !== null) {
+    if (activeCurls.length > 0) {
+      const baseCurl = activeCurls[activeCurls.length - 1];
+      const overlayCurl = activeCurls.length > 1 ? activeCurls[0] : null;
+
       this.current.clear();
-      this.reader.placeScreenAt(activeCurl.fromScreen, this.current);
-      if (activeCurl.toScreen !== activeCurl.fromScreen) {
-        this.reader.placeScreenAt(activeCurl.toScreen, this.current);
+      this.reader.placeScreenAt(baseCurl.toScreen, this.current);
+      if (baseCurl.fromScreen !== baseCurl.toScreen) {
+        this.reader.placeScreenAt(baseCurl.fromScreen, this.current);
+      }
+      if (
+        overlayCurl !== null &&
+        overlayCurl.fromScreen !== baseCurl.toScreen &&
+        overlayCurl.fromScreen !== baseCurl.fromScreen
+      ) {
+        this.reader.placeScreenAt(overlayCurl.fromScreen, this.current);
       }
       // Keep LRU touches, missing-placeholder tracking and counters fresh without emitting quads.
       this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, NOOP_QUAD_SINK);
       this.annotator.want(this.current, now);
-      const fbos = this.captureSpreadFbos(activeCurl.fromScreen, activeCurl.toScreen, now);
+
+      const baseFbos = this.captureSpreadFbos(baseCurl.fromScreen, baseCurl.toScreen, now, false);
+      const overlayFbos =
+        overlayCurl !== null
+          ? this.captureSpreadFbos(overlayCurl.fromScreen, overlayCurl.toScreen, now, true)
+          : null;
+
       this.updateDemand(now);
-      this.renderer.renderCurlFrame(fbos, activeCurl.geometry);
+      this.renderer.renderCurlFrame(baseFbos, baseCurl.geometry, false);
+      if (overlayCurl !== null && overlayFbos !== null) {
+        this.renderer.renderCurlFrame(overlayFbos, overlayCurl.geometry, true);
+      }
     } else {
       this.current.clear();
       this.reader.placeCurrent(this.current);
@@ -555,7 +580,12 @@ class Compositor {
       }
     }
     const savePending = this.pendingSnapshot !== null;
-    if (this.player !== null || savePending || now - this.lastActivityTime < IDLE_AFTER_MS) {
+    if (
+      this.player !== null ||
+      savePending ||
+      this.reader.hasPendingRiffle() ||
+      now - this.lastActivityTime < IDLE_AFTER_MS
+    ) {
       this.frameScheduled = true;
       this.rafId = scope.requestAnimationFrame(this.onFrame);
     } else {
@@ -649,6 +679,7 @@ class Compositor {
       animating: reader.mode.kind === 'paginated' && reader.mode.animate,
       animationPreference: reader.animationPreference,
       pageTurnStyle: reader.effectivePageTurnStyle,
+      direction: reader.readingDirection,
       curlZones: reader.curlZones(),
       spreads: reader.spreads,
       zoom: reader.zoomFactor,
@@ -770,13 +801,14 @@ class Compositor {
 
   /**
    * Captures (or incrementally updates if sharper tiles arrived mid-drag) offscreen page FBOs for
-   * `currSpreadIndex` and `nextSpreadIndex`, ready for Etapa 3B's page-curl shader, and arms the
-   * 2-second idle VRAM release timer.
+   * `currSpreadIndex` and `nextSpreadIndex` (base slots `0..3`, or `overlay0..overlay1` with page
+   * reuse when `overlay === true`), and arms the 2-second idle VRAM release timer.
    */
   captureSpreadFbos(
     currSpreadIndex: number,
     nextSpreadIndex?: number | null,
     nowMs = performance.now(),
+    overlay = false,
   ): CapturedSpreadFbos {
     const captured = this.renderer.captureSpreadFbos(
       {
@@ -791,6 +823,7 @@ class Compositor {
       },
       currSpreadIndex,
       nextSpreadIndex,
+      { overlay },
     );
     this.schedulePageFboIdleRelease();
     return captured;

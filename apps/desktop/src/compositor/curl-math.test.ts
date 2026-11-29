@@ -12,6 +12,7 @@ import {
   sampleSpreadBackfaceUv,
   shouldCommitCurl,
   signedCurlDistance,
+  windVariantForTurn,
 } from './curl-math';
 
 describe('curl-math analytical page-curl geometry', () => {
@@ -54,33 +55,68 @@ describe('curl-math analytical page-curl geometry', () => {
     }
   });
 
-  it('strictly obeys both spine tether circles S_top=(0,0) and S_bot=(0,1) across all spread drags and single-page sweep', () => {
-    const aspect = 0.72;
-    const grab = { x: aspect, y: 0.78 };
-    const rTop = Math.hypot(grab.x, grab.y);
-    const rBot = Math.hypot(grab.x, grab.y - 1);
+  it('never detaches S_top=(0,0) or S_bot=(0,1) and never invades [-a,0]x[0,1] across an exhaustive extreme cursor grid', () => {
+    const aspects = [0.65, 0.75, 1.15];
+    const grabYs = [0.02, 0.18, 0.5, 0.78, 0.98];
+    const pointerXs = [-3.0, -1.2, -0.75, -0.35, -0.02, 0.0, 0.15, 0.5, 0.74, 1.5];
+    const pointerYs = [-2.5, -0.8, -0.1, 0.0, 0.25, 0.5, 0.85, 1.0, 1.15, 2.5];
 
-    for (let px = -2.0; px <= 1.5; px += 0.11) {
-      for (let py = -1.2; py <= 2.2; py += 0.13) {
-        const constrained = constrainCurlTarget(grab, { x: px, y: py }, aspect, true);
-        const distTop = Math.hypot(constrained.x, constrained.y);
-        const distBot = Math.hypot(constrained.x, constrained.y - 1);
-        expect(distTop).toBeLessThanOrEqual(rTop + 1e-7);
-        expect(distBot).toBeLessThanOrEqual(rBot + 1e-7);
-        expect(constrained.x).toBeLessThanOrEqual(grab.x + 1e-9);
+    for (const aspect of aspects) {
+      const sTop = { x: 0, y: 0 };
+      const sBot = { x: 0, y: 1 };
+      const oppTopLeft = { x: -aspect, y: 0 };
+      const oppBotLeft = { x: -aspect, y: 1 };
+
+      for (const gy of grabYs) {
+        const grab = { x: aspect, y: gy };
+        const rTop = Math.hypot(grab.x, grab.y);
+        const rBot = Math.hypot(grab.x, grab.y - 1);
+
+        for (const px of pointerXs) {
+          for (const py of pointerYs) {
+            const geom = computeCurlGeometry(
+              grab,
+              { x: px, y: py },
+              aspect,
+              true,
+              'forward',
+              false,
+              1.18,
+            );
+
+            // Both circular tethers hold
+            expect(Math.hypot(geom.target.x, geom.target.y)).toBeLessThanOrEqual(rTop + 1e-6);
+            expect(Math.hypot(geom.target.x, geom.target.y - 1)).toBeLessThanOrEqual(rBot + 1e-6);
+            expect(geom.normalN.x).toBeGreaterThanOrEqual(0);
+
+            // Inviolable spine lock: x(S_top) <= 1e-6 and x(S_bot) <= 1e-6
+            expect(signedCurlDistance(sTop, geom)).toBeLessThanOrEqual(1e-6);
+            expect(signedCurlDistance(sBot, geom)).toBeLessThanOrEqual(1e-6);
+
+            // All 4 corners of the static opposite page `[-a, 0] x [0, 1]` stay strictly in `x <= 0`
+            expect(signedCurlDistance(oppTopLeft, geom)).toBeLessThanOrEqual(1e-6);
+            expect(signedCurlDistance(oppBotLeft, geom)).toBeLessThanOrEqual(1e-6);
+          }
+        }
+
+        // Exact flat landing at `(-a, grab.y)` in double-spread mode
+        const spreadLanding = constrainCurlTarget(grab, { x: -aspect, y: grab.y }, aspect, true);
+        expect(spreadLanding.x).toBeCloseTo(-aspect, 7);
+        expect(spreadLanding.y).toBeCloseTo(grab.y, 7);
       }
+
+      // Single-page mode: spine stays locked while `target.x >= 0`, and fold exits past `x < 0` at commit
+      const singleGrab = { x: aspect, y: 0.12 };
+      for (const py of [-1.5, 0.0, 0.5, 1.0, 2.2]) {
+        const midPull = computeCurlGeometry(singleGrab, { x: 0.25 * aspect, y: py }, aspect, false);
+        expect(signedCurlDistance(sTop, midPull)).toBeLessThanOrEqual(1e-6);
+        expect(signedCurlDistance(sBot, midPull)).toBeLessThanOrEqual(1e-6);
+      }
+      const singleExit = computeCurlGeometry(singleGrab, { x: -1.15 * aspect, y: 1.8 }, aspect, false);
+      expect(singleExit.originC.x).toBeLessThan(0);
+      expect(singleExit.progress).toBe(1);
+      expect(singleExit.radiusR).toBe(0);
     }
-
-    // Opposite-page landing on double spread reaches `-aspect` cleanly
-    const spreadLanding = constrainCurlTarget(grab, { x: -aspect, y: grab.y }, aspect, true);
-    expect(spreadLanding.x).toBeCloseTo(-aspect, 8);
-    expect(spreadLanding.y).toBeCloseTo(grab.y, 8);
-
-    // Single-page diagonal drag sweeps completely past the left edge `x < 0` without stalling in margin
-    const singleExit = computeCurlGeometry(grab, { x: -1.15 * aspect, y: 0.2 }, aspect, false);
-    expect(singleExit.originC.x).toBeLessThan(0);
-    expect(singleExit.progress).toBe(1);
-    expect(singleExit.radiusR).toBe(0);
   });
 
   it('maintains exact C0 and C1 continuity of pBack and pFront across the cylinder tangent x = 0', () => {
@@ -105,14 +141,12 @@ describe('curl-math analytical page-curl geometry', () => {
         y: onTangent.y + h * geom.normalN.y,
       };
 
-      // C0 value continuity at x = 0- vs x = 0+
       const backMinus = evaluateCurledBackPoint(minus, geom);
       const backZero = evaluateCurledBackPoint(onTangent, geom);
       const backPlus = evaluateCurledBackPoint(plus, geom);
       expect(backMinus.x).toBeCloseTo(backPlus.x, 5);
       expect(backMinus.y).toBeCloseTo(backPlus.y, 5);
 
-      // C1 derivative continuity dpBack/dx at x = 0- vs x = 0+ (`-normalN` on both sides)
       const dBackLeftX = (backZero.x - backMinus.x) / h;
       const dBackRightX = (backPlus.x - backZero.x) / h;
       const dBackLeftY = (backZero.y - backMinus.y) / h;
@@ -122,7 +156,6 @@ describe('curl-math analytical page-curl geometry', () => {
       expect(dBackLeftY).toBeCloseTo(-geom.normalN.y, 4);
       expect(dBackRightY).toBeCloseTo(-geom.normalN.y, 4);
 
-      // Lower front branch C1 continuity at x = 0- vs x = 0+ (`0` shift derivative -> `+normalN` in sheet)
       const frontMinus = evaluateCurledFrontPoint(minus, geom);
       const frontZero = evaluateCurledFrontPoint(onTangent, geom);
       const frontPlus = evaluateCurledFrontPoint(plus, geom);
@@ -136,7 +169,6 @@ describe('curl-math analytical page-curl geometry', () => {
     const aspect = 0.75;
     const landed = evaluateProgrammaticCurl(1, aspect, true, 'forward', false);
 
-    // Left outer edge of the opposite page (`q.x = -aspect`) -> `u = 0` of `nextLeft`
     const pBackLeftEdge = evaluateCurledBackPoint({ x: -aspect, y: 0.25 }, landed);
     expect(pBackLeftEdge.x).toBeCloseTo(aspect, 8);
     expect(pBackLeftEdge.y).toBeCloseTo(0.25, 8);
@@ -144,13 +176,11 @@ describe('curl-math analytical page-curl geometry', () => {
     expect(uvLeft.x).toBeCloseTo(0, 8);
     expect(uvLeft.y).toBeCloseTo(0.25, 8);
 
-    // Central spine (`q.x = 0`) -> `u = 1` of `nextLeft`
     const pBackSpine = evaluateCurledBackPoint({ x: -1e-9, y: 0.9 }, landed);
     const uvSpine = sampleSpreadBackfaceUv(pBackSpine, aspect, landed.mirrorX);
     expect(uvSpine.x).toBeCloseTo(1, 7);
     expect(uvSpine.y).toBeCloseTo(0.9, 8);
 
-    // Arbitrary interior point `(uExpected, vExpected)` on the landed left page
     for (const uExpected of [0.1, 0.37, 0.64, 0.88]) {
       const q = { x: -aspect * (1 - uExpected), y: 0.53 };
       const pBack = evaluateCurledBackPoint(q, landed);
@@ -158,6 +188,53 @@ describe('curl-math analytical page-curl geometry', () => {
       expect(uv.x).toBeCloseTo(uExpected, 7);
       expect(uv.y).toBeCloseTo(0.53, 7);
     }
+  });
+
+  it('generates 100% deterministic organic wind variants for calm turns and fast riffle bursts while preserving spine invariants', () => {
+    // Deterministic: identical inputs always produce bit-identical outputs
+    expect(windVariantForTurn(7, 12, 0.85)).toEqual(windVariantForTurn(7, 12, 0.85));
+
+    // Calm isolated turns (`speedNorm = 0`) stay in ergonomic `[0.68, 0.82]` grabY band
+    const calmYs = new Set<number>();
+    for (let seq = 0; seq < 20; seq++) {
+      const calm = windVariantForTurn(seq, seq, 0);
+      expect(calm.grabY).toBeGreaterThanOrEqual(0.68 - 1e-9);
+      expect(calm.grabY).toBeLessThanOrEqual(0.82 + 1e-9);
+      calmYs.add(Number(calm.grabY.toFixed(4)));
+    }
+    expect(calmYs.size).toBeGreaterThan(5);
+
+    // Fast riffle bursts (`speedNorm = 1`) wave broadly across upper and lower sheet regions
+    let minGustY = Infinity;
+    let maxGustY = -Infinity;
+    let minLift = Infinity;
+    let maxLift = -Infinity;
+    for (let seq = 0; seq < 40; seq++) {
+      const gust = windVariantForTurn(seq * 2, seq, 1);
+      expect(gust.grabY).toBeGreaterThanOrEqual(0.24 - 1e-9);
+      expect(gust.grabY).toBeLessThanOrEqual(0.84 + 1e-9);
+      expect(gust.radiusScale).toBeGreaterThanOrEqual(0.86 - 1e-9);
+      expect(gust.radiusScale).toBeLessThanOrEqual(1.18 + 1e-9);
+      expect(gust.durationScale).toBeGreaterThanOrEqual(0.92 - 1e-9);
+      expect(gust.durationScale).toBeLessThanOrEqual(1.08 + 1e-9);
+      minGustY = Math.min(minGustY, gust.grabY);
+      maxGustY = Math.max(maxGustY, gust.grabY);
+      minLift = Math.min(minLift, gust.arcLift);
+      maxLift = Math.max(maxLift, gust.arcLift);
+
+      // Every wind trajectory sample strictly preserves the double-spread spine lock and zero-pop ends
+      expect(evaluateProgrammaticCurl(0, 0.75, true, 'forward', false, gust).radiusR).toBe(0);
+      expect(evaluateProgrammaticCurl(1, 0.75, true, 'forward', false, gust).radiusR).toBe(0);
+      for (const t of [0.15, 0.4, 0.65, 0.9]) {
+        const g = evaluateProgrammaticCurl(t, 0.75, true, 'forward', false, gust);
+        expect(signedCurlDistance({ x: 0, y: 0 }, g)).toBeLessThanOrEqual(1e-6);
+        expect(signedCurlDistance({ x: 0, y: 1 }, g)).toBeLessThanOrEqual(1e-6);
+      }
+    }
+    expect(minGustY).toBeLessThan(0.32);
+    expect(maxGustY).toBeGreaterThan(0.76);
+    expect(minLift).toBeLessThan(-0.03);
+    expect(maxLift).toBeGreaterThan(0.06);
   });
 
   it('maintains full symmetry across LTR/RTL and forward/backward turns, plus commit/cancel flick thresholds', () => {
@@ -174,7 +251,6 @@ describe('curl-math analytical page-curl geometry', () => {
     expect(rtlForward.originC).toEqual(ltrForward.originC);
     expect(rtlForward.normalN).toEqual(ltrForward.normalN);
 
-    // Mirrored spread landing at t = 1 maps spine (`q.x = 0`) -> `u = 0` of `nextRight` and outer right (`q.x = -a`) -> `u = 1`
     const rtlLanded = evaluateProgrammaticCurl(1, 0.75, true, 'forward', true);
     const uvAtSpine = sampleSpreadBackfaceUv(
       evaluateCurledBackPoint({ x: -1e-9, y: 0.4 }, rtlLanded),
@@ -189,13 +265,10 @@ describe('curl-math analytical page-curl geometry', () => {
     expect(uvAtSpine.x).toBeCloseTo(0, 7);
     expect(uvAtOuterRight.x).toBeCloseTo(1, 7);
 
-    // Commit vs. cancel thresholds
     expect(shouldCommitCurl(CURL_COMMIT_PROGRESS, 0, 'forward', false)).toBe(true);
     expect(shouldCommitCurl(CURL_COMMIT_PROGRESS - 0.01, 0, 'forward', false)).toBe(false);
-    // LTR forward drags left (`velocityX < 0`)
     expect(shouldCommitCurl(0.12, -(CURL_FLICK_VELOCITY + 0.1), 'forward', false)).toBe(true);
     expect(shouldCommitCurl(0.12, +(CURL_FLICK_VELOCITY + 0.5), 'forward', false)).toBe(false);
-    // RTL forward drags right (`velocityX > 0`)
     expect(shouldCommitCurl(0.12, +(CURL_FLICK_VELOCITY + 0.1), 'forward', true)).toBe(true);
     expect(shouldCommitCurl(0.12, -(CURL_FLICK_VELOCITY + 0.5), 'forward', true)).toBe(false);
   });

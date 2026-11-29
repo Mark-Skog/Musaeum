@@ -933,6 +933,7 @@ export function ReaderView({
     if (closing.current) {
       return;
     }
+    fixed.current?.send({ type: 'turn-hold-stop' });
     const captured = buildSnapshotRef.current();
     if (captured !== undefined) {
       onSnapshotCaptureRef.current?.(captured);
@@ -1449,6 +1450,7 @@ export function ReaderView({
   const changeMode = useCallback(
     (next: FlowMode) => {
       if (kind === 'fixed') {
+        fixed.current?.send({ type: 'turn-hold-stop' });
         fixed.current?.send({ type: 'set-mode', mode: next });
       } else {
         flow.current?.setMode(next);
@@ -1543,6 +1545,7 @@ export function ReaderView({
 
   const openReaderContextMenu = useCallback(
     (x: number, y: number, hasFlowSelection?: boolean) => {
+      fixed.current?.send({ type: 'turn-hold-stop' });
       const currentSel = selectionRef.current;
       const withSelection =
         currentSel !== null && (hasFlowSelection === undefined || hasFlowSelection);
@@ -1711,6 +1714,12 @@ export function ReaderView({
     ],
   );
   openReaderContextMenuRef.current = openReaderContextMenu;
+
+  useEffect(() => {
+    if (tocOpen || panelOpen || editing !== null || link !== null || activeMark !== null) {
+      fixed.current?.send({ type: 'turn-hold-stop' });
+    }
+  }, [tocOpen, panelOpen, editing, link, activeMark]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {

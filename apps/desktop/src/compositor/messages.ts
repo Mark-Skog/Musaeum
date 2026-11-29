@@ -85,6 +85,8 @@ export type ToWorker =
   | { type: 'set-reduced-motion'; on: boolean }
   | { type: 'set-spreads'; spreads: SpreadsSetting }
   | { type: 'turn'; step: 1 | -1 }
+  | { type: 'turn-hold-start'; step: 1 | -1 }
+  | { type: 'turn-hold-stop' }
   /** Shows a page, as an entry of the table of contents asks. */
   | { type: 'go-to-page'; page: number }
   /** Shows a point of a page as stored (before its rotation), as a mark in the inspector asks. */
@@ -132,6 +134,8 @@ export interface ReaderStatus {
   animationPreference: boolean;
   /** Effective page-turn style right now (`'none'` in continuous mode or reduced motion). */
   pageTurnStyle?: PageTurnStyle;
+  /** Reading direction (`'ltr'` or `'rtl'`) so keyboard hold maps Left/Right arrows accurately. */
+  direction?: 'ltr' | 'rtl';
   /** Outer margin drag hit-zones in device pixels when paginated `'curl'` is active without pan overflow. */
   curlZones?: CurlZones | null;
   spreads: SpreadsSetting;

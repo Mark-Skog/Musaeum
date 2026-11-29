@@ -228,16 +228,39 @@ export function collectTargetAndNeighbours(params: {
   neighbours.clear();
 
   targetScratch.clear();
-  const activeCurl = reader.activeCurl;
-  if (activeCurl !== null) {
-    reader.placeScreenAt(activeCurl.fromScreen, targetScratch);
-    if (activeCurl.toScreen !== activeCurl.fromScreen) {
-      reader.placeScreenAt(activeCurl.toScreen, targetScratch);
+  let visibleTileCount = 0;
+  const activeCurls = reader.activeCurls;
+  if (activeCurls.length > 0) {
+    // Prioritize the newest destination (`baseCurl.toScreen`) ahead of outgoing/intermediate
+    // screens so fast riffles always sharpen the landing page first.
+    const newest = activeCurls[activeCurls.length - 1];
+    const priorityBand = viewWidth + viewHeight + 1;
+    reader.placeScreenAt(newest.toScreen, targetScratch);
+    visibleTileCount += planner.collectWanted(targetScratch, viewWidth, viewHeight, wanted, 0);
+
+    targetScratch.clear();
+    if (newest.fromScreen !== newest.toScreen) {
+      reader.placeScreenAt(newest.fromScreen, targetScratch);
+    }
+    if (activeCurls.length > 1) {
+      const older = activeCurls[0];
+      if (older.fromScreen !== newest.toScreen && older.fromScreen !== newest.fromScreen) {
+        reader.placeScreenAt(older.fromScreen, targetScratch);
+      }
+    }
+    if (targetScratch.count > 0) {
+      visibleTileCount += planner.collectWanted(
+        targetScratch,
+        viewWidth,
+        viewHeight,
+        wanted,
+        priorityBand,
+      );
     }
   } else {
     reader.placeTarget(targetScratch);
+    visibleTileCount = planner.collectWanted(targetScratch, viewWidth, viewHeight, wanted, 0);
   }
-  const visibleTileCount = planner.collectWanted(targetScratch, viewWidth, viewHeight, wanted, 0);
 
   let totalNeighbourCells = 0;
   if (reader.mode.kind === 'paginated') {

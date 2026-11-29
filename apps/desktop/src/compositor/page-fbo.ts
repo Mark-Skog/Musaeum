@@ -1,8 +1,10 @@
 /**
- * Managed pool of up to 4 offscreen WebGL2 page framebuffers (`RGBA8`, `LINEAR`, `CLAMP_TO_EDGE`,
+ * Managed pool of up to 6 offscreen WebGL2 page framebuffers (`RGBA8`, `LINEAR`, `CLAMP_TO_EDGE`,
  * single mip level) for physical page-curl transitions:
- * - Single-page mode: up to 2 slots (`curr`, `next`).
- * - Double-spread mode: up to 4 slots (`currLeft`, `currRight`, `nextLeft`, `nextRight`).
+ * - Single-page mode: up to 2 base slots (`curr`, `next`) + 1 overlay slot during fast riffle.
+ * - Double-spread mode: up to 4 base slots (`currLeft`, `currRight`, `nextLeft`, `nextRight`) + up
+ *   to 2 overlay slots (`overlay0`, `overlay1`) when 2 leaves are simultaneously in flight, reusing
+ *   any page already resident by `pageIndex`.
  *
  * Each slot caches a fully composited page (tiles + `Annotator` highlights, underlines, boxes and
  * strokes in local FBO coordinates) along with its dominant border `paperColor`. Idle slots are
@@ -18,7 +20,7 @@ import type { TileRenderer } from './renderer';
 import type { TileCache } from './tile-cache';
 import { PlacedPages } from './view';
 
-export const MAX_PAGE_FBO_SLOTS = 4;
+export const MAX_PAGE_FBO_SLOTS = 6;
 export const MAX_PAGE_FBO_DIMENSION = 4096;
 export const DEFAULT_PAGE_FBO_IDLE_MS = 2000;
 
@@ -30,7 +32,9 @@ export type PageFboSlotId =
   | 'currLeft'
   | 'currRight'
   | 'nextLeft'
-  | 'nextRight';
+  | 'nextRight'
+  | 'overlay0'
+  | 'overlay1';
 
 export interface PageRectCss {
   readonly x: number;
@@ -74,8 +78,8 @@ export interface RenderPageToFboOptions {
   readonly skipIfCurrent?: boolean;
 }
 
-/** Maps logical single/spread slot names onto at most 4 physical pool indices `[0..3]`. */
-function physicalSlotIndex(slot: PageFboSlotId): 0 | 1 | 2 | 3 {
+/** Maps logical single/spread/overlay slot names onto at most 6 physical pool indices `[0..5]`. */
+function physicalSlotIndex(slot: PageFboSlotId): 0 | 1 | 2 | 3 | 4 | 5 {
   switch (slot) {
     case 'curr':
     case 'currLeft':
@@ -87,6 +91,10 @@ function physicalSlotIndex(slot: PageFboSlotId): 0 | 1 | 2 | 3 {
       return 2;
     case 'nextRight':
       return 3;
+    case 'overlay0':
+      return 4;
+    case 'overlay1':
+      return 5;
   }
 }
 
@@ -196,7 +204,7 @@ export type DrawTilesAndAnnotationsCallback = (
 ) => [number, number, number] | void;
 
 export class PageFboPool {
-  private readonly slots: (PageFboSlot | null)[] = [null, null, null, null];
+  private readonly slots: (PageFboSlot | null)[] = [null, null, null, null, null, null];
   private readonly maxDimension: number;
   private destroyed = false;
 
@@ -209,7 +217,7 @@ export class PageFboPool {
     return this.maxDimension;
   }
 
-  /** Number of currently allocated GPU framebuffers/textures (`0..4`). */
+  /** Number of currently allocated GPU framebuffers/textures (`0..6`). */
   get activeSlotCount(): number {
     let count = 0;
     for (let i = 0; i < MAX_PAGE_FBO_SLOTS; i++) {
@@ -239,6 +247,37 @@ export class PageFboPool {
   }
 
   /**
+   * Finds any resident slot (`0..5`) already holding `pageIndex` at the exact physical size and
+   * `revisionKey`, updating its `lastUsedAt` timestamp so overlay leaves reuse base slots for free.
+   */
+  findResidentSlot(
+    pageIndex: number,
+    pageRectCss: PageRectCss,
+    dpr: number,
+    revisionKey: string,
+    nowMs: number,
+  ): PageFboSlot | null {
+    if (this.destroyed) {
+      return null;
+    }
+    const { width, height } = resolvePageFboDimensions(pageRectCss, dpr, this.maxDimension);
+    for (let i = 0; i < MAX_PAGE_FBO_SLOTS; i++) {
+      const entry = this.slots[i];
+      if (
+        entry !== null &&
+        entry.pageIndex === pageIndex &&
+        entry.width === width &&
+        entry.height === height &&
+        entry.revisionKey === revisionKey
+      ) {
+        entry.lastUsedAt = nowMs;
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  /**
    * Renders `pageIndex` (tiles + `Annotator` marks in local `[0..width, 0..height]` coordinates)
    * into `slot`, reallocating the `RGBA8` texture only when physical dimensions change, and
    * deterministically restoring the default framebuffer (`null`) and main viewport.
@@ -254,7 +293,7 @@ export class PageFboPool {
     if (this.destroyed) {
       throw new Error('PageFboPool has been destroyed');
     }
-    // Single-page mode uses at most 2 slots (`curr` at 0, `next` at 2); free partner slots 1 & 3.
+    // Single-page base mode uses slots 0 & 2; free double-spread partner slots 1 & 3.
     if (isSinglePageSlot(slot)) {
       this.releasePhysicalSlot(1);
       this.releasePhysicalSlot(3);
@@ -361,7 +400,7 @@ export class PageFboPool {
   }
 
   private ensureSlot(
-    index: 0 | 1 | 2 | 3,
+    index: 0 | 1 | 2 | 3 | 4 | 5,
     slot: PageFboSlotId,
     width: number,
     height: number,
@@ -500,20 +539,28 @@ export interface SpreadFboCaptureDeps {
   readonly nowMs?: number;
 }
 
+const OVERLAY_SLOT_IDS: readonly ['overlay0', 'overlay1'] = ['overlay0', 'overlay1'];
+
 const capturePlacedScratch = new PlacedPages(8);
 
 /**
  * Captures (or incrementally refreshes) offscreen page FBOs for `currSpreadIndex` and optional
  * `nextSpreadIndex`. Automatically re-renders any slot whose resident `TileCache` revision or
  * `Annotator` overlay revision changed (e.g. when a higher-resolution tile arrives mid-drag).
+ *
+ * When `options?.overlay === true` (Pass 2 upper leaf during 2-leaf riffle), reuses any page
+ * already resident in slots `0..5` by `pageIndex` and allocates uncached upper-leaf pages into
+ * `overlay0` / `overlay1` without clobbering Pass 1's base slots `0..3`.
  */
 export function captureSpreadFbos(
   deps: SpreadFboCaptureDeps,
   currSpreadIndex: number,
   nextSpreadIndex?: number | null,
+  options?: { overlay?: boolean },
 ): CapturedSpreadFbos {
   const { reader, widths, heights, cache, planner, annotator, renderer, frameNumber } = deps;
   const nowMs = deps.nowMs ?? (typeof performance !== 'undefined' ? performance.now() : 0);
+  const overlayMode = options?.overlay === true;
   const rows = reader.spreadRows;
   const validNext =
     nextSpreadIndex !== undefined &&
@@ -543,9 +590,10 @@ export function captureSpreadFbos(
   const doubleSpread =
     currRow.slots.length > 1 || (nextRow !== null && nextRow.slots.length > 1);
   const dpr = reader.devicePixelRatio;
+  let overlayCursor = 0;
 
   const captureSlotForPage = (
-    slotId: PageFboSlotId,
+    preferredSlotId: PageFboSlotId,
     pageIndex: number,
     placed: PlacedPages,
   ): CapturedPageFbo | null => {
@@ -574,9 +622,35 @@ export function captureSpreadFbos(
       height: vpH / dpr,
     };
     const revisionKey = `${pageIndex}:t${cache.pageRevision(pageIndex)}:a${annotator.pageOverlayRevision(pageIndex)}`;
+
+    if (overlayMode) {
+      const resident = renderer.pageFboPool.findResidentSlot(
+        pageIndex,
+        pageRectCss,
+        dpr,
+        revisionKey,
+        nowMs,
+      );
+      if (resident !== null) {
+        return {
+          slot: resident,
+          pageIndex,
+          viewportRect: { x: vpX, y: vpY, width: vpW, height: vpH },
+          rerendered: false,
+        };
+      }
+      if (overlayCursor >= OVERLAY_SLOT_IDS.length) {
+        return null;
+      }
+    }
+
+    const targetSlotId: PageFboSlotId = overlayMode
+      ? OVERLAY_SLOT_IDS[overlayCursor++]
+      : preferredSlotId;
+
     let drew = false;
     const slot = renderer.renderPageToFbo(
-      slotId,
+      targetSlotId,
       pageIndex,
       pageRectCss,
       dpr,
@@ -604,8 +678,10 @@ export function captureSpreadFbos(
     reader.placeScreenAt(currSpreadIndex, capturePlacedScratch);
     const curr = captureSlotForPage('curr', currRow.slots[0] ?? BLANK, capturePlacedScratch);
 
+    // Overlay pass in single-page mode never samples uUnderTex; only capture `next` if already
+    // resident or an overlay slot remains free.
     let next: CapturedPageFbo | null = null;
-    if (validNext !== null && nextRow !== null) {
+    if (!overlayMode && validNext !== null && nextRow !== null) {
       capturePlacedScratch.clear();
       reader.placeScreenAt(validNext, capturePlacedScratch);
       next = captureSlotForPage('next', nextRow.slots[0] ?? BLANK, capturePlacedScratch);

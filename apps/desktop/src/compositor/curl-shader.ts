@@ -2,15 +2,20 @@
  * Dedicated WebGL2 (`#version 300 es`) analytical page-curl shader program consuming offscreen
  * page textures and `paperColor` from `PageFboPool`.
  *
- * Evaluates all three analytical regions (`x > R`, `0 <= x <= R`, `x < 0`) per pixel with:
- * - C1-continuous cylinder unrolling (`alphaTop`, `alphaBot`) and flat backface reflection.
- * - Subpixel analytical anti-aliasing (`sdBoxSheet` + `fwidth`) on every folded edge.
- * - Soft exponential cast shadows from both the cylinder (`x > R`) and folded flap (`x < 0`).
- * - Real non-mirrored backface sampling in double spreads (`1 - pBack.x / a, pBack.y`) with subtle
- *   central spine gutter shading, and paper-tinted show-through (`mix(uPaperColor, front, 0.14)`)
- *   in single-page mode.
- * - Matte/satin paper lighting (`ambient >= 0.78`, soft Blinn-Phong ridge sheen, exact `1.0` on
- *   flat surfaces so start/end frames match static tile rendering with zero brightness shift).
+ * Composes every frame strictly back-to-front (Painter's Algorithm):
+ * - Layer 0 (Book Base): `flatFront` for `x < 0` and ALWAYS `underTex` + cylinder cast shadow for
+ *   `x >= 0` (`0 <= x <= R` and `x > R`) on the active sheet, plus `staticOppositeTex` + subtle
+ *   spine gutter in double-spread mode — eliminating dark cutouts when diagonal drags push `pFront`
+ *   outside `[0, a] x [0, 1]` inside `0 <= x <= R`.
+ * - Layer 1 (Curved Front, `0 <= x <= R`): C1-continuous cylinder lower branch (`alphaBot`) with
+ *   subpixel `sdBoxSheet` + `fwidth` anti-aliasing blended cleanly over Layer 0.
+ * - Layer 2 (Turned Flap Cast Shadow, `x <= R`): soft occlusion strictly confined to real book
+ *   surfaces so shadows never float over the dark backdrop.
+ * - Layer 3 (Turned Backface, `0 <= x <= R` curved + `x < 0` flat): real non-mirrored verso in
+ *   spreads (`1 - pBack.x / a, pBack.y`) or subtle paper show-through (`mix(uPaperColor, front, 0.14)`)
+ *   in single-page mode, clipped to `activeMask` in single-page mode so zero tips escape the page.
+ * - Overlay Pass (`uOverlayOnly == 1`): skips the underlying base so a second upper leaf in flight
+ *   blends (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA`) with translucent cast shadow over the lower leaf.
  */
 
 import type { CurlGeometry } from './curl-math';
@@ -45,6 +50,7 @@ uniform float uProgress;
 
 uniform int uIsSpread;
 uniform int uMirrorX;
+uniform int uOverlayOnly;
 uniform int uHasFrontTex;
 uniform int uHasBackTex;
 uniform int uHasUnderTex;
@@ -73,7 +79,8 @@ float sdScreenRect(vec2 px, vec4 rect) {
   return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
 }
 
-vec4 sampleScreenRectPage(sampler2D tex, int hasTex, vec2 px, vec4 rect) {
+// Returns unpremultiplied (rgb, coverage) without mixing uBackdropColor into rgb.
+vec4 sampleScreenRectRaw(sampler2D tex, int hasTex, vec2 px, vec4 rect) {
   if (hasTex == 0 || rect.z <= 0.0 || rect.w <= 0.0) {
     return vec4(uBackdropColor, 0.0);
   }
@@ -84,7 +91,7 @@ vec4 sampleScreenRectPage(sampler2D tex, int hasTex, vec2 px, vec4 rect) {
   }
   vec2 uv = clamp((px - rect.xy) / rect.zw, 0.0, 1.0);
   vec3 rgb = texture(tex, vec2(uv.x, 1.0 - uv.y)).rgb;
-  return vec4(mix(uBackdropColor, rgb, cov), cov);
+  return vec4(rgb, cov);
 }
 
 vec3 sampleFrontSheet(vec2 pFront) {
@@ -123,6 +130,17 @@ vec3 shadePaper(vec3 baseColor, vec3 normal3D, float specWeight) {
   return clamp(baseColor * diffuse + vec3(spec), 0.0, 1.0);
 }
 
+// Conjoint-over composition for correlated page layers: exact mix(bot, top, topCov) inside the
+// book (botCov == 1) and halo-free union max(botCov, topCov) along shared page borders.
+vec4 compositeConjoint(vec3 botRgb, float botCov, vec3 topRgb, float topCov) {
+  if (topCov <= 0.0) {
+    return vec4(botRgb, botCov);
+  }
+  float outCov = max(botCov, topCov);
+  float blend = outCov > 1e-5 ? clamp(topCov / outCov, 0.0, 1.0) : 0.0;
+  return vec4(mix(botRgb, topRgb, blend), outCov);
+}
+
 void main() {
   vec2 fragPx = vec2(gl_FragCoord.x, uViewport.y - gl_FragCoord.y);
   float pageH = max(1.0, uActiveRect.w);
@@ -134,7 +152,7 @@ void main() {
   float r = max(uRadius, 0.0);
   float x = dot(q - uOriginC, uNormalN);
 
-  // Unconditional C1-continuous evaluation of pBack and pFront so hardware fwidth() is exact everywhere.
+  // Unconditional C1-continuous evaluation of pBack and pFront so fwidth() is exact everywhere.
   vec2 pBack;
   vec2 pFront;
   if (x <= 0.0 || r <= 1e-6) {
@@ -142,124 +160,224 @@ void main() {
     pFront = q;
   } else {
     float s = clamp(x / r, 0.0, 1.0);
-    float asinS = asin(s);
-    pBack = q + ((PI - asinS) * r - x) * uNormalN;
-    pFront = q + (asinS * r - x) * uNormalN;
+    float alphaBot = asin(s);
+    pBack = q + ((PI - alphaBot) * r - x) * uNormalN;
+    pFront = q + (alphaBot * r - x) * uNormalN;
   }
 
-  float dBack = sdBoxSheet(pBack, uAspectA);
+  float dActive = sdBoxSheet(q, uAspectA);
+  float aaActive = clamp(fwidth(dActive), 0.75 * pxUnit, 3.0 * pxUnit);
+  float activeMask = 1.0 - smoothstep(-0.65 * aaActive, 0.65 * aaActive, dActive);
+
   float dFront = sdBoxSheet(pFront, uAspectA);
-  float aaBack = clamp(fwidth(dBack), 0.75 * pxUnit, 6.0 * pxUnit);
   float aaFront = clamp(fwidth(dFront), 0.75 * pxUnit, 6.0 * pxUnit);
+  float sheetFrontCov = (uHasFrontTex != 0)
+    ? (1.0 - smoothstep(-0.65 * aaFront, 0.65 * aaFront, dFront))
+    : 0.0;
+
+  float dBack = sdBoxSheet(pBack, uAspectA);
+  float aaBack = clamp(fwidth(dBack), 0.75 * pxUnit, 6.0 * pxUnit);
+  float sheetBackCov = (uHasFrontTex != 0 || uHasBackTex != 0)
+    ? (1.0 - smoothstep(-0.65 * aaBack, 0.65 * aaBack, dBack))
+    : 0.0;
+
+  float cylEndMask = (r > 1e-6)
+    ? (1.0 - smoothstep(-0.65 * pxUnit, 0.65 * pxUnit, x - r))
+    : (x <= 0.0 ? 1.0 : 0.0);
 
   float radiusFade = smoothstep(0.0, 0.035, r);
   vec2 nScreen = vec2(uMirrorX != 0 ? -uNormalN.x : uNormalN.x, uNormalN.y);
 
-  // Underlying revealed page (uUnderTex) + soft exponential cylinder cast shadow for x > r.
-  vec4 underSample = sampleScreenRectPage(uUnderTex, uHasUnderTex, fragPx, uUnderRect);
-  vec3 underRgb = underSample.rgb;
-  if (r > 1e-5 && underSample.a > 0.0 && x > 0.0) {
+  // Exponential cylinder cast shadow across x >= 0 (both 0 <= x <= R and x > R).
+  float cylShadow = 0.0;
+  if (r > 1e-5 && x >= 0.0) {
     vec2 qCrest = q - max(x - r, 0.0) * uNormalN;
     vec2 pCrest = qCrest + (0.5 * PI - 1.0) * r * uNormalN;
     float axialMask = 1.0 - smoothstep(0.0, max(0.04, 0.9 * r), sdBoxSheet(pCrest, uAspectA));
     float penumbra = max(1e-4, 0.95 * r);
-    float cylShadow = 0.28 * radiusFade * axialMask * exp(-max(x - r, 0.0) / penumbra);
-    underRgb = mix(uBackdropColor, underRgb * (1.0 - cylShadow), underSample.a);
+    cylShadow = 0.28 * radiusFade * axialMask * exp(-max(x - r, 0.0) / penumbra);
   }
 
-  // Signed distance of the upper folded flap shifted slightly along light direction for cast shadow.
-  vec2 shadowShift = vec2(uMirrorX != 0 ? -0.32 : 0.32, 0.42) * (0.42 * r);
-  vec2 qShadow = q - shadowShift;
-  float xShadow = dot(qShadow - uOriginC, uNormalN);
-  vec2 pBackShadow = qShadow + (PI * r - 2.0 * xShadow) * uNormalN;
-  float dBackShadow = sdBoxSheet(pBackShadow, uAspectA);
-  float flapOcclusion = 0.24 * radiusFade * exp(-max(dBackShadow, 0.0) / max(1e-4, 0.72 * r));
+  // Shifted folded-flap SDF for soft cast shadow onto lower surfaces (x <= R).
+  float flapOcclusion = 0.0;
+  if (r > 1e-5) {
+    vec2 shadowShift = vec2(uMirrorX != 0 ? -0.32 : 0.32, 0.42) * (0.42 * r);
+    vec2 qShadow = q - shadowShift;
+    float xShadow = dot(qShadow - uOriginC, uNormalN);
+    vec2 pBackShadow = qShadow + (PI * r - 2.0 * xShadow) * uNormalN;
+    float dBackShadow = sdBoxSheet(pBackShadow, uAspectA);
+    flapOcclusion = 0.24 * radiusFade * exp(-max(dBackShadow, 0.0) / max(1e-4, 0.72 * r));
+  }
 
-  // In single-page mode, any flap overhanging into the empty stage (q.x < 0) fades before t = 1
-  // so landing is pixel-identical to the static single-page layout.
-  float singleOverhangFade = (uIsSpread == 0 && q.x < 0.0)
-    ? (1.0 - smoothstep(0.84, 0.99, uProgress))
-    : 1.0;
+  vec4 oppSample = (uIsSpread != 0)
+    ? sampleScreenRectRaw(uStaticOppositeTex, uHasStaticOppositeTex, fragPx, uStaticOppositeRect)
+    : vec4(uBackdropColor, 0.0);
+  float oppMask = oppSample.a;
+  float bookMask = max(activeMask, oppMask);
 
-  vec3 color = underRgb;
-  float pagePresence = underSample.a;
+  // ---------------------------------------------------------------------------
+  // Overlay pass (uOverlayOnly == 1): draws only the upper in-flight leaf plus
+  // its translucent cast shadow over the lower leaf already in the framebuffer.
+  // ---------------------------------------------------------------------------
+  if (uOverlayOnly != 0) {
+    vec3 leafRgb = uBackdropColor;
+    float leafCov = 0.0;
 
-  if (x > r + pxUnit) {
-    // Region 1 (x > uRadius): revealed underlying page with cylinder cast shadow.
-    color = underRgb;
-  } else if (x >= 0.0 && r > 1e-6) {
-    // Region 2 (0 <= x <= uRadius): cylinder upper branch (back) over lower branch (front) over under.
-    float cylMask = 1.0 - smoothstep(-0.65 * pxUnit, 0.65 * pxUnit, x - r);
-    float s = clamp(x / r, 0.0, 1.0);
+    // In double-spread mode, keep the upper turn's static opposite page visible until its own
+    // backface lands over [-a, 0] x [0, 1], preventing the newer turn's opposite page from flashing.
+    if (oppMask > 0.0) {
+      vec4 c0 = compositeConjoint(leafRgb, leafCov, oppSample.rgb, oppMask);
+      leafRgb = c0.rgb;
+      leafCov = c0.a;
+    }
+
+    // Unlifted flat front portion of the upper leaf (x < 0).
+    if (x < 0.0 && uHasFrontTex != 0 && activeMask > 0.0) {
+      vec4 cFlat = compositeConjoint(leafRgb, leafCov, sampleFrontSheet(q), activeMask);
+      leafRgb = cFlat.rgb;
+      leafCov = cFlat.a;
+    }
+
+    // Layer 1: curved front of the upper leaf (0 <= x <= R).
+    float s = (r > 1e-6 && x > 0.0) ? clamp(x / r, 0.0, 1.0) : 0.0;
     float cosTheta = sqrt(max(0.0, 1.0 - s * s));
-
-    vec3 cylLayer = underRgb;
-    float cylPresence = underSample.a;
-
-    float frontCov = (1.0 - smoothstep(-0.65 * aaFront, 0.65 * aaFront, dFront)) * cylMask;
-    if (frontCov > 0.0) {
+    float frontMask = (x >= 0.0 && r > 1e-6) ? (sheetFrontCov * cylEndMask) : 0.0;
+    if (frontMask > 0.0) {
       vec3 nBot = normalize(vec3(-s * nScreen.x, -s * nScreen.y, max(cosTheta, 1e-3)));
-      float creaseAo = 1.0 - flapOcclusion * (1.0 - s);
-      vec3 frontRgb = shadePaper(sampleFrontSheet(pFront), nBot, 0.25 * s) * creaseAo;
-      cylLayer = mix(cylLayer, frontRgb, frontCov);
-      cylPresence = max(cylPresence, frontCov);
+      vec3 litFront = shadePaper(sampleFrontSheet(pFront), nBot, 0.25 * s);
+      vec4 c1 = compositeConjoint(leafRgb, leafCov, litFront, frontMask);
+      leafRgb = c1.rgb;
+      leafCov = c1.a;
     }
 
-    float backCov =
-      (1.0 - smoothstep(-0.65 * aaBack, 0.65 * aaBack, dBack)) * cylMask * singleOverhangFade;
-    if (backCov > 0.0) {
-      vec3 nTop = normalize(vec3(s * nScreen.x, s * nScreen.y, max(cosTheta, 1e-3)));
-      vec3 backRgb = shadePaper(sampleBackSheet(pBack), nTop, s);
-      cylLayer = mix(cylLayer, backRgb, backCov);
-      cylPresence = max(cylPresence, backCov);
+    // Self/flap shadow on the upper leaf's own visible surfaces before its backface is drawn.
+    if (leafCov > 0.0 && flapOcclusion > 0.0 && x <= r + pxUnit) {
+      float selfShadow = flapOcclusion * mix(1.0, 1.0 - s, frontMask);
+      leafRgb *= (1.0 - selfShadow);
     }
 
-    color = cylLayer;
-    pagePresence = cylPresence;
-  } else {
-    // Region 3 (x < 0): flat turned backface (z = 2R) over flat front (q.x >= 0) or static opposite (q.x < 0).
-    vec3 baseRgb = uBackdropColor;
-    float baseCov = 0.0;
-    if (q.x >= 0.0) {
-      float flatFrontCov = 1.0 - smoothstep(-0.65 * pxUnit, 0.65 * pxUnit, dFront);
-      if (flatFrontCov > 0.0) {
-        baseRgb = mix(uBackdropColor, sampleFrontSheet(q), flatFrontCov);
-        baseCov = flatFrontCov;
+    // Layer 3: curved and flat backface of the upper leaf (x <= R).
+    float backMask = sheetBackCov * cylEndMask;
+    if (backMask > 0.0) {
+      vec3 litBack;
+      if (x >= 0.0 && r > 1e-6) {
+        vec3 nTop = normalize(vec3(s * nScreen.x, s * nScreen.y, max(cosTheta, 1e-3)));
+        litBack = shadePaper(sampleBackSheet(pBack), nTop, s);
+      } else {
+        litBack = sampleBackSheet(pBack);
       }
-    } else if (uIsSpread != 0) {
-      vec4 oppSample = sampleScreenRectPage(
-        uStaticOppositeTex,
-        uHasStaticOppositeTex,
-        fragPx,
-        uStaticOppositeRect
-      );
-      baseRgb = oppSample.rgb;
-      baseCov = oppSample.a;
+      vec4 c3 = compositeConjoint(leafRgb, leafCov, litBack, backMask);
+      leafRgb = c3.rgb;
+      leafCov = c3.a;
     }
 
-    if (baseCov > 0.0 && r > 1e-5) {
-      baseRgb = mix(uBackdropColor, baseRgb * (1.0 - flapOcclusion), baseCov);
+    if (uIsSpread != 0 && leafCov > 0.0 && r > 1e-5) {
+      leafRgb *= (1.0 - 0.085 * radiusFade * exp(-abs(q.x) / 0.032));
     }
 
-    float flatBackCov =
-      (1.0 - smoothstep(-0.65 * aaBack, 0.65 * aaBack, dBack)) * singleOverhangFade;
-    if (flatBackCov > 0.0) {
-      vec3 flatBackRgb = sampleBackSheet(pBack);
-      color = mix(baseRgb, flatBackRgb, flatBackCov);
-      pagePresence = max(baseCov, flatBackCov);
+    // Translucent cast shadow from the upper leaf onto the lower leaf inside the book area.
+    float castOnLower = 0.0;
+    if (x >= 0.0) {
+      castOnLower = max(castOnLower, cylShadow * activeMask);
+    }
+    if (x <= r + pxUnit) {
+      castOnLower = max(castOnLower, flapOcclusion * bookMask * cylEndMask);
+    }
+
+    if (uIsSpread == 0) {
+      leafCov *= activeMask;
+      castOnLower *= activeMask;
+    }
+
+    float outAlpha = clamp(leafCov + castOnLower * (1.0 - leafCov), 0.0, 1.0);
+    vec3 outRgb = outAlpha > 1e-5 ? clamp((leafRgb * leafCov) / outAlpha, 0.0, 1.0) : vec3(0.0);
+    o_color = vec4(outRgb, outAlpha);
+    return;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Normal pass (uOverlayOnly == 0): strict 4-layer back-to-front Painter's Algorithm.
+  // ---------------------------------------------------------------------------
+  vec3 bookRgb = uBackdropColor;
+  float bookCov = 0.0;
+
+  // Layer 0 — Book Base:
+  // - inStaticOpp (uIsSpread == 1): staticOppositeTex.
+  // - inActiveSheet: flatFront for x < 0, and ALWAYS underTex + cylinder shadow for x >= 0
+  //   (both 0 <= x <= R and x > R) so diagonal drags never cut dark holes into the lower page.
+  if (oppMask > 0.0) {
+    vec4 cOpp = compositeConjoint(bookRgb, bookCov, oppSample.rgb, oppMask);
+    bookRgb = cOpp.rgb;
+    bookCov = cOpp.a;
+  }
+
+  if (x < 0.0) {
+    if (uHasFrontTex != 0 && activeMask > 0.0) {
+      vec4 cFlat = compositeConjoint(bookRgb, bookCov, sampleFrontSheet(q), activeMask);
+      bookRgb = cFlat.rgb;
+      bookCov = cFlat.a;
+    }
+  } else {
+    vec4 underSample = sampleScreenRectRaw(uUnderTex, uHasUnderTex, fragPx, uUnderRect);
+    if (underSample.a > 0.0) {
+      vec3 shadedUnder = underSample.rgb * (1.0 - cylShadow);
+      vec4 cUnder = compositeConjoint(bookRgb, bookCov, shadedUnder, underSample.a);
+      bookRgb = cUnder.rgb;
+      bookCov = cUnder.a;
+    }
+  }
+
+  // Layer 1 — Curved Front (0 <= x <= R):
+  // Blended cleanly over Layer 0; wherever pFront exits [0, a] x [0, 1] (frontMask == 0),
+  // Layer 0 remains 100% intact underneath.
+  float s = (r > 1e-6 && x > 0.0) ? clamp(x / r, 0.0, 1.0) : 0.0;
+  float cosTheta = sqrt(max(0.0, 1.0 - s * s));
+  float frontMask = (x >= 0.0 && r > 1e-6) ? (sheetFrontCov * cylEndMask) : 0.0;
+  if (frontMask > 0.0) {
+    vec3 nBot = normalize(vec3(-s * nScreen.x, -s * nScreen.y, max(cosTheta, 1e-3)));
+    vec3 litFront = shadePaper(sampleFrontSheet(pFront), nBot, 0.25 * s);
+    vec4 c1 = compositeConjoint(bookRgb, bookCov, litFront, frontMask);
+    bookRgb = c1.rgb;
+    bookCov = c1.a;
+  }
+
+  // Layer 2 — Turned Flap Cast Shadow (x <= R):
+  // Restricted strictly to existing book surfaces (bookCov > 0, gated by bookMask) so shadows
+  // never float over the dark backdrop outside the book.
+  if (bookCov > 0.0 && flapOcclusion > 0.0 && x <= r + pxUnit) {
+    float shadowSurfaceGate = max(bookMask, frontMask);
+    float creaseFade = mix(1.0, 1.0 - s, frontMask);
+    float shadowAmt = flapOcclusion * creaseFade * cylEndMask * shadowSurfaceGate;
+    bookRgb *= (1.0 - shadowAmt);
+  }
+
+  // Layer 3 — Turned Backface (curved in 0 <= x <= R + flat in x < 0):
+  float backMask = sheetBackCov * cylEndMask;
+  if (backMask > 0.0) {
+    vec3 litBack;
+    if (x >= 0.0 && r > 1e-6) {
+      vec3 nTop = normalize(vec3(s * nScreen.x, s * nScreen.y, max(cosTheta, 1e-3)));
+      litBack = shadePaper(sampleBackSheet(pBack), nTop, s);
     } else {
-      color = baseRgb;
-      pagePresence = baseCov;
+      litBack = sampleBackSheet(pBack);
     }
+    vec4 c3 = compositeConjoint(bookRgb, bookCov, litBack, backMask);
+    bookRgb = c3.rgb;
+    bookCov = c3.a;
   }
 
-  // Subtle central spine gutter shading in double-spread mode, fading out cleanly when R -> 0.
-  if (uIsSpread != 0 && pagePresence > 0.0 && r > 1e-5) {
-    float gutter = 1.0 - 0.085 * radiusFade * exp(-abs(q.x) / 0.032) * pagePresence;
-    color *= gutter;
+  // Single-page containment: clip the entire curl composition to activeMask ([0, a] x [0, 1])
+  // so zero folded corners escape into the dark margin and exit at t = 1 is seamless.
+  if (uIsSpread == 0) {
+    bookCov *= activeMask;
+  } else if (bookCov > 0.0 && r > 1e-5) {
+    // Subtle central spine gutter shading in double-spread mode, fading out cleanly as R -> 0.
+    float gutter = 1.0 - 0.085 * radiusFade * exp(-abs(q.x) / 0.032);
+    bookRgb *= gutter;
   }
 
-  o_color = vec4(color, 1.0);
+  vec3 finalColor = mix(uBackdropColor, bookRgb, clamp(bookCov, 0.0, 1.0));
+  o_color = vec4(finalColor, 1.0);
 }`;
 
 const FULLSCREEN_CLIP_QUAD = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
@@ -395,6 +513,7 @@ export class CurlShaderPipeline {
   private uProgress: WebGLUniformLocation | null = null;
   private uIsSpread: WebGLUniformLocation | null = null;
   private uMirrorX: WebGLUniformLocation | null = null;
+  private uOverlayOnly: WebGLUniformLocation | null = null;
   private uHasFrontTex: WebGLUniformLocation | null = null;
   private uHasBackTex: WebGLUniformLocation | null = null;
   private uHasUnderTex: WebGLUniformLocation | null = null;
@@ -436,6 +555,7 @@ export class CurlShaderPipeline {
     this.uProgress = gl.getUniformLocation(program, 'uProgress');
     this.uIsSpread = gl.getUniformLocation(program, 'uIsSpread');
     this.uMirrorX = gl.getUniformLocation(program, 'uMirrorX');
+    this.uOverlayOnly = gl.getUniformLocation(program, 'uOverlayOnly');
     this.uHasFrontTex = gl.getUniformLocation(program, 'uHasFrontTex');
     this.uHasBackTex = gl.getUniformLocation(program, 'uHasBackTex');
     this.uHasUnderTex = gl.getUniformLocation(program, 'uHasUnderTex');
@@ -471,6 +591,7 @@ export class CurlShaderPipeline {
     fbos: CapturedSpreadFbos,
     geometry: CurlGeometry,
     backdropColor: readonly [number, number, number],
+    overlayOnly = false,
   ): void {
     if (this.program === null || this.vao === null || this.dummyTexture === null) {
       return;
@@ -516,6 +637,7 @@ export class CurlShaderPipeline {
     gl.uniform1f(this.uProgress, geometry.progress);
     gl.uniform1i(this.uIsSpread, sheets.effectiveSpread ? 1 : 0);
     gl.uniform1i(this.uMirrorX, geometry.mirrorX ? 1 : 0);
+    gl.uniform1i(this.uOverlayOnly, overlayOnly ? 1 : 0);
     gl.uniform1i(this.uHasFrontTex, sheets.front !== null ? 1 : 0);
     gl.uniform1i(this.uHasBackTex, sheets.back !== null ? 1 : 0);
     gl.uniform1i(this.uHasUnderTex, sheets.under !== null ? 1 : 0);
@@ -523,7 +645,16 @@ export class CurlShaderPipeline {
     gl.uniform3fv(this.uPaperColor, paperColor);
     gl.uniform3fv(this.uBackdropColor, backdropColor);
 
+    if (overlayOnly) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
+
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
+
+    if (overlayOnly) {
+      gl.disable(gl.BLEND);
+    }
 
     // Unbind page FBO textures from units 2..5 so future offscreen renders into those FBOs never
     // trigger a WebGL2 feedback-loop warning!
@@ -592,6 +723,7 @@ export class CurlShaderPipeline {
     this.uProgress = null;
     this.uIsSpread = null;
     this.uMirrorX = null;
+    this.uOverlayOnly = null;
     this.uHasFrontTex = null;
     this.uHasBackTex = null;
     this.uHasUnderTex = null;

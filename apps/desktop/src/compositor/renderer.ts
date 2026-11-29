@@ -151,7 +151,7 @@ export class TileRenderer implements QuadSink {
   readonly gpuName: string;
   /** Layers in the texture array: as many as the budget pays for and the GPU allows. */
   readonly layers: number;
-  /** Offscreen page FBO pool (up to 4 RGBA8 textures) for physical page-curl transitions. */
+  /** Offscreen page FBO pool (up to 6 RGBA8 textures) for physical page-curl transitions. */
   readonly pageFboPool: PageFboPool;
 
   constructor(
@@ -644,15 +644,17 @@ export class TileRenderer implements QuadSink {
     deps: Omit<SpreadFboCaptureDeps, 'renderer'>,
     currSpreadIndex: number,
     nextSpreadIndex?: number | null,
+    options?: { overlay?: boolean },
   ): CapturedSpreadFbos {
-    return captureSpreadFbos({ ...deps, renderer: this }, currSpreadIndex, nextSpreadIndex);
+    return captureSpreadFbos({ ...deps, renderer: this }, currSpreadIndex, nextSpreadIndex, options);
   }
 
   /**
    * Draws one physical page-curl frame directly to the main canvas from `CapturedSpreadFbos` and
-   * `CurlGeometry`, then restores the tile program and unit-0 texture array bindings.
+   * `CurlGeometry` (opaque base pass when `overlayOnly === false`, alpha-blended upper leaf when
+   * `overlayOnly === true`), then restores the tile program and unit-0 texture array bindings.
    */
-  renderCurlFrame(fbos: CapturedSpreadFbos, geometry: CurlGeometry): void {
+  renderCurlFrame(fbos: CapturedSpreadFbos, geometry: CurlGeometry, overlayOnly = false): void {
     if (this.destroyed || this.curlShader === null) {
       return;
     }
@@ -660,7 +662,7 @@ export class TileRenderer implements QuadSink {
     this.markCount = 1;
     const width = Math.max(1, this.canvas.width);
     const height = Math.max(1, this.canvas.height);
-    this.curlShader.draw(width, height, fbos, geometry, BACKDROP_COLOR);
+    this.curlShader.draw(width, height, fbos, geometry, BACKDROP_COLOR, overlayOnly);
 
     const { gl } = this;
     gl.activeTexture(gl.TEXTURE0);

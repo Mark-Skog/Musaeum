@@ -13,6 +13,13 @@ export interface Point2D {
 
 export type CurlDirection = 'forward' | 'backward';
 
+export interface CurlWindVariant {
+  readonly grabY: number;
+  readonly arcLift: number;
+  readonly radiusScale: number;
+  readonly durationScale: number;
+}
+
 export interface CurlGeometry {
   /** Constrained corner position in canonical sheet coordinates. */
   readonly target: Point2D;
@@ -48,7 +55,7 @@ export const CURL_FLICK_VELOCITY = 0.65;
 export const PROGRAMMATIC_CURL_DURATION_MS = 440;
 
 /** Shortened duration under rapid keyboard repetition (> 3 turns/sec), in milliseconds. */
-export const FAST_CUT_CURL_DURATION_MS = 130;
+export const FAST_CUT_CURL_DURATION_MS = 145;
 
 /** Outer margin band ceiling in CSS pixels and as a fraction of page width. */
 export const CURL_MARGIN_MAX_CSS_PX = 84;
@@ -91,15 +98,15 @@ function projectOntoDisk(
 }
 
 /**
- * Exact closed-form Euclidean projection onto the convex intersection of the two spine tether
- * disks `||p - (0, 0)|| <= rTop` and `||p - (0, 1)|| <= rBot`, where `rTop = ||grab - (0, 0)||`
- * and `rBot = ||grab - (0, 1)||`. Because both centers lie on `x = 0`, the two circle boundary
- * intersections are exactly `(+grab.x, grab.y)` and `(-grab.x, grab.y)`.
+ * Exact closed-form Euclidean projection onto the convex intersection of two spine-centered disks
+ * `||p - (0, 0)|| <= rTop` and `||p - (0, 1)|| <= rBot` whose boundary circles intersect at
+ * `(±ix, gy)` (since `rTop^2 - rBot^2 = 2 * gy - 1` is invariant under uniform squared-radius
+ * reduction `PI * rEst * dist`).
  */
 function projectOntoSpineTethers(
   px: number,
   py: number,
-  gx: number,
+  ix: number,
   gy: number,
   rTop: number,
   rBot: number,
@@ -117,59 +124,114 @@ function projectOntoSpineTethers(
   if (Math.hypot(onBot.x, onBot.y) <= rTop + 1e-9) {
     return onBot;
   }
-  return { x: px >= 0 ? gx : -gx, y: gy };
+  return { x: px >= 0 ? ix : -ix, y: gy };
+}
+
+function estimateRadiusForMargin(
+  gx: number,
+  gy: number,
+  cand: Point2D,
+  aspectA: number,
+  isSpread: boolean,
+  radiusScale = 1,
+): { dist: number; rEst: number } {
+  const vx = Math.max(0, gx - cand.x);
+  const vy = gy - cand.y;
+  const dist = Math.hypot(vx, vy);
+  if (dist <= EPSILON) {
+    return { dist: 0, rEst: 0 };
+  }
+  const landingSpanX = isSpread
+    ? 2 * gx
+    : gx + Math.max(gx, SINGLE_EXIT_OVERSHOOT * aspectA);
+  const landingProgress = clamp(vx / Math.max(EPSILON, landingSpanX), 0, 1);
+  const rTarget = clamp(0.135 * aspectA, 0.06, 0.22) * clamp(radiusScale, 0.5, 1.5);
+  const liftEnvelope = smoothstep(0, 0.18, dist / aspectA);
+  const landingEnvelope = 1 - smoothstep(0.72, 1.0, landingProgress);
+  const rEst = Math.min(rTarget * liftEnvelope * landingEnvelope, dist / Math.PI);
+  return { dist, rEst };
+}
+
+function projectWithCylinderArcMargin(
+  px: number,
+  py: number,
+  gx: number,
+  gy: number,
+  aspectA: number,
+  isSpread: boolean,
+  radiusScale = 1,
+): Point2D {
+  const rTopSq0 = gx * gx + gy * gy;
+  const rBotSq0 = gx * gx + (gy - 1) * (gy - 1);
+  let cand = projectOntoSpineTethers(
+    px,
+    py,
+    gx,
+    gy,
+    Math.sqrt(rTopSq0),
+    Math.sqrt(rBotSq0),
+  );
+  cand = { x: Math.min(cand.x, gx), y: cand.y };
+
+  // Two fixed-point projection steps reserve exact arc slack `PI * rEst * ||grab - target||` so
+  // the cylinder fold never detaches from `S_top = (0, 0)` or `S_bot = (0, 1)`.
+  for (let iter = 0; iter < 2; iter++) {
+    const { dist, rEst } = estimateRadiusForMargin(gx, gy, cand, aspectA, isSpread, radiusScale);
+    const arcSlack = Math.PI * rEst * dist;
+    const rTopEff = Math.sqrt(Math.max(0, rTopSq0 - arcSlack));
+    const rBotEff = Math.sqrt(Math.max(0, rBotSq0 - arcSlack));
+    const ix = Math.sqrt(Math.max(0, gx * gx - arcSlack));
+    const next = projectOntoSpineTethers(px, py, ix, gy, rTopEff, rBotEff);
+    cand = { x: Math.min(next.x, gx), y: next.y };
+  }
+
+  return cand;
 }
 
 /**
- * Prevents the turning sheet from detaching from its spine `x = 0` by enforcing the circular
- * tethers from `S_top = (0, 0)` and `S_bot = (0, 1)`:
- * - `||target - S_top|| <= ||grab - S_top||`
- * - `||target - S_bot|| <= ||grab - S_bot||`
+ * Prevents the turning sheet from detaching from its spine `x = 0` by enforcing radius-aware
+ * circular tethers from `S_top = (0, 0)` and `S_bot = (0, 1)`:
+ * - `||target - S_k||^2 <= max(0, ||grab - S_k||^2 - PI * rEst * ||grab - target||)`
+ * - Always guarantees `target.x <= grab.x` (`n_x >= 0`).
  *
- * In double-spread mode (`isSpread = true`), `target.x` can cross `x = 0` down to `-a` while
- * strictly obeying both spine circles so the page lands flat on the opposite leaf.
- * In single-page mode (`isSpread = false`), the spine tethers hold strictly across `[0, a]` on the
- * initial lift and smoothly release past `x < 0` so the fold sweeps completely off the left edge
- * without hanging in the margin on diagonal drags.
+ * In double-spread mode (`isSpread = true`), `rEst -> 0` as `progress -> 1` so `target` lands
+ * cleanly at `(-a, grab.y)` while keeping `S_top` and `S_bot` anchored throughout the entire turn.
+ * In single-page mode (`isSpread = false`), the exact same spine tether holds across `target.x >= 0`
+ * and glides smoothly across the left edge (`x < 0`) during the final exit sweep.
  */
 export function constrainCurlTarget(
   grab: Point2D,
   pointer: Point2D,
   aspect: number,
   isSpread: boolean,
+  radiusScale = 1,
 ): Point2D {
   const a = Math.max(1e-4, aspect);
   const gx = clamp(grab.x, 1e-4, a);
   const gy = clamp(grab.y, 0, 1);
-  const rTop = Math.hypot(gx, gy);
-  const rBot = Math.hypot(gx, gy - 1);
   const px = Math.min(pointer.x, gx);
   const py = pointer.y;
 
   if (isSpread || px >= 0) {
-    return projectOntoSpineTethers(px, py, gx, gy, rTop, rBot);
+    return projectWithCylinderArcMargin(px, py, gx, gy, a, isSpread, radiusScale);
   }
 
-  // Single-page sweep past `x < 0`: blend smoothly from the spine-tethered arc into a clean exit
-  // sweep so diagonal drags never stall with a residual fold inside the left margin.
+  // Single-page final exit sweep (`px < 0`): smoothly transitions from the radius-aware spine
+  // tether at `px = 0` to a full leftward sweep so the fold crosses `x = 0` completely at `t = 1`.
   const exitLimitX = -Math.max(gx, SINGLE_EXIT_OVERSHOOT * a);
   const sweep = smoothstep(0, exitLimitX, px);
   const guidedY = py + (gy - py) * sweep;
-  const tethered = projectOntoSpineTethers(px, guidedY, gx, gy, rTop, rBot);
-  const sweptX = clamp(px, -1.35 * a, gx);
+  const tethered = projectWithCylinderArcMargin(px, guidedY, gx, gy, a, false, radiusScale);
+  const sweptX = clamp(px, -1.4 * a, gx);
   return {
-    x: tethered.x + (sweptX - tethered.x) * sweep,
+    x: Math.min(gx, tethered.x + (sweptX - tethered.x) * sweep),
     y: tethered.y,
   };
 }
 
 /**
- * Computes analytical cylinder axis `c`, unit normal `n`, and dynamic zero-pop radius `R` from
- * `grab` and `pointer` in canonical sheet space.
- *
- * Guarantees:
- * - `R === 0` when `target === grab` (`t = 0`) and when `progress === 1` (`t = 1`).
- * - `R <= dist / PI` everywhere so `pBack(target) === grab` (1:1 corner lock from the first pixel).
+ * Computes analytical cylinder axis `c`, unit normal `n` (`n.x >= 0`), and dynamic zero-pop radius
+ * `R` with an inviolable algebraic spine lock guaranteeing `x(S_top) <= 0` and `x(S_bot) <= 0`.
  */
 export function computeCurlGeometry(
   grab: Point2D,
@@ -178,16 +240,21 @@ export function computeCurlGeometry(
   isSpread: boolean,
   direction: CurlDirection = 'forward',
   isRtl = false,
+  radiusScale = 1,
 ): CurlGeometry {
   const aspectA = Math.max(1e-4, aspect);
   const safeGrab: Point2D = {
     x: clamp(grab.x, 1e-4, aspectA),
     y: clamp(grab.y, 0, 1),
   };
-  const target = constrainCurlTarget(safeGrab, pointer, aspectA, isSpread);
+  const constrained = constrainCurlTarget(safeGrab, pointer, aspectA, isSpread, radiusScale);
+  const target: Point2D = {
+    x: Math.min(constrained.x, safeGrab.x),
+    y: constrained.y,
+  };
   const mirrorX = isCurlMirroredX(direction, isRtl);
 
-  const vx = safeGrab.x - target.x;
+  const vx = Math.max(0, safeGrab.x - target.x);
   const vy = safeGrab.y - target.y;
   const dist = Math.hypot(vx, vy);
 
@@ -222,17 +289,36 @@ export function computeCurlGeometry(
   }
 
   const invDist = 1 / dist;
-  const normalN: Point2D = { x: vx * invDist, y: vy * invDist };
+  const normalN: Point2D = { x: Math.max(0, vx * invDist), y: vy * invDist };
 
-  const rTarget = clamp(0.135 * aspectA, 0.06, 0.22);
+  const rTarget = clamp(0.135 * aspectA, 0.06, 0.22) * clamp(radiusScale, 0.5, 1.5);
   const liftEnvelope = smoothstep(0, 0.18, dist / aspectA);
   const landingEnvelope = 1 - smoothstep(0.72, 1.0, landingProgress);
-  const radiusR = Math.min(rTarget * liftEnvelope * landingEnvelope, dist / Math.PI);
+  const rDesired = Math.min(rTarget * liftEnvelope * landingEnvelope, dist / Math.PI);
+
+  const midX = 0.5 * (safeGrab.x + target.x);
+  const midY = 0.5 * (safeGrab.y + target.y);
+  // `-dot(S_k - mid, n)` for S_top = (0, 0) and S_bot = (0, 1):
+  const clearanceTop = midX * normalN.x + midY * normalN.y;
+  const clearanceBot = midX * normalN.x + (midY - 1) * normalN.y;
+  const spineClearance = Math.min(clearanceTop, clearanceBot);
+  const rSpineMax = (2 / Math.PI) * Math.max(0, spineClearance);
+
+  let radiusR: number;
+  if (isSpread || target.x >= 0) {
+    radiusR = Math.min(rDesired, rSpineMax);
+  } else {
+    // Single-page exit sweep (`target.x < 0`): smoothly releases the spine lock as the fold exits `x = 0`.
+    const exitLimitX = -Math.max(safeGrab.x, SINGLE_EXIT_OVERSHOOT * aspectA);
+    const exitPhase = smoothstep(0, 0.45 * exitLimitX, target.x);
+    const cap = rSpineMax + (rDesired - rSpineMax) * exitPhase;
+    radiusR = Math.min(rDesired, Math.max(0, cap));
+  }
 
   const halfPiR = 0.5 * Math.PI * radiusR;
   const originC: Point2D = {
-    x: 0.5 * (safeGrab.x + target.x) - halfPiR * normalN.x,
-    y: 0.5 * (safeGrab.y + target.y) - halfPiR * normalN.y,
+    x: midX - halfPiR * normalN.x,
+    y: midY - halfPiR * normalN.y,
   };
 
   return {
@@ -251,6 +337,47 @@ export function computeCurlGeometry(
 }
 
 /**
+ * Pure deterministic "wind in the pages" harmonic generator (zero `Math.random()`).
+ * - At `speedNorm ~ 0` (isolated turns): `grabY` breathes gently in `[0.68, 0.82]` with subtle
+ *   curvature/duration variation so consecutive turns never look mechanical.
+ * - As `speedNorm -> 1` (held-key or fast-wheel riffle): low-frequency harmonic waves sweep `grabY`
+ *   across `[0.24, 0.84]`, `arcLift` across `[-0.08, +0.10]`, `radiusScale` across `[0.86, 1.18]`,
+ *   and `durationScale` across `[0.92, 1.08]`.
+ */
+export function windVariantForTurn(
+  pageIndex: number,
+  turnSeq: number,
+  speedNorm: number,
+): CurlWindVariant {
+  const s = clamp(speedNorm, 0, 1);
+  const w1 = Math.sin(turnSeq * 0.73);
+  const w2 = Math.sin(turnSeq * 1.91 + pageIndex * 0.37);
+  const w3 = Math.cos(turnSeq * 1.13 + pageIndex * 0.23);
+
+  const primaryWave = clamp(0.62 * w1 + 0.38 * w2, -1, 1);
+  const secondaryWave = clamp(0.55 * w2 + 0.45 * w3, -1, 1);
+
+  const calmGrabY = 0.75 + 0.07 * primaryWave;
+  const gustGrabY = 0.54 + 0.30 * primaryWave;
+
+  const calmArcLift = 0.12 + 0.02 * secondaryWave;
+  const gustArcLift = 0.01 + 0.09 * secondaryWave;
+
+  const calmRadiusScale = 1.0 + 0.04 * secondaryWave;
+  const gustRadiusScale = 1.02 + 0.16 * secondaryWave;
+
+  const calmDurationScale = 1.0 + 0.025 * w3;
+  const gustDurationScale = 1.0 + 0.08 * w3;
+
+  return {
+    grabY: clamp(calmGrabY + (gustGrabY - calmGrabY) * s, 0.24, 0.84),
+    arcLift: clamp(calmArcLift + (gustArcLift - calmArcLift) * s, -0.08, 0.14),
+    radiusScale: clamp(calmRadiusScale + (gustRadiusScale - calmRadiusScale) * s, 0.86, 1.18),
+    durationScale: clamp(calmDurationScale + (gustDurationScale - calmDurationScale) * s, 0.92, 1.08),
+  };
+}
+
+/**
  * Monotonic asymmetric cubic Hermite curve (`s(0) = 0`, `s(1) = 1`, `s'(0) = 1.75`, `s'(1) = 0`)
  * giving crisp immediate liftoff on keypress and cushioned zero-velocity landing.
  */
@@ -260,8 +387,8 @@ export function easeProgrammaticCurl(t: number): number {
 }
 
 /**
- * Evaluates a natural keyboard/button curl trajectory at normalized time `t in [0, 1]`:
- * grabs near the lower outer edge (`y = 0.78`) and arcs slightly upward to a flat landing.
+ * Evaluates a natural keyboard/button/wheel curl trajectory at normalized time `t in [0, 1]`,
+ * modulated optionally by deterministic `CurlWindVariant`.
  */
 export function evaluateProgrammaticCurl(
   t: number,
@@ -269,15 +396,20 @@ export function evaluateProgrammaticCurl(
   isSpread: boolean,
   direction: CurlDirection = 'forward',
   isRtl = false,
+  variant?: CurlWindVariant,
 ): CurlGeometry {
   const a = Math.max(1e-4, aspect);
   const s = easeProgrammaticCurl(t);
-  const grab: Point2D = { x: a, y: 0.78 };
+  const grabY = clamp(variant?.grabY ?? 0.78, 0.08, 0.92);
+  const baseLift = variant?.arcLift ?? 0.14;
+  const radiusScale = variant?.radiusScale ?? 1;
+
+  const grab: Point2D = { x: a, y: grabY };
   const endX = isSpread ? -a : -SINGLE_EXIT_OVERSHOOT * a;
   const rawX = a + (endX - a) * s;
-  const arcLift = 0.14 * Math.sin(Math.PI * s) * (1 - 0.35 * s);
-  const pointer: Point2D = { x: rawX, y: 0.78 - arcLift };
-  return computeCurlGeometry(grab, pointer, a, isSpread, direction, isRtl);
+  const arcLift = baseLift * Math.sin(Math.PI * s) * (1 - 0.35 * s);
+  const pointer: Point2D = { x: rawX, y: grabY - arcLift };
+  return computeCurlGeometry(grab, pointer, a, isSpread, direction, isRtl, radiusScale);
 }
 
 /**

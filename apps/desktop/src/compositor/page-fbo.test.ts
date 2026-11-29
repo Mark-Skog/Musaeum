@@ -7,6 +7,7 @@ import { FramePlanner } from './frame-planner';
 import {
   DEFAULT_PAGE_FBO_IDLE_MS,
   MAX_PAGE_FBO_DIMENSION,
+  MAX_PAGE_FBO_SLOTS,
   PageFboPool,
   resolvePageFboDimensions,
 } from './page-fbo';
@@ -25,6 +26,7 @@ interface MockGlAudit {
   readonly boundFboHistory: (unknown | null)[];
   readonly viewportHistory: [number, number, number, number][];
   readonly texStorage2DCalls: { levels: number; internalFormat: number; width: number; height: number }[];
+  readonly blendEnabled: boolean;
   setPixelColor(rgba: [number, number, number, number]): void;
   liveTextureIds(): number[];
   liveFboIds(): number[];
@@ -51,6 +53,7 @@ function createAuditedMockGl(options?: {
   let currentViewport: [number, number, number, number] = [0, 0, canvasWidth, canvasHeight];
   let currentBoundFbo: unknown | null = null;
   let pixelRgba: [number, number, number, number] = [255, 255, 255, 255];
+  let blendEnabled = false;
 
   const gl = {
     MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
@@ -86,6 +89,8 @@ function createAuditedMockGl(options?: {
     TRIANGLE_STRIP: 0x0005,
     DEPTH_TEST: 0x0b71,
     BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
     getParameter: (param: number) => {
       if (param === 0x88ff) return 256;
       if (param === 0x0d33) return maxTextureSize;
@@ -171,7 +176,13 @@ function createAuditedMockGl(options?: {
       dst[2] = pixelRgba[2];
       dst[3] = pixelRgba[3];
     },
-    disable: () => {},
+    enable: (cap: number) => {
+      if (cap === 0x0be2) blendEnabled = true;
+    },
+    disable: (cap: number) => {
+      if (cap === 0x0be2) blendEnabled = false;
+    },
+    blendFunc: () => {},
     clearColor: () => {},
     clear: () => {},
     viewport: (x: number, y: number, w: number, h: number) => {
@@ -200,6 +211,9 @@ function createAuditedMockGl(options?: {
     boundFboHistory,
     viewportHistory,
     texStorage2DCalls,
+    get blendEnabled() {
+      return blendEnabled;
+    },
     setPixelColor(rgba) {
       pixelRgba = rgba;
     },
@@ -458,6 +472,96 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
     renderer.renderCurlFrame(coverCapture, forwardGeom);
 
     // Tab suspension / close calls `renderer.destroy()`, deleting tileTexture + frameTexture + curlDummyTexture + all 4 page FBOs
+    renderer.destroy();
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
+
+  it('supports up to 6 slots for 2 simultaneous spread leaves, reuses shared pages by pageIndex, restores BLEND after uOverlayOnly, and leaks 0 WebGL2 objects', () => {
+    expect(MAX_PAGE_FBO_SLOTS).toBe(6);
+    const audit = createAuditedMockGl({ canvasWidth: 1400, canvasHeight: 900 });
+    const widths = new Float32Array([600, 600, 600, 600, 600, 600, 600, 600]);
+    const heights = new Float32Array([800, 800, 800, 800, 800, 800, 800, 800]);
+    const reader = new Reader(
+      { widths, heights, pageLayout: 'TwoPageRight', direction: 'L2R' },
+      {
+        devicePixelRatio: 1,
+        comfortableScale: 1.5,
+        prefersReducedMotion: false,
+        pageTurnStyle: 'curl',
+      },
+      null,
+    );
+    reader.resize(1400, 900);
+    reader.goToPage(3); // Spread 2 ([3, 4])
+
+    const renderer = new TileRenderer(
+      audit.canvas,
+      64 * 1024 * 1024,
+      () => {},
+      () => {},
+    );
+    const cache = new TileCache(renderer.layers);
+    const planner = new FramePlanner(widths, heights, cache);
+    const annotator = new Annotator(widths, heights, () => {});
+
+    // Pass 1 (baseCurl): Spread 2 ([3, 4]) -> Spread 3 ([5, 6]) allocates 4 base slots
+    const baseFbos = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 1, nowMs: 500 },
+      2,
+      3,
+      { overlay: false },
+    );
+    expect(renderer.pageFboPool.activeSlotCount).toBe(4);
+
+    // Pass 2 (overlayCurl): Spread 1 ([1, 2]) -> Spread 2 ([3, 4]) reuses pages 3 & 4 from base
+    // slots with rerendered === false and allocates only 2 overlay slots (overlay0, overlay1) -> 6 total!
+    const overlayFbos = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 1, nowMs: 500 },
+      1,
+      2,
+      { overlay: true },
+    );
+    expect(overlayFbos.currLeft?.pageIndex).toBe(1);
+    expect(overlayFbos.currRight?.pageIndex).toBe(2);
+    expect(overlayFbos.nextLeft?.pageIndex).toBe(3);
+    expect(overlayFbos.nextRight?.pageIndex).toBe(4);
+    expect(overlayFbos.nextLeft?.rerendered).toBe(false);
+    expect(overlayFbos.nextRight?.rerendered).toBe(false);
+    expect(overlayFbos.nextLeft?.slot.texture).toBe(baseFbos.currLeft?.slot.texture);
+    expect(overlayFbos.nextRight?.slot.texture).toBe(baseFbos.currRight?.slot.texture);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(6);
+
+    // Render Pass 1 (uOverlayOnly = 0) + Pass 2 (uOverlayOnly = 1) and verify BLEND is disabled afterwards
+    const baseGeom = evaluateProgrammaticCurl(0.22, 0.75, true, 'forward', false);
+    const overlayGeom = evaluateProgrammaticCurl(0.74, 0.75, true, 'forward', false);
+    renderer.renderCurlFrame(baseFbos, baseGeom, false);
+    expect(audit.blendEnabled).toBe(false);
+    renderer.renderCurlFrame(overlayFbos, overlayGeom, true);
+    expect(audit.blendEnabled).toBe(false);
+
+    // Idle release frees all 6 slots -> 0 bytes VRAM at rest
+    expect(renderer.releaseIdlePageFbos(2600, DEFAULT_PAGE_FBO_IDLE_MS)).toBe(6);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+
+    // Re-populate all 6 slots and verify TileRenderer.destroy() leaves 0 leaked WebGL2 objects
+    renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 3000 },
+      2,
+      3,
+      { overlay: false },
+    );
+    renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 3000 },
+      1,
+      2,
+      { overlay: true },
+    );
+    expect(renderer.pageFboPool.activeSlotCount).toBe(6);
+
     renderer.destroy();
     expect(renderer.pageFboPool.activeSlotCount).toBe(0);
     expect(renderer.pageFboPool.allocatedBytes).toBe(0);

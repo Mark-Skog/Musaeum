@@ -274,6 +274,29 @@ function pointInCurlBand(
   );
 }
 
+function paginatedHoldStep(
+  key: string,
+  shift: boolean,
+  direction: 'ltr' | 'rtl',
+): (1 | -1) | null {
+  switch (key) {
+    case 'ArrowRight':
+      return direction === 'rtl' ? -1 : 1;
+    case 'ArrowLeft':
+      return direction === 'rtl' ? 1 : -1;
+    case 'PageDown':
+    case 'ArrowDown':
+      return 1;
+    case 'PageUp':
+    case 'ArrowUp':
+      return -1;
+    case ' ':
+      return shift ? -1 : 1;
+    default:
+      return null;
+  }
+}
+
 /**
  * Sends what the pointer and the keyboard do to the compositor, in device pixels. `status` gives
  * what the reading bar last showed, which the shortcuts that act like its controls start from.
@@ -300,6 +323,15 @@ function forwardInput(
     startY: number;
     dragged: boolean;
   } | null = null;
+  let heldTurnKey: string | null = null;
+
+  const stopKeyHold = (): void => {
+    if (heldTurnKey === null) {
+      return;
+    }
+    heldTurnKey = null;
+    send({ type: 'turn-hold-stop' });
+  };
 
   const cancelCurlGesture = (): void => {
     if (curlGesture === null) {
@@ -334,6 +366,7 @@ function forwardInput(
   canvas.addEventListener(
     'pointerdown',
     (event) => {
+      stopKeyHold();
       if (event.button !== 0) {
         return;
       }
@@ -438,16 +471,45 @@ function forwardInput(
     'blur',
     () => {
       cancelCurlGesture();
+      stopKeyHold();
+    },
+    { signal },
+  );
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener(
+      'visibilitychange',
+      () => {
+        if (document.visibilityState !== 'visible') {
+          cancelCurlGesture();
+          stopKeyHold();
+        }
+      },
+      { signal },
+    );
+  }
+  window.addEventListener(
+    'keyup',
+    (event) => {
+      if (heldTurnKey !== null && (event.key === heldTurnKey || READER_KEYS.has(event.key))) {
+        stopKeyHold();
+      }
     },
     { signal },
   );
   window.addEventListener(
     'keydown',
     (event) => {
-      if (event.key === 'Escape' && curlGesture !== null) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        cancelCurlGesture();
+      if (event.key === 'Escape') {
+        stopKeyHold();
+        if (curlGesture !== null) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          cancelCurlGesture();
+          return;
+        }
+      }
+      if (hasOpenOverlayOrMenu()) {
+        stopKeyHold();
         return;
       }
       const target = event.target as HTMLElement | null;
@@ -466,18 +528,67 @@ function forwardInput(
       // continuous, A turns the page-turn animation on or off, which only paginated reading has.
       if (shortcuts && plain && shown !== null && (event.key === 'c' || event.key === 'C')) {
         event.preventDefault();
+        stopKeyHold();
         send({ type: 'set-mode', mode: shown.mode === 'paginated' ? 'continuous' : 'paginated' });
         return;
       }
       if (shortcuts && plain && shown !== null && (event.key === 'a' || event.key === 'A')) {
         event.preventDefault();
+        stopKeyHold();
         if (shown.mode === 'paginated') {
           send({ type: 'set-animation', on: !shown.animating });
         }
         return;
       }
+      if (
+        plain &&
+        READER_KEYS.has(event.key) &&
+        target !== null &&
+        typeof target.closest === 'function'
+      ) {
+        if (
+          target.closest(
+            '[role="radiogroup"], [role="listbox"], [role="tree"], [role="grid"], [role="slider"]',
+          ) !== null
+        ) {
+          return;
+        }
+        if (
+          event.key === ' ' &&
+          target.id !== 'page-turn' &&
+          target.closest('button, [role="button"], [role="switch"], label') !== null
+        ) {
+          return;
+        }
+      }
       const zoomKey = event.ctrlKey && ['=', '+', '-', '0'].includes(event.key);
-      if (zoomKey || (plain && READER_KEYS.has(event.key))) {
+      if (zoomKey) {
+        event.preventDefault();
+        stopKeyHold();
+        send({ type: 'key', key: event.key, ctrl: event.ctrlKey, shift: event.shiftKey });
+        return;
+      }
+      if (plain && READER_KEYS.has(event.key)) {
+        if (shown !== null && shown.mode === 'paginated') {
+          const holdStep = paginatedHoldStep(
+            event.key,
+            event.shiftKey,
+            shown.direction ?? 'ltr',
+          );
+          if (holdStep !== null) {
+            event.preventDefault();
+            if (event.repeat && heldTurnKey === event.key) {
+              return;
+            }
+            if (heldTurnKey !== null && heldTurnKey !== event.key) {
+              stopKeyHold();
+            }
+            heldTurnKey = event.key;
+            send({ type: 'turn-hold-start', step: holdStep });
+            return;
+          }
+          stopKeyHold();
+        }
         event.preventDefault();
         send({ type: 'key', key: event.key, ctrl: event.ctrlKey, shift: event.shiftKey });
       }
@@ -896,6 +1007,11 @@ export class FixedReader {
 
   clearSelection(): void {
     this.send({ type: 'clear-selection' });
+  }
+
+  /** Guarantees any held directional turn key stops advancing pages immediately. */
+  stopTurnHold(): void {
+    this.send({ type: 'turn-hold-stop' });
   }
 
   /** How many shared slots arrived damaged, for the benchmark report. */

@@ -14,16 +14,19 @@
 import type { PageTurnStyle } from '../protocol';
 import {
   computeCurlGeometry,
+  constrainCurlTarget,
   CURL_MARGIN_MAX_CSS_PX,
   CURL_MARGIN_WIDTH_FRACTION,
   type CurlDirection,
   type CurlGeometry,
+  type CurlWindVariant,
   evaluateProgrammaticCurl,
   FAST_CUT_CURL_DURATION_MS,
   isCurlMirroredX,
   type Point2D,
   PROGRAMMATIC_CURL_DURATION_MS,
   shouldCommitCurl,
+  windVariantForTurn,
 } from './curl-math';
 import { WheelClassifier, type WheelInput, type WheelSource } from './input';
 import type { CurlZoneBand, CurlZones } from './messages';
@@ -137,6 +140,11 @@ const NOTCH_TURN_INTERVAL_MS = 90;
 const clamp = (value: number, low: number, high: number): number =>
   Math.min(high, Math.max(low, value));
 
+function smoothstep01(t: number): number {
+  const u = clamp(t, 0, 1);
+  return u * u * (3 - 2 * u);
+}
+
 /** Recent motion of a finger or a swipe, for the speed it is released with. */
 class VelocityTracker {
   private readonly samples: { t: number; x: number }[] = [];
@@ -178,21 +186,31 @@ export interface ActiveCurlFrame {
 const CURL_SPRING_SCALE = 1000;
 const CURL_SPRING_STIFFNESS = 22;
 const CURL_FLICK_WINDOW_MS = 60;
+const CURL_SMOOTH_TAU_SEC = 0.042;
+const CURL_SMOOTH_EPSILON = 1e-4;
+const CURL_LEAD_IN_FRACTION = 0.22;
+const CURL_OVERLAY_PROMOTE_PROGRESS = 0.5;
+const KEY_HOLD_DELAY_MS = 220;
+const KEY_HOLD_MAX_RATE = 13.0;
+const KEY_HOLD_BASE_RATE = 2.3;
+const KEY_HOLD_EXP_GROWTH = 0.95;
 const RAPID_TURN_WINDOW_MS = 1000;
 const RAPID_TURN_THRESHOLD = 3;
 
-type CurlState =
-  | {
-      kind: 'programmatic';
-      fromScreen: number;
-      toScreen: number;
-      direction: CurlDirection;
-      isSpread: boolean;
-      aspect: number;
-      elapsedMs: number;
-      durationMs: number;
-      geometry: CurlGeometry;
-    }
+interface ProgrammaticCurlState {
+  kind: 'programmatic';
+  fromScreen: number;
+  toScreen: number;
+  direction: CurlDirection;
+  isSpread: boolean;
+  aspect: number;
+  elapsedMs: number;
+  durationMs: number;
+  windVariant: CurlWindVariant;
+  geometry: CurlGeometry;
+}
+
+type InteractiveCurlState =
   | {
       kind: 'drag';
       fromScreen: number;
@@ -205,7 +223,13 @@ type CurlState =
       pageHeight: number;
       aspect: number;
       grab: Point2D;
-      pointer: Point2D;
+      pointerStart: Point2D;
+      grabOffsetX: number;
+      grabOffsetY: number;
+      rawTarget: Point2D;
+      smoothTarget: Point2D;
+      smoothVel: Point2D;
+      lastSmoothAt: number;
       geometry: CurlGeometry;
     }
   | {
@@ -221,6 +245,31 @@ type CurlState =
       springY: Spring;
       geometry: CurlGeometry;
     };
+
+interface KeyHoldState {
+  step: 1 | -1;
+  startedAt: number;
+  lastTickAt: number;
+  accumulator: number;
+  currentRate: number;
+}
+
+interface WheelRiffleState {
+  step: 1 | -1;
+  burst: number;
+  rate: number;
+  pendingTurns: number;
+  nonCurlAccumMs: number;
+  lastInputAt: number;
+  lastStepAt: number;
+}
+
+function combineReleaseVelocity(smoothVel: number, flickVel: number): number {
+  if (Math.abs(flickVel) > Math.abs(smoothVel)) {
+    return 0.35 * smoothVel + 0.65 * flickVel;
+  }
+  return smoothVel;
+}
 
 export class Reader {
   readonly pageCount: number;
@@ -272,7 +321,12 @@ export class Reader {
   private readonly dragVelocity = new VelocityTracker();
   private swipe: Swipe | null = null;
   private readonly swipeVelocity = new VelocityTracker();
-  private curl: CurlState | null = null;
+  /** Up to 2 simultaneous programmatic curl leaves (ordered `[overlayCurl, baseCurl]`). */
+  private readonly progCurls: ProgrammaticCurlState[] = [];
+  private interactiveCurl: InteractiveCurlState | null = null;
+  private turnSeq = 0;
+  private keyHold: KeyHoldState | null = null;
+  private wheelRiffle: WheelRiffleState | null = null;
   private readonly curlVelocityScreenX = new VelocityTracker(CURL_FLICK_WINDOW_MS);
   private readonly curlVelocityCanonY = new VelocityTracker(CURL_FLICK_WINDOW_MS);
   private readonly recentTurnTimes: number[] = [];
@@ -335,6 +389,15 @@ export class Reader {
     return this.direction === 'rtl' ? -1 : 1;
   }
 
+  private clearAllCurls(): void {
+    this.progCurls.length = 0;
+    this.interactiveCurl = null;
+  }
+
+  private hasActiveCurl(): boolean {
+    return this.interactiveCurl !== null || this.progCurls.length > 0;
+  }
+
   // --- Layout ---
 
   private relayout(): void {
@@ -352,7 +415,9 @@ export class Reader {
       return;
     }
     this.zoomAnchor = null;
-    this.curl = null;
+    this.clearAllCurls();
+    this.keyHold = null;
+    this.wheelRiffle = null;
     if (this.mode.kind === 'continuous') {
       const scale = this.continuousScale(this.zoom);
       const position = this.continuous.positionOf(locator, scale, this.view);
@@ -446,13 +511,13 @@ export class Reader {
         this.strip.snap(this.screen * this.stride);
       }
     } else {
-      this.curl = null;
+      this.clearAllCurls();
     }
   }
 
   private abortCurlToCurrentScreen(): void {
-    if (this.curl !== null) {
-      this.curl = null;
+    if (this.hasActiveCurl()) {
+      this.clearAllCurls();
       this.strip.snap(this.screen * this.stride);
     }
   }
@@ -470,6 +535,8 @@ export class Reader {
     if (target === this.zoomTarget) {
       return;
     }
+    this.keyHold = null;
+    this.wheelRiffle = null;
     this.abortCurlToCurrentScreen();
     const at = anchor ?? { x: this.view.width / 2, y: this.view.height / 2 };
     if (this.zoomAnchor === null || this.zoomAnchor.x !== at.x || this.zoomAnchor.y !== at.y) {
@@ -529,6 +596,65 @@ export class Reader {
     this.goToScreen(this.screen + step, now);
   }
 
+  /**
+   * Begins holding a directional turn key (`+1` forward, `-1` backward): immediately turns 1 page
+   * and, if held past `220 ms`, accelerates exponentially up to `13.0` pages/sec.
+   */
+  turnHoldStart(step: 1 | -1, now?: number): void {
+    const at = this.resolveTime(now);
+    this.wheelRiffle = null;
+    if (this.mode.kind === 'continuous') {
+      this.keyHold = null;
+      this.turn(step, at);
+      return;
+    }
+    if (this.rows.length === 0) {
+      this.keyHold = null;
+      return;
+    }
+    const firstTarget = clamp(this.screen + step, 0, this.rows.length - 1);
+    if (firstTarget === this.screen) {
+      this.keyHold = null;
+      return;
+    }
+    this.goToScreen(firstTarget, at);
+    const canContinue = clamp(this.screen + step, 0, this.rows.length - 1) !== this.screen;
+    this.keyHold = canContinue
+      ? {
+          step,
+          startedAt: at,
+          lastTickAt: at,
+          // Pre-prime so ~115 ms after the 220 ms hold gate the 2nd leaf launches while leaf #1 is ~75% across.
+          accumulator: 0.72,
+          currentRate: 0,
+        }
+      : null;
+  }
+
+  /**
+   * Stops an active key-hold riffle without advancing any extra pages beyond the turn already
+   * started, softly cushioning any in-flight programmatic leaf(ves) onto the current page.
+   */
+  turnHoldStop(_now?: number): void {
+    this.keyHold = null;
+    for (const leaf of this.progCurls) {
+      if (leaf.durationMs < 300 && leaf.durationMs > 0) {
+        const progress = clamp(leaf.elapsedMs / leaf.durationMs, 0, 1);
+        const softDuration = 300;
+        leaf.durationMs = softDuration;
+        leaf.elapsedMs = progress * softDuration;
+      }
+    }
+  }
+
+  /** Whether a key-hold or wheel riffle is waiting to emit further turns on upcoming frames. */
+  hasPendingRiffle(): boolean {
+    return (
+      this.keyHold !== null ||
+      (this.wheelRiffle !== null && this.wheelRiffle.pendingTurns >= 1)
+    );
+  }
+
   /** Shows a point of a page, as fractions of the page as shown, a little below the top. */
   goToPoint(page: number, u: number, v: number): void {
     const target = clamp(page, 0, this.pageCount - 1);
@@ -549,16 +675,23 @@ export class Reader {
     return Number.isNaN(this.lastTime) ? 0 : this.lastTime;
   }
 
-  private goToScreen(screen: number, now?: number, allowProgrammaticCurl = true): void {
-    const target = clamp(screen, 0, this.rows.length - 1);
-    if (this.mode.kind !== 'paginated') {
+  private goToScreen(
+    screen: number,
+    now?: number,
+    allowProgrammaticCurl = true,
+    options?: { riffleRate?: number },
+  ): void {
+    if (this.rows.length === 0 || this.mode.kind !== 'paginated') {
       return;
     }
+    const target = clamp(screen, 0, this.rows.length - 1);
     const prevScreen = this.screen;
     const delta = target - prevScreen;
     this.screen = target;
     this.pan = { x: 0, y: 0 };
     this.locator = { page: this.rows[target].pages[0], u: 0, v: 0 };
+
+    const riffleRate = options?.riffleRate;
 
     if (
       allowProgrammaticCurl &&
@@ -572,13 +705,55 @@ export class Reader {
         this.recentTurnTimes.shift();
       }
       this.recentTurnTimes.push(at);
-      const durationMs =
-        this.recentTurnTimes.length > RAPID_TURN_THRESHOLD
-          ? FAST_CUT_CURL_DURATION_MS
-          : PROGRAMMATIC_CURL_DURATION_MS;
+
       const direction: CurlDirection = delta > 0 ? 'forward' : 'backward';
       const frame = this.resolveCurlSheetFrame(prevScreen, target, direction);
-      this.curl = {
+      const targetPage = this.rows[target].pages[0] ?? target;
+
+      const speedNorm =
+        riffleRate !== undefined
+          ? clamp((riffleRate - 2.0) / (KEY_HOLD_MAX_RATE - 2.0), 0, 1)
+          : this.recentTurnTimes.length > RAPID_TURN_THRESHOLD
+            ? 0.55
+            : 0;
+      const windVariant = windVariantForTurn(targetPage, this.turnSeq++, speedNorm);
+
+      let durationMs: number;
+      if (riffleRate !== undefined && riffleRate > 0) {
+        // Scale leaf duration smoothly with rate (`clamp(1.45 / rate, 0.145, 0.43)` s), capped at
+        // `1.92 / rate` s so the next riffle tick always arrives past `progress >= 0.50`!
+        const baseSec = clamp(1.45 / riffleRate, 0.145, 0.43);
+        const maxForOverlapMs = Math.max(145, (1.92 / riffleRate) * 1000);
+        durationMs = clamp(baseSec * 1000 * windVariant.durationScale, 145, Math.min(430, maxForOverlapMs));
+      } else if (this.recentTurnTimes.length > RAPID_TURN_THRESHOLD) {
+        durationMs = clamp(FAST_CUT_CURL_DURATION_MS * windVariant.durationScale, 120, 145);
+      } else {
+        durationMs = clamp(PROGRAMMATIC_CURL_DURATION_MS * windVariant.durationScale, 360, 452);
+      }
+
+      this.interactiveCurl = null;
+
+      // Maintain at most 2 simultaneous leaves in flight (oldest/upper at [0], newest/lower at [1]).
+      if (
+        this.progCurls.length > 0 &&
+        this.progCurls[this.progCurls.length - 1].direction !== direction
+      ) {
+        this.progCurls.length = 0;
+      }
+      while (this.progCurls.length >= 2) {
+        this.progCurls.shift();
+      }
+      if (this.progCurls.length === 1) {
+        const prevLeaf = this.progCurls[0];
+        const prevProgress =
+          prevLeaf.durationMs > 0 ? prevLeaf.elapsedMs / prevLeaf.durationMs : 1;
+        if (prevProgress < CURL_OVERLAY_PROMOTE_PROGRESS) {
+          // Single rapid cut before 50%: finalize the earlier sheet cleanly instead of stacking early.
+          this.progCurls.length = 0;
+        }
+      }
+
+      this.progCurls.push({
         kind: 'programmatic',
         fromScreen: prevScreen,
         toScreen: target,
@@ -587,22 +762,31 @@ export class Reader {
         aspect: frame.aspect,
         elapsedMs: 0,
         durationMs,
+        windVariant,
         geometry: evaluateProgrammaticCurl(
           0,
           frame.aspect,
           frame.isSpread,
           direction,
           this.direction === 'rtl',
+          windVariant,
         ),
-      };
+      });
+
       this.strip.target = target * this.stride;
       return;
     }
 
-    this.curl = null;
+    this.clearAllCurls();
     if (this.mode.animate) {
       // Retargeting keeps the velocity, so turning again mid-slide continues smoothly.
       this.strip.target = target * this.stride;
+      if (riffleRate !== undefined && riffleRate > 3 && delta !== 0) {
+        const minSpeed = delta * this.stride * Math.min(riffleRate * 0.85, 10);
+        if (Math.sign(minSpeed) === Math.sign(delta) && Math.abs(this.strip.velocity) < Math.abs(minSpeed)) {
+          this.strip.velocity = minSpeed;
+        }
+      }
     } else {
       this.strip.snap(target * this.stride);
     }
@@ -660,6 +844,7 @@ export class Reader {
     const range = this.panRange();
     if (Math.abs(dx) > Math.abs(dy)) {
       if (range.x > 0) {
+        this.wheelRiffle = null;
         this.pan = { x: clamp(this.pan.x + dx, 0, range.x), y: this.pan.y };
         this.updatePaginatedLocator();
       } else {
@@ -670,27 +855,124 @@ export class Reader {
     if (dy === 0) {
       return;
     }
-    // A zoomed page pans first, and turns once its edge has been reached.
-    const canPan = dy > 0 ? this.pan.y < range.y : this.pan.y > 0;
-    if (range.y > 0 && canPan) {
+    // Inviolable invariant: when pan overflow exists (`range.y > 0 || range.x > 0`), wheel pans normally.
+    const canPanY = dy > 0 ? this.pan.y < range.y : this.pan.y > 0;
+    if (range.y > 0 && canPanY) {
+      this.wheelRiffle = null;
       this.pan = { x: this.pan.x, y: clamp(this.pan.y + dy, 0, range.y) };
       this.updatePaginatedLocator();
       return;
     }
+    if (range.x > 0 && dx !== 0) {
+      this.wheelRiffle = null;
+      this.pan = { x: clamp(this.pan.x + dx, 0, range.x), y: this.pan.y };
+      this.updatePaginatedLocator();
+      return;
+    }
+
     if (source === 'mouse') {
-      if (now - this.lastNotchTurn >= NOTCH_TURN_INTERVAL_MS) {
+      this.handleMousePaginatedWheel(dy, now);
+      return;
+    }
+
+    // Trackpad in paginated mode without pan overflow: 1 deliberate swipe = 1 turn, while rapid
+    // repeated flings feed exponential wheel riffle smoothly.
+    const swipe = this.continueSwipe(now);
+    swipe.travelled += dy;
+    const threshold = this.swipeLength();
+    if (!swipe.turned && Math.abs(swipe.travelled) > threshold) {
+      swipe.turned = true;
+      const step: 1 | -1 = dy > 0 ? 1 : -1;
+      this.goToScreen(swipe.start + step, now);
+    } else if (swipe.turned && Math.abs(swipe.travelled) > threshold * 2.6) {
+      swipe.travelled = Math.sign(swipe.travelled) * threshold * 1.2;
+      this.feedWheelBurst(dy > 0 ? 1 : -1, 0.9, now);
+    }
+  }
+
+  private handleMousePaginatedWheel(dy: number, now: number): void {
+    const step: 1 | -1 = dy > 0 ? 1 : -1;
+    const notches = clamp(Math.abs(dy) / (100 * this.dpr), 0.35, 4.0);
+    const wr = this.wheelRiffle;
+
+    if (wr === null || wr.step !== step || now - wr.lastInputAt > 260) {
+      this.wheelRiffle = {
+        step,
+        burst: notches,
+        rate: 2.4,
+        pendingTurns: 0,
+        nonCurlAccumMs: 0,
+        lastInputAt: now,
+        lastStepAt: now,
+      };
+      if (now - this.lastNotchTurn >= NOTCH_TURN_INTERVAL_MS || (wr !== null && wr.step !== step)) {
         this.lastNotchTurn = now;
-        this.goToScreen(this.screen + (dy > 0 ? 1 : -1), now);
+        this.goToScreen(this.screen + step, now);
       }
       return;
     }
-    // A trackpad gesture turns one page, however long its momentum lasts.
-    const swipe = this.continueSwipe(now);
-    swipe.travelled += dy;
-    if (!swipe.turned && Math.abs(swipe.travelled) > this.swipeLength()) {
-      swipe.turned = true;
-      this.goToScreen(swipe.start + (dy > 0 ? 1 : -1), now);
+
+    const dtSec = Math.max(0, (now - wr.lastInputAt) / 1000);
+    const decayed = wr.burst * Math.exp(-dtSec / 0.24);
+    const nextBurst = Math.min(8.0, decayed + notches);
+    wr.burst = nextBurst;
+    wr.lastInputAt = now;
+
+    // Deliberate individual notches (`>= 175 ms` apart, `nextBurst < 1.75`) turn strictly 1 page.
+    if (nextBurst < 1.75) {
+      if (now - this.lastNotchTurn >= NOTCH_TURN_INTERVAL_MS) {
+        this.lastNotchTurn = now;
+        this.goToScreen(this.screen + step, now);
+      }
+      return;
     }
+
+    this.feedWheelBurst(step, notches, now);
+  }
+
+  private feedWheelBurst(step: 1 | -1, notches: number, now: number): void {
+    let wr = this.wheelRiffle;
+    if (wr === null || wr.step !== step) {
+      wr = {
+        step,
+        burst: 1.8 + notches,
+        rate: 3.2,
+        pendingTurns: 0,
+        nonCurlAccumMs: 0,
+        lastInputAt: now,
+        lastStepAt: now,
+      };
+      this.wheelRiffle = wr;
+    }
+    const excess = Math.max(0, wr.burst - 1.5);
+    wr.rate = Math.min(KEY_HOLD_MAX_RATE, 2.5 * Math.exp(0.38 * excess));
+    const gain = Math.min(3.2, 0.88 * Math.exp(0.26 * excess)) * notches;
+    wr.pendingTurns = Math.min(12, wr.pendingTurns + gain);
+    wr.lastInputAt = now;
+
+    if (this.canEmitNextWheelTurn(now) && wr.pendingTurns >= 1) {
+      wr.pendingTurns -= 1;
+      this.lastNotchTurn = now;
+      this.goToScreen(this.screen + step, now, true, { riffleRate: wr.rate });
+    }
+  }
+
+  private canEmitNextWheelTurn(_now: number): boolean {
+    if (this.mode.kind !== 'paginated') {
+      return false;
+    }
+    if (!this.mode.animate) {
+      return true;
+    }
+    if (this.turnStyle === 'curl') {
+      if (this.progCurls.length === 0) {
+        return true;
+      }
+      const newest = this.progCurls[this.progCurls.length - 1];
+      const progress = newest.durationMs > 0 ? newest.elapsedMs / newest.durationMs : 1;
+      return progress >= 0.52;
+    }
+    return true;
   }
 
   /** The swipe in progress, or a new one if the last ended long enough ago. */
@@ -736,6 +1018,8 @@ export class Reader {
   }
 
   pointerDown(x: number, y: number, now: number): void {
+    this.keyHold = null;
+    this.wheelRiffle = null;
     this.dragging = {
       pointerX: x,
       pointerY: y,
@@ -810,6 +1094,8 @@ export class Reader {
   private endGestures(): void {
     this.dragging = null;
     this.swipe = null;
+    this.keyHold = null;
+    this.wheelRiffle = null;
     this.abortCurlToCurrentScreen();
   }
 
@@ -976,7 +1262,8 @@ export class Reader {
 
   /**
    * Starts an interactive margin page-curl drag if `(x, y)` lies inside the forward or backward
-   * outer-margin band of the current paginated screen. Returns `true` when started.
+   * outer-margin band of the current paginated screen. Anchors `grab` at `(a, clamp(py, 0.04, 0.96))`
+   * and records `grabOffsetX` so initial lift starts with strictly `0 px` jump.
    */
   pointerCurlStart(x: number, y: number, now: number): boolean {
     const zones = this.curlZones();
@@ -1003,6 +1290,8 @@ export class Reader {
 
     this.dragging = null;
     this.swipe = null;
+    this.keyHold = null;
+    this.wheelRiffle = null;
     this.abortCurlToCurrentScreen();
 
     const fromScreen = this.screen;
@@ -1012,12 +1301,14 @@ export class Reader {
     }
 
     const frame = this.resolveCurlSheetFrame(fromScreen, toScreen, direction);
-    const rawQx = (frame.mirrorX ? frame.spineX - x : x - frame.spineX) / frame.pageHeight;
-    const rawQy = (y - frame.topY) / frame.pageHeight;
+    const startQx = (frame.mirrorX ? frame.spineX - x : x - frame.spineX) / frame.pageHeight;
+    const startQy = (y - frame.topY) / frame.pageHeight;
     const grab: Point2D = {
-      x: clamp(rawQx, 0.5 * frame.aspect, frame.aspect),
-      y: clamp(rawQy, 0.02, 0.98),
+      x: frame.aspect,
+      y: clamp(startQy, 0.04, 0.96),
     };
+    const grabOffsetX = Math.max(0, frame.aspect - startQx);
+    const grabOffsetY = grab.y - startQy;
     const geometry = computeCurlGeometry(
       grab,
       grab,
@@ -1028,8 +1319,8 @@ export class Reader {
     );
 
     this.curlVelocityScreenX.reset(now, x / frame.pageHeight);
-    this.curlVelocityCanonY.reset(now, grab.y);
-    this.curl = {
+    this.curlVelocityCanonY.reset(now, startQy);
+    this.interactiveCurl = {
       kind: 'drag',
       fromScreen,
       toScreen,
@@ -1041,27 +1332,77 @@ export class Reader {
       pageHeight: frame.pageHeight,
       aspect: frame.aspect,
       grab,
-      pointer: grab,
+      pointerStart: { x: startQx, y: startQy },
+      grabOffsetX,
+      grabOffsetY,
+      rawTarget: { x: grab.x, y: grab.y },
+      smoothTarget: { x: grab.x, y: grab.y },
+      smoothVel: { x: 0, y: 0 },
+      lastSmoothAt: now,
       geometry,
     };
     return true;
   }
 
-  /** Updates an active interactive margin page-curl drag to `(x, y)` in device pixels. */
-  pointerCurlMove(x: number, y: number, now: number): void {
-    const c = this.curl;
-    if (c === null || c.kind !== 'drag') {
-      return;
-    }
+  private computeRelativeDesiredTarget(
+    c: Extract<InteractiveCurlState, { kind: 'drag' }>,
+    x: number,
+    y: number,
+  ): { localPointer: Point2D; constrainedRaw: Point2D } {
     const qx = (c.mirrorX ? c.spineX - x : x - c.spineX) / c.pageHeight;
     const qy = (y - c.topY) / c.pageHeight;
-    const pointer: Point2D = { x: qx, y: qy };
-    this.curlVelocityScreenX.add(now, x / c.pageHeight);
-    this.curlVelocityCanonY.add(now, qy);
-    c.pointer = pointer;
+    const pulledX = Math.max(0, c.pointerStart.x - qx);
+    const leadIn = smoothstep01(pulledX / Math.max(1e-5, CURL_LEAD_IN_FRACTION * c.aspect));
+    const desiredTarget: Point2D = {
+      x: qx + (1 - leadIn) * c.grabOffsetX,
+      y: qy + (1 - leadIn) * c.grabOffsetY,
+    };
+    return {
+      localPointer: { x: qx, y: qy },
+      constrainedRaw: constrainCurlTarget(c.grab, desiredTarget, c.aspect, c.isSpread),
+    };
+  }
+
+  private integrateDragSmoothTarget(
+    c: Extract<InteractiveCurlState, { kind: 'drag' }>,
+    dtMs: number,
+    atMs: number,
+  ): void {
+    if (dtMs <= 0) {
+      return;
+    }
+    const dtSec = Math.min(0.1, dtMs / 1000);
+    const dx = c.rawTarget.x - c.smoothTarget.x;
+    const dy = c.rawTarget.y - c.smoothTarget.y;
+    const dist = Math.hypot(dx, dy);
+
+    let nextSmooth: Point2D;
+    let nextVel: Point2D;
+    if (dist <= CURL_SMOOTH_EPSILON) {
+      nextSmooth = { x: c.rawTarget.x, y: c.rawTarget.y };
+      nextVel = { x: 0, y: 0 };
+    } else {
+      const alpha = 1 - Math.exp(-dtSec / CURL_SMOOTH_TAU_SEC);
+      const nx = c.smoothTarget.x + dx * alpha;
+      const ny = c.smoothTarget.y + dy * alpha;
+      const rem = Math.hypot(c.rawTarget.x - nx, c.rawTarget.y - ny);
+      if (rem <= CURL_SMOOTH_EPSILON) {
+        nextSmooth = { x: c.rawTarget.x, y: c.rawTarget.y };
+      } else {
+        nextSmooth = { x: nx, y: ny };
+      }
+      nextVel = {
+        x: (nextSmooth.x - c.smoothTarget.x) / dtSec,
+        y: (nextSmooth.y - c.smoothTarget.y) / dtSec,
+      };
+    }
+
+    c.smoothTarget = nextSmooth;
+    c.smoothVel = nextVel;
+    c.lastSmoothAt = atMs;
     c.geometry = computeCurlGeometry(
       c.grab,
-      pointer,
+      c.smoothTarget,
       c.aspect,
       c.isSpread,
       c.direction,
@@ -1069,21 +1410,50 @@ export class Reader {
     );
   }
 
-  /**
-   * Releases an interactive margin page-curl drag, committing or canceling via `shouldCommitCurl`
-   * over the recent 60 ms flick velocity and settling smoothly on a critically damped spring.
-   */
-  pointerCurlEnd(x: number, y: number, now: number): void {
-    if (this.curl === null || this.curl.kind !== 'drag') {
+  /** Updates an active interactive margin page-curl drag to `(x, y)` in device pixels. */
+  pointerCurlMove(x: number, y: number, now: number): void {
+    const c = this.interactiveCurl;
+    if (c === null || c.kind !== 'drag') {
       return;
     }
-    this.pointerCurlMove(x, y, now);
-    const c = this.curl;
+    const { localPointer, constrainedRaw } = this.computeRelativeDesiredTarget(c, x, y);
+    this.curlVelocityScreenX.add(now, x / c.pageHeight);
+    this.curlVelocityCanonY.add(now, localPointer.y);
+    c.rawTarget = constrainedRaw;
+    if (now > c.lastSmoothAt) {
+      this.integrateDragSmoothTarget(c, now - c.lastSmoothAt, now);
+    }
+  }
+
+  /**
+   * Releases an interactive margin page-curl drag, committing or canceling via `shouldCommitCurl`
+   * and launching the settling spring from the exact rendered `smoothTarget` and combined velocity
+   * for strict C1 continuity with zero frame jump.
+   */
+  pointerCurlEnd(x: number, y: number, now: number): void {
+    const c = this.interactiveCurl;
+    if (c === null || c.kind !== 'drag') {
+      return;
+    }
+    const { localPointer, constrainedRaw } = this.computeRelativeDesiredTarget(c, x, y);
+    this.curlVelocityScreenX.add(now, x / c.pageHeight);
+    this.curlVelocityCanonY.add(now, localPointer.y);
+    c.rawTarget = constrainedRaw;
+
     const isRtl = this.direction === 'rtl';
+    const rawGeometry = computeCurlGeometry(
+      c.grab,
+      c.rawTarget,
+      c.aspect,
+      c.isSpread,
+      c.direction,
+      isRtl,
+    );
     const velocityScreenX = this.curlVelocityScreenX.speed(now);
     const velocityCanonX = c.mirrorX ? -velocityScreenX : velocityScreenX;
     const velocityCanonY = this.curlVelocityCanonY.speed(now);
-    const committed = shouldCommitCurl(c.geometry.progress, velocityScreenX, c.direction, isRtl);
+    const effectiveProgress = Math.max(c.geometry.progress, rawGeometry.progress);
+    const committed = shouldCommitCurl(effectiveProgress, velocityScreenX, c.direction, isRtl);
 
     if (committed) {
       this.screen = c.toScreen;
@@ -1101,20 +1471,23 @@ export class Reader {
       : c.grab.x;
     const endY = c.grab.y;
 
-    const springX = new Spring(c.geometry.target.x * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
-    springX.velocity = velocityCanonX * CURL_SPRING_SCALE;
+    const releaseVelX = combineReleaseVelocity(c.smoothVel.x, velocityCanonX);
+    const releaseVelY = combineReleaseVelocity(c.smoothVel.y, velocityCanonY);
+
+    const springX = new Spring(c.smoothTarget.x * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springX.velocity = releaseVelX * CURL_SPRING_SCALE;
     springX.target = endX * CURL_SPRING_SCALE;
 
-    const springY = new Spring(c.geometry.target.y * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
-    springY.velocity = velocityCanonY * CURL_SPRING_SCALE;
+    const springY = new Spring(c.smoothTarget.y * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springY.velocity = releaseVelY * CURL_SPRING_SCALE;
     springY.target = endY * CURL_SPRING_SCALE;
 
     if (springX.atRest && springY.atRest) {
-      this.curl = null;
+      this.interactiveCurl = null;
       return;
     }
 
-    this.curl = {
+    this.interactiveCurl = {
       kind: 'settling',
       fromScreen: c.fromScreen,
       toScreen: c.toScreen,
@@ -1131,20 +1504,22 @@ export class Reader {
 
   /** Smoothly cancels an active pointer curl drag (`Escape`, `pointercancel`, or window `blur`). */
   pointerCurlCancel(_now?: number): void {
-    const c = this.curl;
+    const c = this.interactiveCurl;
     if (c === null || c.kind !== 'drag') {
       return;
     }
     this.strip.snap(c.fromScreen * this.stride);
     if (c.geometry.progress < 0.005) {
-      this.curl = null;
+      this.interactiveCurl = null;
       return;
     }
-    const springX = new Spring(c.geometry.target.x * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    const springX = new Spring(c.smoothTarget.x * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springX.velocity = c.smoothVel.x * CURL_SPRING_SCALE;
     springX.target = c.grab.x * CURL_SPRING_SCALE;
-    const springY = new Spring(c.geometry.target.y * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    const springY = new Spring(c.smoothTarget.y * CURL_SPRING_SCALE, CURL_SPRING_STIFFNESS);
+    springY.velocity = c.smoothVel.y * CURL_SPRING_SCALE;
     springY.target = c.grab.y * CURL_SPRING_SCALE;
-    this.curl = {
+    this.interactiveCurl = {
       kind: 'settling',
       fromScreen: c.fromScreen,
       toScreen: c.toScreen,
@@ -1159,17 +1534,39 @@ export class Reader {
     };
   }
 
-  /** Active physical page-curl frame descriptor, or `null` when at rest / in another mode. */
-  get activeCurl(): ActiveCurlFrame | null {
-    if (this.curl === null || this.mode.kind !== 'paginated' || !this.mode.animate) {
-      return null;
+  /**
+   * Active physical page-curl leaves in flight (`0`, `1`, or `2` leaves ordered from oldest/upper
+   * `overlayCurl` at `[0]` to newest/lower `baseCurl` at `[length - 1]`).
+   */
+  get activeCurls(): readonly ActiveCurlFrame[] {
+    if (this.mode.kind !== 'paginated' || !this.mode.animate || this.turnStyle !== 'curl') {
+      return [];
     }
-    return {
-      fromScreen: this.curl.fromScreen,
-      toScreen: this.curl.toScreen,
-      direction: this.curl.direction,
-      geometry: this.curl.geometry,
-    };
+    if (this.interactiveCurl !== null) {
+      return [
+        {
+          fromScreen: this.interactiveCurl.fromScreen,
+          toScreen: this.interactiveCurl.toScreen,
+          direction: this.interactiveCurl.direction,
+          geometry: this.interactiveCurl.geometry,
+        },
+      ];
+    }
+    if (this.progCurls.length === 0) {
+      return [];
+    }
+    return this.progCurls.map((leaf) => ({
+      fromScreen: leaf.fromScreen,
+      toScreen: leaf.toScreen,
+      direction: leaf.direction,
+      geometry: leaf.geometry,
+    }));
+  }
+
+  /** Primary/newest physical page-curl frame descriptor, or `null` when at rest / in another mode. */
+  get activeCurl(): ActiveCurlFrame | null {
+    const curls = this.activeCurls;
+    return curls.length > 0 ? curls[curls.length - 1] : null;
   }
 
   /** Keyboard navigation. Returns whether the key meant something here. */
@@ -1273,41 +1670,158 @@ export class Reader {
       }
       this.updateVelocity(dt);
     } else {
+      this.stepCurl(dt, now);
+      this.stepKeyHold(now);
+      this.stepWheelRiffle(dt, now);
       if (this.dragging === null) {
         this.strip.step(dt);
       }
-      this.stepCurl(dt);
     }
     return this.isMoving();
   }
 
-  private stepCurl(dt: number): void {
-    const c = this.curl;
+  private stepKeyHold(now: number): void {
+    const hold = this.keyHold;
+    if (hold === null) {
+      return;
+    }
+    if (this.mode.kind !== 'paginated' || this.rows.length === 0) {
+      this.keyHold = null;
+      return;
+    }
+    const holdMs = now - hold.startedAt;
+    if (holdMs < KEY_HOLD_DELAY_MS) {
+      hold.lastTickAt = now;
+      hold.currentRate = 0;
+      return;
+    }
+    const windowStart = Math.max(hold.lastTickAt, hold.startedAt + KEY_HOLD_DELAY_MS);
+    const dtSec = Math.max(0, Math.min(0.1, (now - windowStart) / 1000));
+    hold.lastTickAt = now;
+
+    const holdSec = holdMs / 1000;
+    const rate = Math.min(
+      KEY_HOLD_MAX_RATE,
+      KEY_HOLD_BASE_RATE * Math.exp(KEY_HOLD_EXP_GROWTH * (holdSec - 0.22)),
+    );
+    hold.currentRate = rate;
+    hold.accumulator += rate * dtSec;
+
+    let emitted = 0;
+    while (hold.accumulator >= 1 && emitted < 2) {
+      hold.accumulator -= 1;
+      emitted++;
+      const target = clamp(this.screen + hold.step, 0, this.rows.length - 1);
+      if (target === this.screen) {
+        this.keyHold = null;
+        return;
+      }
+      this.goToScreen(target, now, true, { riffleRate: rate });
+      if (clamp(this.screen + hold.step, 0, this.rows.length - 1) === this.screen) {
+        this.keyHold = null;
+        return;
+      }
+    }
+    if (hold.accumulator > 1.5) {
+      hold.accumulator = 1.5;
+    }
+  }
+
+  private stepWheelRiffle(dt: number, now: number): void {
+    const wr = this.wheelRiffle;
+    if (wr === null) {
+      return;
+    }
+    if (this.mode.kind !== 'paginated' || this.rows.length === 0) {
+      this.wheelRiffle = null;
+      return;
+    }
+
+    const dtSec = Math.max(0, Math.min(0.1, dt / 1000));
+    wr.lastStepAt = now;
+    const idleSec = Math.max(0, (now - wr.lastInputAt) / 1000);
+
+    if (idleSec > 0.08 && dtSec > 0) {
+      wr.rate = Math.max(2.6, wr.rate * Math.exp(-dtSec / 0.32));
+      wr.pendingTurns *= Math.exp(-dtSec / 2.2);
+    }
+
+    if (wr.pendingTurns < 1) {
+      if (idleSec > 0.28) {
+        this.wheelRiffle = null;
+      }
+      return;
+    }
+
+    const nextTarget = clamp(this.screen + wr.step, 0, this.rows.length - 1);
+    if (nextTarget === this.screen) {
+      wr.pendingTurns = 0;
+      this.wheelRiffle = null;
+      return;
+    }
+
+    if (this.mode.animate && this.turnStyle === 'curl') {
+      if (this.canEmitNextWheelTurn(now)) {
+        wr.pendingTurns = Math.max(0, wr.pendingTurns - 1);
+        this.lastNotchTurn = now;
+        this.goToScreen(nextTarget, now, true, { riffleRate: wr.rate });
+      }
+      return;
+    }
+
+    wr.nonCurlAccumMs += dt;
+    const intervalMs = 1000 / Math.max(2.4, wr.rate);
+    if (wr.nonCurlAccumMs >= intervalMs) {
+      wr.nonCurlAccumMs -= intervalMs;
+      wr.pendingTurns = Math.max(0, wr.pendingTurns - 1);
+      this.lastNotchTurn = now;
+      this.goToScreen(nextTarget, now, false, { riffleRate: wr.rate });
+    }
+  }
+
+  private stepCurl(dt: number, now: number): void {
+    const isRtl = this.direction === 'rtl';
+
+    if (this.progCurls.length > 0) {
+      for (let i = this.progCurls.length - 1; i >= 0; i--) {
+        const leaf = this.progCurls[i];
+        leaf.elapsedMs += dt;
+        if (leaf.elapsedMs >= leaf.durationMs) {
+          this.progCurls.splice(i, 1);
+        }
+      }
+      for (const leaf of this.progCurls) {
+        leaf.geometry = evaluateProgrammaticCurl(
+          leaf.elapsedMs / leaf.durationMs,
+          leaf.aspect,
+          leaf.isSpread,
+          leaf.direction,
+          isRtl,
+          leaf.windVariant,
+        );
+      }
+      if (this.progCurls.length === 0) {
+        this.strip.snap(this.screen * this.stride);
+      }
+      return;
+    }
+
+    const c = this.interactiveCurl;
     if (c === null) {
       return;
     }
-    const isRtl = this.direction === 'rtl';
-    if (c.kind === 'programmatic') {
-      c.elapsedMs += dt;
-      if (c.elapsedMs >= c.durationMs) {
-        this.curl = null;
-        this.strip.snap(this.screen * this.stride);
-        return;
+    if (c.kind === 'drag') {
+      const dtSmooth = now > c.lastSmoothAt ? now - c.lastSmoothAt : dt;
+      if (dtSmooth > 0) {
+        this.integrateDragSmoothTarget(c, dtSmooth, Math.max(now, c.lastSmoothAt));
       }
-      c.geometry = evaluateProgrammaticCurl(
-        c.elapsedMs / c.durationMs,
-        c.aspect,
-        c.isSpread,
-        c.direction,
-        isRtl,
-      );
       return;
     }
     if (c.kind === 'settling') {
       c.springX.step(dt);
       c.springY.step(dt);
       if (c.springX.atRest && c.springY.atRest) {
-        this.curl = null;
+        this.interactiveCurl = null;
         this.strip.snap(this.screen * this.stride);
         return;
       }
@@ -1341,10 +1855,11 @@ export class Reader {
   }
 
   isMoving(): boolean {
+    const wheelMomentum = this.wheelRiffle !== null && this.wheelRiffle.pendingTurns >= 1;
     const camera =
       this.mode.kind === 'continuous'
         ? this.topPt !== this.targetTopPt
-        : !this.strip.atRest || this.curl !== null;
+        : !this.strip.atRest || this.hasActiveCurl() || wheelMomentum;
     return (
       this.zoom !== this.zoomTarget || camera || this.dragging !== null || this.swipe !== null
     );
@@ -1357,10 +1872,21 @@ export class Reader {
 
   /** Signed speed through the document, in pages per second: positive is forward. */
   get pagesPerSecond(): number {
-    if (this.mode.kind !== 'continuous' || this.pageCount === 0) {
+    if (this.pageCount === 0) {
       return 0;
     }
-    return (this.velocityPt * this.pageCount) / Math.max(this.continuous.totalHeightPt, 1);
+    if (this.mode.kind === 'continuous') {
+      return (this.velocityPt * this.pageCount) / Math.max(this.continuous.totalHeightPt, 1);
+    }
+    if (this.keyHold !== null && this.keyHold.currentRate > 0) {
+      const pagesPerSpread = this.rows[this.screen]?.pages.length ?? 1;
+      return this.keyHold.step * this.keyHold.currentRate * pagesPerSpread;
+    }
+    if (this.wheelRiffle !== null && this.wheelRiffle.pendingTurns >= 1) {
+      const pagesPerSpread = this.rows[this.screen]?.pages.length ?? 1;
+      return this.wheelRiffle.step * this.wheelRiffle.rate * pagesPerSpread;
+    }
+    return 0;
   }
 
   /** The continuous camera that keeps the zoom's anchor under the pointer at `zoom`. */

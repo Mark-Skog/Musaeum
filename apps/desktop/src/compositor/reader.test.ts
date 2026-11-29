@@ -7,7 +7,12 @@ import { PlacedPages } from './view';
 const widths = new Float32Array([600, 600, 600, 1000, 600, 600]);
 const heights = new Float32Array([800, 800, 800, 700, 800, 800]);
 
-function shape(direction: 'L2R' | 'R2L' | null = null): DocumentShape {
+function shape(direction: 'L2R' | 'R2L' | null = null, pageCount?: number): DocumentShape {
+  if (pageCount !== undefined) {
+    const w = new Float32Array(pageCount).fill(600);
+    const h = new Float32Array(pageCount).fill(800);
+    return { widths: w, heights: h, pageLayout: null, direction };
+  }
   return { widths, heights, pageLayout: null, direction };
 }
 
@@ -15,11 +20,12 @@ interface Setup {
   reducedMotion?: boolean;
   saved?: ReadingSnapshot;
   direction?: 'L2R' | 'R2L';
+  pageCount?: number;
 }
 
 function reader(options: Setup = {}): Reader {
   const created = new Reader(
-    shape(options.direction ?? null),
+    shape(options.direction ?? null, options.pageCount),
     {
       devicePixelRatio: 1,
       comfortableScale: 1.5,
@@ -374,13 +380,14 @@ describe('physical page curl (Etapa 3B)', () => {
     expect(subject.activeCurl).toBeNull();
     expect(subject.currentScreen).toBe(0);
 
-    // 2. Escape / cancel mid-drag returns to screen 0 even past 50%
+    // 2. Escape / cancel mid-drag returns to screen 0 even past 38%
     expect(subject.pointerCurlStart(grabX, grabY, 1200)).toBe(true);
     subject.pointerCurlMove(grabX - 420, grabY - 20, 1250);
+    subject.advance(1266);
     expect(subject.activeCurl!.geometry.progress).toBeGreaterThan(0.38);
-    subject.pointerCurlCancel(1260);
+    subject.pointerCurlCancel(1270);
     expect(subject.currentScreen).toBe(0);
-    runFor(subject, 1260, 900);
+    runFor(subject, 1270, 900);
     expect(subject.activeCurl).toBeNull();
     expect(subject.currentScreen).toBe(0);
 
@@ -425,5 +432,140 @@ describe('physical page curl (Etapa 3B)', () => {
     subject.advance(950);
     expect(subject.activeCurl).toBeNull();
     expect(subject.isMoving()).toBe(false);
+  });
+
+  it('eliminates initial grab jump via grabOffsetX and integrates smoothTarget (tau = 42ms) with C1 release', () => {
+    const subject = reader();
+    const forwardBand = subject.curlZones()!.forward!;
+    // Click near the inner edge of the 84px margin band (well inboard of the physical page edge!)
+    const startX = forwardBand.minX + 6;
+    const startY = (forwardBand.minY + forwardBand.maxY) * 0.65;
+
+    expect(subject.pointerCurlStart(startX, startY, 0)).toBe(true);
+    const initial = subject.activeCurl!.geometry;
+    expect(initial.target.x).toBeCloseTo(initial.grab.x, 6);
+    expect(initial.target.y).toBeCloseTo(initial.grab.y, 6);
+    expect(initial.radiusR).toBe(0);
+    expect(initial.progress).toBe(0);
+
+    // Zero movement at the start coordinate keeps 0 px jump even when time advances
+    subject.pointerCurlMove(startX, startY, 16);
+    expect(subject.activeCurl!.geometry.progress).toBe(0);
+    expect(subject.activeCurl!.geometry.radiusR).toBe(0);
+
+    // Sudden cursor step at t = 16ms: smoothTarget does not teleport; subsequent advance() frames
+    // glide exponentially toward rawTarget even while the mouse stands completely still.
+    subject.pointerCurlMove(startX - 180, startY - 24, 16);
+    const pAtMove = subject.activeCurl!.geometry.progress;
+    subject.advance(16);
+    subject.advance(32);
+    const pAfter1Frame = subject.activeCurl!.geometry.progress;
+    subject.advance(64);
+    const pAfter3Frames = subject.activeCurl!.geometry.progress;
+    expect(pAfter1Frame).toBeGreaterThan(pAtMove);
+    expect(pAfter3Frames).toBeGreaterThan(pAfter1Frame);
+    expect(subject.isMoving()).toBe(true);
+
+    // Release preserves exact C1 position continuity with zero target jump
+    const targetBeforeEnd = { ...subject.activeCurl!.geometry.target };
+    subject.pointerCurlEnd(startX - 180, startY - 24, 64);
+    expect(subject.activeCurl!.geometry.target.x).toBeCloseTo(targetBeforeEnd.x, 6);
+    expect(subject.activeCurl!.geometry.target.y).toBeCloseTo(targetBeforeEnd.y, 6);
+  });
+
+  it('accelerates exponentially on turnHoldStart (> 220ms), flies up to 2 overlapping leaves, and halts cleanly on turnHoldStop', () => {
+    const subject = reader({ pageCount: 60 });
+    let now = 0;
+    subject.advance(now);
+
+    // Short press (< 220ms) turns strictly 1 page and never enters riffle
+    subject.turnHoldStart(1, now);
+    expect(subject.currentScreen).toBe(1);
+    for (let i = 0; i < 10; i++) {
+      now += 16;
+      subject.advance(now);
+    }
+    subject.turnHoldStop(now); // ~160ms < 220ms
+    runFor(subject, now, 600);
+    now += 600;
+    expect(subject.currentScreen).toBe(1);
+
+    // Sustained hold (> 220ms) accelerates exponentially and promotes leaf #1 to overlayCurl (2 leaves)
+    const holdStart = now;
+    subject.turnHoldStart(1, holdStart);
+    expect(subject.currentScreen).toBe(2);
+
+    let sawTwoLeaves = false;
+    let maxLeaves = 0;
+    const screensAt500ms: number[] = [];
+    while (now - holdStart < 1500) {
+      now += 16;
+      subject.advance(now);
+      const count = subject.activeCurls.length;
+      maxLeaves = Math.max(maxLeaves, count);
+      if (count === 2) {
+        sawTwoLeaves = true;
+        // Older upper leaf (index 0) is strictly further along than newer base leaf (index 1)
+        expect(subject.activeCurls[0].geometry.progress).toBeGreaterThanOrEqual(0.5);
+        expect(subject.activeCurls[0].geometry.progress).toBeGreaterThan(
+          subject.activeCurls[1].geometry.progress,
+        );
+        expect(subject.activeCurls[0].toScreen).toBe(subject.activeCurls[1].fromScreen);
+      }
+      if (Math.abs(now - holdStart - 600) <= 8) {
+        screensAt500ms.push(subject.currentScreen);
+      }
+    }
+
+    expect(sawTwoLeaves).toBe(true);
+    expect(maxLeaves).toBe(2);
+    // Exponential acceleration: far more pages turned in the second half of the hold than the first
+    const earlyDelta = (screensAt500ms[0] ?? 3) - 2;
+    const lateDelta = subject.currentScreen - (screensAt500ms[0] ?? 3);
+    expect(lateDelta).toBeGreaterThan(earlyDelta * 2);
+
+    // turnHoldStop immediately halts further page advances and cushions in-flight leaves to rest
+    const screenAtStop = subject.currentScreen;
+    subject.turnHoldStop(now);
+    expect(subject.hasPendingRiffle()).toBe(false);
+    runFor(subject, now, 600);
+    expect(subject.currentScreen).toBe(screenAtStop);
+    expect(subject.activeCurls).toHaveLength(0);
+    expect(subject.isMoving()).toBe(false);
+  });
+
+  it('accelerates paginated mouse wheel bursts exponentially with 2-leaf flight while keeping Ctrl+Wheel zoom and zoomed pan intact', () => {
+    const subject = reader({ pageCount: 50 });
+    let now = 0;
+    subject.advance(now);
+
+    // Rapid burst of 6 mouse wheel notches 35ms apart builds exponential momentum + 2-leaf flight
+    for (let i = 0; i < 6; i++) {
+      subject.wheel(wheel(now, 120));
+      now += 35;
+      subject.advance(now);
+    }
+    let sawTwoWheelLeaves = subject.activeCurls.length === 2;
+    for (let step = 0; step < 180 && subject.isMoving(); step++) {
+      now += 16;
+      subject.advance(now);
+      if (subject.activeCurls.length === 2) {
+        sawTwoWheelLeaves = true;
+      }
+      expect(subject.activeCurls.length).toBeLessThanOrEqual(2);
+    }
+    expect(sawTwoWheelLeaves).toBe(true);
+    expect(subject.currentScreen).toBeGreaterThan(6);
+    expect(subject.activeCurls).toHaveLength(0);
+    expect(subject.isMoving()).toBe(false);
+
+    // Invariant: Ctrl + Wheel zooms and zoomed wheel pans without turning pages
+    const pageBeforeZoom = subject.currentScreen;
+    subject.wheel(wheel(now + 500, -300, { ctrlKey: true }));
+    runFor(subject, now + 500, 400);
+    expect(subject.zoomFactor).toBeGreaterThan(1.2);
+    expect(subject.canPanCurrentScreen()).toBe(true);
+    subject.wheel(wheel(now + 1000, 80));
+    expect(subject.currentScreen).toBe(pageBeforeZoom);
   });
 });
