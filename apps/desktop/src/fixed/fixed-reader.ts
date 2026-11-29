@@ -12,11 +12,18 @@ import type { RegionSelection, Tool } from '../compositor/annotator';
 import { invoke } from '@tauri-apps/api/core';
 
 import { Samples } from '../bench/metrics';
-import type { FromWorker, Inspection, ReaderStatus, ToWorker } from '../compositor/messages';
+import type {
+  CurlZoneBand,
+  FromWorker,
+  Inspection,
+  ReaderStatus,
+  ToWorker,
+} from '../compositor/messages';
 import { type DeliveryEvidence, type DeliveryPlan, planDelivery } from '../delivery-select';
 import { mainThreadSeesHostWrites, probeSharedBuffer } from '../probe';
 import {
   type DeliveryPath,
+  type PageTurnStyle,
   PROBE_MAGIC,
   RING_MAGIC,
   type SavedReadingState,
@@ -84,6 +91,10 @@ export interface FixedReaderConfig {
   documentId?: number | null;
   /** Optional in-memory tab snapshot restored immediately before the first frame draws. */
   initialState?: SavedReadingState | null;
+  /** Effective page-turn style at open (`'none'` whenever reduced motion is active). */
+  pageTurnStyle?: PageTurnStyle;
+  /** User's own animation preference before reduced-motion override. */
+  animationPreference?: boolean;
   /** Whether the keys C and A switch the mode and the animation here, as in the page of Phase 2. */
   shortcuts: boolean;
   /** The benchmark's own extras, or null in the app. */
@@ -241,6 +252,51 @@ async function openFirstWorkingPath(
   throw new Error(`no delivery path can be used: ${JSON.stringify(plan.rejected)}`);
 }
 
+function hasOpenOverlayOrMenu(): boolean {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return false;
+  }
+  return document.querySelector('.modal-overlay, .context-menu-portal, .popover') !== null;
+}
+
+function pointInCurlBand(
+  x: number,
+  y: number,
+  band: CurlZoneBand | null | undefined,
+): boolean {
+  return (
+    band !== null &&
+    band !== undefined &&
+    x >= band.minX &&
+    x <= band.maxX &&
+    y >= band.minY &&
+    y <= band.maxY
+  );
+}
+
+function paginatedHoldStep(
+  key: string,
+  shift: boolean,
+  direction: 'ltr' | 'rtl',
+): (1 | -1) | null {
+  switch (key) {
+    case 'ArrowRight':
+      return direction === 'rtl' ? -1 : 1;
+    case 'ArrowLeft':
+      return direction === 'rtl' ? 1 : -1;
+    case 'PageDown':
+    case 'ArrowDown':
+      return 1;
+    case 'PageUp':
+    case 'ArrowUp':
+      return -1;
+    case ' ':
+      return shift ? -1 : 1;
+    default:
+      return null;
+  }
+}
+
 /**
  * Sends what the pointer and the keyboard do to the compositor, in device pixels. `status` gives
  * what the reading bar last showed, which the shortcuts that act like its controls start from.
@@ -249,8 +305,13 @@ function forwardInput(
   canvas: HTMLCanvasElement,
   send: (message: ToWorker) => void,
   status: () => ReaderStatus | null,
+  currentTool: () => Tool,
   shortcuts: boolean,
   signal: AbortSignal,
+  controls?: {
+    stopKeyHoldRef: { current: (() => void) | null };
+    cancelCurlRef: { current: (() => boolean) | null };
+  },
 ): void {
   const at = (event: MouseEvent): { x: number; y: number } => {
     const box = canvas.getBoundingClientRect();
@@ -259,6 +320,41 @@ function forwardInput(
       y: (event.clientY - box.top) * devicePixelRatio,
     };
   };
+
+  let curlGesture: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    dragged: boolean;
+  } | null = null;
+  let heldTurnKey: string | null = null;
+
+  const stopKeyHold = (): void => {
+    if (heldTurnKey === null) {
+      return;
+    }
+    heldTurnKey = null;
+    send({ type: 'turn-hold-stop' });
+  };
+
+  const cancelCurlGesture = (): boolean => {
+    if (curlGesture === null) {
+      return false;
+    }
+    const { pointerId } = curlGesture;
+    curlGesture = null;
+    if (typeof canvas.hasPointerCapture === 'function' && canvas.hasPointerCapture(pointerId)) {
+      canvas.releasePointerCapture(pointerId);
+    }
+    send({ type: 'pointer-curl-cancel' });
+    return true;
+  };
+
+  if (controls !== undefined) {
+    controls.stopKeyHoldRef.current = stopKeyHold;
+    controls.cancelCurlRef.current = cancelCurlGesture;
+  }
+
   canvas.addEventListener(
     'wheel',
     (event) => {
@@ -280,11 +376,34 @@ function forwardInput(
   canvas.addEventListener(
     'pointerdown',
     (event) => {
+      stopKeyHold();
       if (event.button !== 0) {
         return;
       }
+      const pt = at(event);
+      const shown = status();
+      const zones = shown?.curlZones ?? null;
+      const canStartMarginCurl =
+        shown !== null &&
+        shown.mode === 'paginated' &&
+        shown.pageTurnStyle === 'curl' &&
+        currentTool() === 'text' &&
+        zones !== null &&
+        !hasOpenOverlayOrMenu() &&
+        (pointInCurlBand(pt.x, pt.y, zones.forward) || pointInCurlBand(pt.x, pt.y, zones.backward));
+
       canvas.setPointerCapture(event.pointerId);
-      send({ type: 'pointer', phase: 'down', ...at(event) });
+      if (canStartMarginCurl) {
+        curlGesture = {
+          pointerId: event.pointerId,
+          startX: pt.x,
+          startY: pt.y,
+          dragged: false,
+        };
+        send({ type: 'pointer-curl-start', x: pt.x, y: pt.y });
+        return;
+      }
+      send({ type: 'pointer', phase: 'down', ...pt });
     },
     { signal },
   );
@@ -294,37 +413,145 @@ function forwardInput(
   canvas.addEventListener(
     'pointermove',
     (event) => {
+      const pt = at(event);
+      if (curlGesture !== null && curlGesture.pointerId === event.pointerId) {
+        if (
+          !curlGesture.dragged &&
+          Math.hypot(pt.x - curlGesture.startX, pt.y - curlGesture.startY) >= 4 * devicePixelRatio
+        ) {
+          curlGesture.dragged = true;
+        }
+        send({ type: 'pointer-curl-move', x: pt.x, y: pt.y });
+        return;
+      }
       if (canvas.hasPointerCapture(event.pointerId)) {
-        send({ type: 'pointer', phase: 'move', ...at(event) });
+        send({ type: 'pointer', phase: 'move', ...pt });
       } else if (event.timeStamp - lastHover > 60) {
         lastHover = event.timeStamp;
-        send({ type: 'hover', ...at(event) });
+        send({ type: 'hover', ...pt });
       }
     },
     { signal },
   );
-  const end = (event: PointerEvent): void => {
-    if (event.type === 'pointerup' && event.button !== 0 && !canvas.hasPointerCapture(event.pointerId)) {
-      return;
-    }
-    if (canvas.hasPointerCapture(event.pointerId)) {
-      canvas.releasePointerCapture(event.pointerId);
-    }
-    send({ type: 'pointer', phase: 'up', ...at(event) });
-  };
-  canvas.addEventListener('pointerup', end, { signal });
-  canvas.addEventListener('pointercancel', end, { signal });
+  canvas.addEventListener(
+    'pointerup',
+    (event: PointerEvent) => {
+      const pt = at(event);
+      if (curlGesture !== null && curlGesture.pointerId === event.pointerId) {
+        const { dragged, startX, startY } = curlGesture;
+        curlGesture = null;
+        if (canvas.hasPointerCapture(event.pointerId)) {
+          canvas.releasePointerCapture(event.pointerId);
+        }
+        if (dragged) {
+          send({ type: 'pointer-curl-end', x: pt.x, y: pt.y });
+        } else {
+          // Stationary click inside the outer margin: cancel curl and pass click through cleanly.
+          send({ type: 'pointer-curl-cancel' });
+          send({ type: 'pointer', phase: 'down', x: startX, y: startY });
+          send({ type: 'pointer', phase: 'up', ...pt });
+        }
+        return;
+      }
+      if (event.button !== 0 && !canvas.hasPointerCapture(event.pointerId)) {
+        return;
+      }
+      if (canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+      send({ type: 'pointer', phase: 'up', ...pt });
+    },
+    { signal },
+  );
+  canvas.addEventListener(
+    'pointercancel',
+    (event: PointerEvent) => {
+      if (curlGesture !== null && curlGesture.pointerId === event.pointerId) {
+        cancelCurlGesture();
+        return;
+      }
+      if (canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+      send({ type: 'pointer', phase: 'up', ...at(event) });
+    },
+    { signal },
+  );
+  window.addEventListener(
+    'blur',
+    () => {
+      cancelCurlGesture();
+      stopKeyHold();
+    },
+    { signal },
+  );
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener(
+      'visibilitychange',
+      () => {
+        if (document.visibilityState !== 'visible') {
+          cancelCurlGesture();
+          stopKeyHold();
+        }
+      },
+      { signal },
+    );
+  }
+  window.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (event.target !== canvas) {
+        stopKeyHold();
+      }
+    },
+    { signal, capture: true },
+  );
+  window.addEventListener(
+    'keyup',
+    (event) => {
+      if (heldTurnKey !== null && (event.key === heldTurnKey || READER_KEYS.has(event.key))) {
+        stopKeyHold();
+      }
+    },
+    { signal, capture: true },
+  );
   window.addEventListener(
     'keydown',
     (event) => {
+      if (event.key === 'Escape') {
+        stopKeyHold();
+        if (curlGesture !== null) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          cancelCurlGesture();
+          return;
+        }
+      }
+      if (
+        heldTurnKey !== null &&
+        (event.ctrlKey ||
+          event.altKey ||
+          event.metaKey ||
+          event.key === 'Control' ||
+          event.key === 'Alt' ||
+          event.key === 'Meta')
+      ) {
+        stopKeyHold();
+      }
+      if (hasOpenOverlayOrMenu()) {
+        stopKeyHold();
+        return;
+      }
       const target = event.target as HTMLElement | null;
       const typing =
         target !== null &&
         (['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName) || target.isContentEditable);
       if (typing && target.id !== 'page-turn') {
+        stopKeyHold();
         return;
       }
       if (event.defaultPrevented) {
+        stopKeyHold();
         return;
       }
       const plain = !event.ctrlKey && !event.altKey && !event.metaKey;
@@ -333,18 +560,67 @@ function forwardInput(
       // continuous, A turns the page-turn animation on or off, which only paginated reading has.
       if (shortcuts && plain && shown !== null && (event.key === 'c' || event.key === 'C')) {
         event.preventDefault();
+        stopKeyHold();
         send({ type: 'set-mode', mode: shown.mode === 'paginated' ? 'continuous' : 'paginated' });
         return;
       }
       if (shortcuts && plain && shown !== null && (event.key === 'a' || event.key === 'A')) {
         event.preventDefault();
+        stopKeyHold();
         if (shown.mode === 'paginated') {
           send({ type: 'set-animation', on: !shown.animating });
         }
         return;
       }
+      if (
+        plain &&
+        READER_KEYS.has(event.key) &&
+        target !== null &&
+        typeof target.closest === 'function'
+      ) {
+        if (
+          target.closest(
+            '[role="radiogroup"], [role="listbox"], [role="tree"], [role="grid"], [role="slider"]',
+          ) !== null
+        ) {
+          return;
+        }
+        if (
+          event.key === ' ' &&
+          target.id !== 'page-turn' &&
+          target.closest('button, [role="button"], [role="switch"], label') !== null
+        ) {
+          return;
+        }
+      }
       const zoomKey = event.ctrlKey && ['=', '+', '-', '0'].includes(event.key);
-      if (zoomKey || (plain && READER_KEYS.has(event.key))) {
+      if (zoomKey) {
+        event.preventDefault();
+        stopKeyHold();
+        send({ type: 'key', key: event.key, ctrl: event.ctrlKey, shift: event.shiftKey });
+        return;
+      }
+      if (plain && READER_KEYS.has(event.key)) {
+        if (shown !== null && shown.mode === 'paginated') {
+          const holdStep = paginatedHoldStep(
+            event.key,
+            event.shiftKey,
+            shown.direction ?? 'ltr',
+          );
+          if (holdStep !== null) {
+            event.preventDefault();
+            if (event.repeat && heldTurnKey === event.key) {
+              return;
+            }
+            if (heldTurnKey !== null && heldTurnKey !== event.key) {
+              stopKeyHold();
+            }
+            heldTurnKey = event.key;
+            send({ type: 'turn-hold-start', step: holdStep });
+            return;
+          }
+          stopKeyHold();
+        }
         event.preventDefault();
         send({ type: 'key', key: event.key, ctrl: event.ctrlKey, shift: event.shiftKey });
       }
@@ -357,9 +633,12 @@ function forwardInput(
 export class FixedReader {
   private finished = false;
   private lastStatus: ReaderStatus | null = null;
+  private activeTool: Tool = 'text';
   private readonly inspections: ((inspection: Inspection) => void)[] = [];
   private readonly savedStates: SavedReadingState[] = [];
   private readonly listeners = new AbortController();
+  private readonly stopKeyHoldRef: { current: (() => void) | null } = { current: null };
+  private readonly cancelCurlRef: { current: (() => boolean) | null } = { current: null };
   private pump: RingPump | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private mainRafId = 0;
@@ -635,6 +914,10 @@ export class FixedReader {
       devicePixelRatio,
       comfortableScale: bench?.zoom ?? 1.5 * devicePixelRatio,
       prefersReducedMotion: isMotionReduced(),
+      ...(config.pageTurnStyle !== undefined
+        ? { pageTurnStyle: isMotionReduced() ? ('none' as const) : config.pageTurnStyle }
+        : {}),
+      ...(config.animationPreference !== undefined ? { animationPreference: config.animationPreference } : {}),
       screenWidth: Math.round(screen.width * devicePixelRatio),
       screenHeight: Math.round(screen.height * devicePixelRatio),
       tileBudgetBytes,
@@ -655,8 +938,13 @@ export class FixedReader {
       canvas,
       (message) => this.send(message),
       () => this.lastStatus,
+      () => this.activeTool,
       config.shortcuts,
       this.listeners.signal,
+      {
+        stopKeyHoldRef: this.stopKeyHoldRef,
+        cancelCurlRef: this.cancelCurlRef,
+      },
     );
 
     let lastFrame = 0;
@@ -731,7 +1019,18 @@ export class FixedReader {
     this.send({ type: 'set-reduced-motion', on });
   }
 
+  /** Applies the effective `PageTurnStyle` (`'none'` when motion is reduced) while preserving user choice. */
+  setPageTurnStyle(pageTurnStyle: PageTurnStyle, animationPreference?: boolean): void {
+    const effective: PageTurnStyle = isMotionReduced() ? 'none' : pageTurnStyle;
+    this.send({
+      type: 'set-page-turn-style',
+      pageTurnStyle: effective,
+      ...(animationPreference !== undefined ? { animationPreference } : {}),
+    });
+  }
+
   setTool(tool: Tool): void {
+    this.activeTool = tool;
     this.send({ type: 'set-tool', tool });
   }
 
@@ -746,6 +1045,20 @@ export class FixedReader {
 
   clearSelection(): void {
     this.send({ type: 'clear-selection' });
+  }
+
+  /** Guarantees any held directional turn key stops advancing pages immediately. */
+  stopTurnHold(): void {
+    if (this.stopKeyHoldRef.current !== null) {
+      this.stopKeyHoldRef.current();
+    } else {
+      this.send({ type: 'turn-hold-stop' });
+    }
+  }
+
+  /** Cancels an active margin pointer-curl drag if one is in progress (`true` if cancelled). */
+  cancelActiveCurlGesture(): boolean {
+    return this.cancelCurlRef.current?.() ?? false;
   }
 
   /** How many shared slots arrived damaged, for the benchmark report. */

@@ -524,6 +524,217 @@ describe('FixedReader session lifecycle and shared-buffer serialization', () => 
     expect(activeSessions).toBe(0);
     expect(closeCalls).toEqual([1, 2]);
   });
+
+  it('disambiguates outer-margin pointer-curl drags from center text selection and cancels on Escape', async () => {
+    installDefaultHostMock();
+    const sentMessages: ToWorker[] = [];
+    const canvasHandlers = new Map<string, (ev: Record<string, unknown>) => void>();
+    const windowHandlers = new Map<string, (ev: Record<string, unknown>) => void>();
+    let capturedId: number | null = null;
+
+    class CapturingWorker {
+      private readonly listeners = new Set<(event: MessageEvent<FromWorker>) => void>();
+
+      addEventListener(type: string, cb: EventListenerOrEventListenerObject): void {
+        if (type === 'message' && typeof cb === 'function') {
+          this.listeners.add(cb as (event: MessageEvent<FromWorker>) => void);
+        }
+      }
+      removeEventListener(type: string, cb: EventListenerOrEventListenerObject): void {
+        if (type === 'message' && typeof cb === 'function') {
+          this.listeners.delete(cb as (event: MessageEvent<FromWorker>) => void);
+        }
+      }
+      terminate(): void {
+        this.listeners.clear();
+      }
+      private emit(data: FromWorker): void {
+        for (const listener of [...this.listeners]) {
+          listener({ data } as MessageEvent<FromWorker>);
+        }
+      }
+      postMessage(raw: ToWorker): void {
+        sentMessages.push(raw);
+        queueMicrotask(() => {
+          if (raw.type === 'init') {
+            this.emit({ type: 'ready', gpu: 'mock', pageCount: 10, clockRttMs: 0.1 });
+            this.emit({
+              type: 'status',
+              mode: 'paginated',
+              animating: true,
+              animationPreference: true,
+              pageTurnStyle: 'curl',
+              curlZones: {
+                forward: { minX: 620, maxX: 700, minY: 40, maxY: 560 },
+                backward: null,
+              },
+              spreads: 'single',
+              zoom: 1,
+              page: 0,
+              pageCount: 10,
+              u: 0,
+              v: 0,
+              progress: 0,
+            });
+          } else if (raw.type === 'flush') {
+            this.emit({ type: 'flushed' });
+          }
+        });
+      }
+    }
+
+    (globalThis as Record<string, unknown>).Worker = CapturingWorker;
+    ((globalThis as Record<string, unknown>).window as Record<string, unknown>).addEventListener = (
+      type: string,
+      cb: (ev: Record<string, unknown>) => void,
+    ) => {
+      windowHandlers.set(type, cb);
+    };
+
+    const testCanvas = {
+      clientWidth: 800,
+      clientHeight: 600,
+      style: { cursor: '' },
+      addEventListener: (type: string, cb: (ev: Record<string, unknown>) => void) => {
+        canvasHandlers.set(type, cb);
+      },
+      setPointerCapture: (id: number) => {
+        capturedId = id;
+      },
+      hasPointerCapture: (id: number) => capturedId === id,
+      releasePointerCapture: () => {
+        capturedId = null;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      transferControlToOffscreen: () => ({ width: 800, height: 600 }) as unknown as OffscreenCanvas,
+    } as unknown as HTMLCanvasElement;
+
+    const { FixedReader } = await import('./fixed-reader');
+    const reader = await FixedReader.open({
+      options: { ...makeOptions(), delivery: 'a' },
+      canvas: testCanvas,
+      document: 'curl-disambig.pdf',
+      pageTurnStyle: 'curl',
+      shortcuts: false,
+      bench: null,
+    });
+    await reader.ready();
+    sentMessages.length = 0;
+
+    // 1. Drag in center of page (400, 300) -> normal `pointer` events for text selection/annotations
+    canvasHandlers.get('pointerdown')?.({ button: 0, pointerId: 1, clientX: 400, clientY: 300 });
+    canvasHandlers.get('pointermove')?.({ button: 0, pointerId: 1, clientX: 350, clientY: 300, timeStamp: 16 });
+    canvasHandlers.get('pointerup')?.({ type: 'pointerup', button: 0, pointerId: 1, clientX: 350, clientY: 300 });
+    expect(sentMessages.map((m) => m.type)).toEqual(['pointer', 'pointer', 'pointer']);
+
+    sentMessages.length = 0;
+
+    // 2. Drag from outer right margin (660, 480) -> `pointer-curl-start` -> `pointer-curl-move` -> `pointer-curl-end`
+    canvasHandlers.get('pointerdown')?.({ button: 0, pointerId: 2, clientX: 660, clientY: 480 });
+    canvasHandlers.get('pointermove')?.({ button: 0, pointerId: 2, clientX: 520, clientY: 460, timeStamp: 32 });
+    canvasHandlers.get('pointerup')?.({ type: 'pointerup', button: 0, pointerId: 2, clientX: 380, clientY: 450 });
+    expect(sentMessages.map((m) => m.type)).toEqual([
+      'pointer-curl-start',
+      'pointer-curl-move',
+      'pointer-curl-end',
+    ]);
+
+    sentMessages.length = 0;
+
+    // 3. Escape mid-drag -> `pointer-curl-cancel`
+    canvasHandlers.get('pointerdown')?.({ button: 0, pointerId: 3, clientX: 660, clientY: 480 });
+    canvasHandlers.get('pointermove')?.({ button: 0, pointerId: 3, clientX: 500, clientY: 470, timeStamp: 64 });
+    windowHandlers.get('keydown')?.({
+      key: 'Escape',
+      preventDefault: () => {},
+      stopImmediatePropagation: () => {},
+    });
+    expect(sentMessages.map((m) => m.type)).toEqual([
+      'pointer-curl-start',
+      'pointer-curl-move',
+      'pointer-curl-cancel',
+    ]);
+
+    sentMessages.length = 0;
+
+    // 4. Held ArrowRight sends 1 `turn-hold-start`, ignores OS auto-repeat, and sends mandatory `turn-hold-stop` on keyup / blur
+    windowHandlers.get('keydown')?.({
+      key: 'ArrowRight',
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('keydown')?.({
+      key: 'ArrowRight',
+      repeat: true,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('keyup')?.({ key: 'ArrowRight' });
+    expect(sentMessages).toEqual([
+      { type: 'turn-hold-start', step: 1 },
+      { type: 'turn-hold-stop' },
+    ]);
+
+    sentMessages.length = 0;
+    windowHandlers.get('keydown')?.({
+      key: 'ArrowLeft',
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('blur')?.({});
+    expect(sentMessages).toEqual([
+      { type: 'turn-hold-start', step: -1 },
+      { type: 'turn-hold-stop' },
+    ]);
+
+    // Modifier chord (e.g. Ctrl+, opening Preferences) or outside-canvas click also forces turn-hold-stop
+    sentMessages.length = 0;
+    windowHandlers.get('keydown')?.({
+      key: 'PageDown',
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: null,
+      preventDefault: () => {},
+    });
+    windowHandlers.get('keydown')?.({
+      key: ',',
+      repeat: false,
+      ctrlKey: true,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: true,
+      target: null,
+      preventDefault: () => {},
+    });
+    expect(sentMessages).toEqual([
+      { type: 'turn-hold-start', step: 1 },
+      { type: 'turn-hold-stop' },
+    ]);
+
+    await reader.close();
+  });
 });
 
 describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', () => {
@@ -587,6 +798,8 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       COLOR_ATTACHMENT0: 0x8ce0,
       DEPTH_TEST: 0x0b71,
       BLEND: 0x0be2,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
       getParameter: (param: number) => (param === 0x88ff ? 256 : 'Mock GPU'),
       getExtension: (name: string) => (name === 'WEBGL_lose_context' ? loseContextExt : null),
       createShader: () => ({ kind: 'shader', id: nextHandle++ }),
@@ -608,6 +821,7 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       uniform1f: () => {},
       uniform2f: () => {},
       uniform3fv: () => {},
+      uniform4f: () => {},
       createTexture: () => ({ kind: 'texture', id: nextHandle++ }),
       activeTexture: () => {},
       bindTexture: () => {},
@@ -630,7 +844,13 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       bindFramebuffer: () => {},
       framebufferTexture2D: () => {},
       deleteFramebuffer: (f: unknown) => deletedFramebuffers.push(f),
+      bufferSubData: () => {},
+      drawArraysInstanced: () => {},
+      generateMipmap: () => {},
+      clear: () => {},
+      enable: () => {},
       disable: () => {},
+      blendFunc: () => {},
       clearColor: () => {},
       viewport: () => {},
     } as unknown as WebGL2RenderingContext;
@@ -660,22 +880,273 @@ describe('TileRenderer explicit WebGL2 GPU resource cleanup on tab suspension', 
       () => restoredCount++,
     );
 
-    // 4 shaders compiled across 2 programs, immediately detached & deleted after linking
-    expect(deletedShaders).toHaveLength(4);
+    // 6 shaders compiled across 3 programs (tile, mark, curl), immediately detached & deleted after linking
+    expect(deletedShaders).toHaveLength(6);
 
     // Destroy deterministically releases every GPU allocation and loses the WebGL2 context once
     renderer.destroy();
     renderer.destroy(); // Idempotent
 
-    expect(deletedTextures).toHaveLength(2); // tile 2D_ARRAY + frame 2D texture
+    expect(deletedTextures).toHaveLength(3); // tile 2D_ARRAY + frame 2D + curl 1x1 dummy 2D texture
     expect(deletedFramebuffers).toHaveLength(1);
-    expect(deletedBuffers).toHaveLength(2); // tileBuffer + markBuffer
-    expect(deletedVaos).toHaveLength(2); // tileVertexArray + markVertexArray
-    expect(deletedPrograms).toHaveLength(2); // tileProgram + markProgram
+    expect(deletedBuffers).toHaveLength(3); // tileBuffer + markBuffer + curlBuffer
+    expect(deletedVaos).toHaveLength(3); // tileVertexArray + markVertexArray + curlVertexArray
+    expect(deletedPrograms).toHaveLength(3); // tileProgram + markProgram + curlProgram
     expect(fakeOffscreen.width).toBe(0);
     expect(fakeOffscreen.height).toBe(0);
     expect(loseContextCalls).toBe(1);
     expect(lostCount).toBe(0);
     expect(restoredCount).toBe(0);
+  });
+
+  it('deletes 100% of PageFboPool and CurlShaderPipeline GPU resources after full curl rendering, releaseIdle(), and TileRenderer.destroy()', async () => {
+    const createdTextures: { id: number }[] = [];
+    const deletedTextures: { id: number }[] = [];
+    const createdFbos: { id: number }[] = [];
+    const deletedFbos: { id: number }[] = [];
+    const createdBuffers: { id: number }[] = [];
+    const deletedBuffers: { id: number }[] = [];
+    const createdVaos: { id: number }[] = [];
+    const deletedVaos: { id: number }[] = [];
+    const createdPrograms: { id: number }[] = [];
+    const deletedPrograms: { id: number }[] = [];
+    let nextHandle = 1;
+
+    const mockGl = {
+      MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+      MAX_TEXTURE_SIZE: 0x0d33,
+      RENDERER: 0x1f01,
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      TEXTURE0: 0x84c0,
+      TEXTURE1: 0x84c1,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE_2D_ARRAY: 0x8c1a,
+      RGBA8: 0x8058,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      TEXTURE_MAX_LEVEL: 0x813d,
+      LINEAR: 0x2601,
+      LINEAR_MIPMAP_NEAREST: 0x2701,
+      CLAMP_TO_EDGE: 0x812f,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      ARRAY_BUFFER: 0x8892,
+      DYNAMIC_DRAW: 0x88e8,
+      FLOAT: 0x1406,
+      FRAMEBUFFER: 0x8d40,
+      COLOR_ATTACHMENT0: 0x8ce0,
+      COLOR_BUFFER_BIT: 0x4000,
+      TRIANGLE_STRIP: 0x0005,
+      DEPTH_TEST: 0x0b71,
+      BLEND: 0x0be2,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      getParameter: (param: number) => (param === 0x88ff ? 256 : param === 0x0d33 ? 4096 : 'Mock GPU'),
+      getExtension: (name: string) =>
+        name === 'WEBGL_lose_context' ? { loseContext: () => {} } : null,
+      createShader: () => ({ id: nextHandle++ }),
+      shaderSource: () => {},
+      compileShader: () => {},
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      deleteShader: () => {},
+      createProgram: () => {
+        const p = { id: nextHandle++ };
+        createdPrograms.push(p);
+        return p;
+      },
+      attachShader: () => {},
+      detachShader: () => {},
+      linkProgram: () => {},
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      useProgram: () => {},
+      deleteProgram: (p: { id: number }) => deletedPrograms.push(p),
+      getUniformLocation: () => ({ id: nextHandle++ }),
+      uniform1i: () => {},
+      uniform1f: () => {},
+      uniform2f: () => {},
+      uniform3fv: () => {},
+      uniform4f: () => {},
+      createTexture: () => {
+        const t = { id: nextHandle++ };
+        createdTextures.push(t);
+        return t;
+      },
+      activeTexture: () => {},
+      bindTexture: () => {},
+      texStorage3D: () => {},
+      texStorage2D: () => {},
+      texParameteri: () => {},
+      generateMipmap: () => {},
+      pixelStorei: () => {},
+      deleteTexture: (t: { id: number }) => deletedTextures.push(t),
+      createBuffer: () => {
+        const b = { id: nextHandle++ };
+        createdBuffers.push(b);
+        return b;
+      },
+      bindBuffer: () => {},
+      bufferData: () => {},
+      bufferSubData: () => {},
+      deleteBuffer: (b: { id: number }) => deletedBuffers.push(b),
+      createVertexArray: () => {
+        const v = { id: nextHandle++ };
+        createdVaos.push(v);
+        return v;
+      },
+      bindVertexArray: () => {},
+      enableVertexAttribArray: () => {},
+      vertexAttribPointer: () => {},
+      vertexAttribDivisor: () => {},
+      deleteVertexArray: (v: { id: number }) => deletedVaos.push(v),
+      createFramebuffer: () => {
+        const f = { id: nextHandle++ };
+        createdFbos.push(f);
+        return f;
+      },
+      bindFramebuffer: () => {},
+      framebufferTexture2D: () => {},
+      deleteFramebuffer: (f: { id: number }) => deletedFbos.push(f),
+      drawArraysInstanced: () => {},
+      enable: () => {},
+      disable: () => {},
+      blendFunc: () => {},
+      clearColor: () => {},
+      clear: () => {},
+      viewport: () => {},
+    } as unknown as WebGL2RenderingContext;
+
+    const fakeOffscreen = {
+      width: 1280,
+      height: 800,
+      getContext: () => mockGl,
+      addEventListener: () => {},
+    } as unknown as OffscreenCanvas;
+
+    const { TileRenderer } = await import('../compositor/renderer');
+    const renderer = new TileRenderer(
+      fakeOffscreen,
+      64 * 1024 * 1024,
+      () => {},
+      () => {},
+    );
+
+    const { evaluateProgrammaticCurl } = await import('../compositor/curl-math');
+    const { Annotator } = await import('../compositor/annotator');
+    const { FramePlanner } = await import('../compositor/frame-planner');
+    const { Reader } = await import('../compositor/reader');
+    const { TileCache } = await import('../compositor/tile-cache');
+
+    const widths = new Float32Array([600, 600, 600, 600]);
+    const heights = new Float32Array([800, 800, 800, 800]);
+    const docReader = new Reader(
+      { widths, heights, pageLayout: 'TwoPageRight', direction: 'L2R' },
+      { devicePixelRatio: 1, comfortableScale: 1.5, prefersReducedMotion: false, pageTurnStyle: 'curl' },
+      null,
+    );
+    docReader.resize(1280, 800);
+    docReader.goToPage(1);
+    const cache = new TileCache(renderer.layers);
+    const planner = new FramePlanner(widths, heights, cache);
+    const annotator = new Annotator(widths, heights, () => {});
+
+    // Exercise asymmetric odd-final-page double-spread FBO capture (spread 1=[1,2] -> spread 2=[3,BLANK]) + curl shader draw pass
+    const spreadFbos = renderer.captureSpreadFbos(
+      { reader: docReader, widths, heights, cache, planner, annotator, frameNumber: 1, nowMs: 100 },
+      1,
+      2,
+    );
+    renderer.renderCurlFrame(spreadFbos, evaluateProgrammaticCurl(0.45, 0.75, true, 'forward', false));
+    expect(renderer.pageFboPool.activeSlotCount).toBe(3);
+
+    // Also exercise full 4-slot double-spread FBOs + curl shader draw pass
+    for (const [slot, page] of [
+      ['currLeft', 0],
+      ['currRight', 1],
+      ['nextLeft', 2],
+      ['nextRight', 3],
+    ] as const) {
+      renderer.renderPageToFbo(
+        slot,
+        page,
+        { x: 0, y: 0, width: 480, height: 640 },
+        1,
+        (sink, w, h) => {
+          sink.plate(0, 0, w, h);
+          sink.mark([10, 10, 80, 10, 80, 24, 10, 24], [1, 0.89, 0.42], [0.55, 0.49, 0.23]);
+        },
+        { nowMs: 100 },
+      );
+    }
+    expect(renderer.pageFboPool.activeSlotCount).toBe(4);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(4 * 480 * 640 * 4);
+
+    // Idle release after 2s frees all 4 FBOs & textures -> 0 residual FBO VRAM
+    expect(renderer.releaseIdlePageFbos(2150, 2000)).toBe(4);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+
+    // Exercise single-page curl render (`curr`, `next`), then immediately destroy renderer on tab close
+    docReader.setSpreads('single');
+    docReader.goToPage(0);
+    const singleFbos = renderer.captureSpreadFbos(
+      { reader: docReader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 3000 },
+      0,
+      1,
+    );
+    renderer.renderCurlFrame(singleFbos, evaluateProgrammaticCurl(0.35, 0.75, false, 'forward', false));
+    expect(renderer.pageFboPool.activeSlotCount).toBe(2);
+
+    // Exercise 6-slot 2-leaf overlay curl render (`baseFbos` + `overlayFbos` with `uOverlayOnly = 1`),
+    // then immediately destroy renderer on tab close and verify 0 leaked WebGL2 objects
+    docReader.setSpreads('double');
+    const widths6 = new Float32Array([600, 600, 600, 600, 600, 600, 600]);
+    const heights6 = new Float32Array([800, 800, 800, 800, 800, 800, 800]);
+    const spreadReader6 = new Reader(
+      { widths: widths6, heights: heights6, pageLayout: 'TwoPageRight', direction: 'L2R' },
+      { devicePixelRatio: 1, comfortableScale: 1.5, prefersReducedMotion: false, pageTurnStyle: 'curl' },
+      null,
+    );
+    spreadReader6.resize(1280, 800);
+    spreadReader6.goToPage(3);
+    const planner6 = new FramePlanner(widths6, heights6, cache);
+    const annotator6 = new Annotator(widths6, heights6, () => {});
+    const baseFbos6 = renderer.captureSpreadFbos(
+      { reader: spreadReader6, widths: widths6, heights: heights6, cache, planner: planner6, annotator: annotator6, frameNumber: 3, nowMs: 3200 },
+      2,
+      3,
+      { overlay: false },
+    );
+    const overlayFbos6 = renderer.captureSpreadFbos(
+      { reader: spreadReader6, widths: widths6, heights: heights6, cache, planner: planner6, annotator: annotator6, frameNumber: 3, nowMs: 3200 },
+      1,
+      2,
+      { overlay: true },
+    );
+    expect(renderer.pageFboPool.activeSlotCount).toBe(6);
+    renderer.renderCurlFrame(baseFbos6, evaluateProgrammaticCurl(0.25, 0.75, true, 'forward', false), false);
+    renderer.renderCurlFrame(overlayFbos6, evaluateProgrammaticCurl(0.75, 0.75, true, 'forward', false), true);
+
+    renderer.destroy();
+    expect(deletedTextures.map((t) => t.id).sort((a, b) => a - b)).toEqual(
+      createdTextures.map((t) => t.id).sort((a, b) => a - b),
+    );
+    expect(deletedFbos.map((f) => f.id).sort((a, b) => a - b)).toEqual(
+      createdFbos.map((f) => f.id).sort((a, b) => a - b),
+    );
+    expect(deletedBuffers.map((b) => b.id).sort((a, b) => a - b)).toEqual(
+      createdBuffers.map((b) => b.id).sort((a, b) => a - b),
+    );
+    expect(deletedVaos.map((v) => v.id).sort((a, b) => a - b)).toEqual(
+      createdVaos.map((v) => v.id).sort((a, b) => a - b),
+    );
+    expect(deletedPrograms.map((p) => p.id).sort((a, b) => a - b)).toEqual(
+      createdPrograms.map((p) => p.id).sort((a, b) => a - b),
+    );
   });
 });

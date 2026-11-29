@@ -90,9 +90,9 @@ pub use model::{
     WorkInfo,
 };
 pub use preferences::{
-    COVER_DEFAULT_WIDTH, COVER_MAX_WIDTH, COVER_MIN_WIDTH, Motion, Preferences, PreferencesPatch,
-    PreferencesStore, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, Theme,
-    clamp_cover_width, clamp_sidebar_width,
+    COVER_DEFAULT_WIDTH, COVER_MAX_WIDTH, COVER_MIN_WIDTH, Motion, PageTurnStyle, Preferences,
+    PreferencesPatch, PreferencesStore, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH, Theme, clamp_cover_width, clamp_sidebar_width,
 };
 pub use probe::{FsProbe, RealFileSystem};
 pub use reading::{

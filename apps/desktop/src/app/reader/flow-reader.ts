@@ -11,6 +11,7 @@ import {
   type FlowMode,
   type FromReader,
   isFromReader,
+  type PageTurnStyle,
   type ReaderTarget,
   type Shortcut,
   type ToReader,
@@ -54,6 +55,7 @@ export interface FlowReaderRestore {
   progress?: number | null;
   mode?: FlowMode;
   animated?: boolean;
+  pageTurnStyle?: PageTurnStyle;
   style?: ReadingStyle;
 }
 
@@ -77,6 +79,7 @@ export class FlowReader {
     container: HTMLElement,
     private mode: FlowMode,
     private animated: boolean,
+    private pageTurnStyle: PageTurnStyle,
     private style: ReadingStyle,
     initialPosition: string | null,
     initialFraction: number | null,
@@ -129,7 +132,7 @@ export class FlowReader {
   static async open(
     container: HTMLElement,
     document: number,
-    defaults: { mode: FlowMode; animated: boolean; style: ReadingStyle },
+    defaults: { mode: FlowMode; animated: boolean; pageTurnStyle?: PageTurnStyle; style: ReadingStyle },
     events: FlowReaderEvents,
     options?: { restore?: FlowReaderRestore; signal?: AbortSignal },
   ): Promise<FlowReader> {
@@ -150,7 +153,17 @@ export class FlowReader {
       return openedInfo;
     });
     const mode = restore?.mode ?? info.saved?.mode ?? defaults.mode;
-    const animated = restore?.animated ?? info.saved?.pageTurnAnimation ?? defaults.animated;
+    const animated =
+      restore?.animated ??
+      (defaults.animated ? (info.saved?.pageTurnAnimation ?? true) : false);
+    const desiredStyle: PageTurnStyle =
+      restore?.pageTurnStyle ??
+      (animated
+        ? defaults.pageTurnStyle !== undefined && defaults.pageTurnStyle !== 'none'
+          ? defaults.pageTurnStyle
+          : 'slide'
+        : 'none');
+    const pageTurnStyle: PageTurnStyle = isMotionReduced() ? 'none' : desiredStyle;
     const style = restore?.style ?? defaults.style;
     const initialPosition =
       restore?.readerCfi !== undefined && restore.readerCfi !== null
@@ -165,6 +178,7 @@ export class FlowReader {
       container,
       mode,
       animated,
+      pageTurnStyle,
       style,
       initialPosition,
       initialFraction,
@@ -192,19 +206,22 @@ export class FlowReader {
 
   private handle(message: FromReader, opened: () => void, failed: (error: Error) => void): void {
     switch (message.type) {
-      case 'ready':
+      case 'ready': {
+        const reduced = isMotionReduced();
         this.post({
           type: 'open',
           mode: this.mode,
           animated: this.animated,
+          pageTurnStyle: reduced ? 'none' : this.pageTurnStyle,
           style: this.style,
           position: this.initialPosition,
           sections: this.info.sections,
           totalText: this.info.totalText,
-          reducedMotion: isMotionReduced(),
+          reducedMotion: reduced,
           sectionTitle: template('reader.section'),
         });
         return;
+      }
       case 'opened':
         if (this.initialPosition === null && this.initialFraction !== null && this.initialFraction > 0) {
           this.post({ type: 'go-to', target: { fraction: this.initialFraction } });
@@ -318,6 +335,10 @@ export class FlowReader {
     return this.animated;
   }
 
+  get currentPageTurnStyle(): PageTurnStyle {
+    return this.pageTurnStyle;
+  }
+
   get relocation(): Relocation | null {
     return this.lastRelocation;
   }
@@ -336,8 +357,21 @@ export class FlowReader {
 
   setAnimated(animated: boolean): void {
     this.animated = animated;
+    this.pageTurnStyle = !animated || isMotionReduced() ? 'none' : (this.pageTurnStyle === 'none' ? 'slide' : this.pageTurnStyle);
     this.post({ type: 'set-animation', animated });
     this.scheduleSave();
+  }
+
+  /** Applies the effective `PageTurnStyle` (`'none'` when motion is reduced) while preserving `animated` choice. */
+  setPageTurnStyle(pageTurnStyle: PageTurnStyle, animationPreference?: boolean): void {
+    const effective: PageTurnStyle = isMotionReduced() ? 'none' : pageTurnStyle;
+    this.pageTurnStyle = effective;
+    this.post({ type: 'set-page-turn-style', pageTurnStyle: effective });
+    const nextPref = animationPreference ?? (isMotionReduced() ? this.animated : effective !== 'none');
+    if (nextPref !== this.animated) {
+      this.animated = nextPref;
+      this.scheduleSave();
+    }
   }
 
   /** The person's motion preference changed: true holds every page still. */

@@ -10,9 +10,11 @@ import {
   DEMAND_MAGIC,
   MAX_DEMAND_TILES,
 } from '../protocol';
-import type { TileList } from './frame-planner';
+import type { FramePlanner, TileList } from './frame-planner';
+import type { Reader } from './reader';
 import type { TileCache } from './tile-cache';
 import { pageScaleKey, placeholderScale, tileIndex } from './tiles';
+import type { PlacedPages } from './view';
 
 /**
  * Above this speed, in pages per second, sharp tiles would be stale before they arrived. Only
@@ -99,6 +101,13 @@ export interface DemandInputs {
   wanted: TileList;
   /** Whole screens on either side, at the scale they will be shown at. */
   neighbours: TileList;
+  /**
+   * Total display-scale tile cells on the target visible spread/viewport (both already-resident
+   * and missing), used to cap `neighbours` so pre-warming never exceeds `--tile-budget-mb`.
+   */
+  visibleTileCount?: number;
+  /** Neighbour display-scale tiles already resident in `cache` (for `--tile-budget-mb` cap). */
+  residentNeighbourCount?: number;
   firstVisiblePage: number;
   lastVisiblePage: number;
   /** Signed speed through the document; positive is forward. */
@@ -117,11 +126,19 @@ function sortedIndices(list: TileList, scratch: number[]): number[] {
 
 const indexScratch: number[] = [];
 
-function addAll(encoder: DemandEncoder, list: TileList, sorted: boolean): void {
+function addAll(encoder: DemandEncoder, list: TileList, sorted: boolean, maxCount = Number.POSITIVE_INFINITY): void {
+  if (maxCount <= 0 || list.length === 0) {
+    return;
+  }
   const order = sorted ? sortedIndices(list, indexScratch) : null;
-  for (let n = 0; n < list.length; n++) {
+  let added = 0;
+  for (let n = 0; n < list.length && added < maxCount; n++) {
     const at = order === null ? n : order[n];
+    const before = encoder.tileCount;
     encoder.add(list.pages[at], list.scales[at], list.columns[at], list.rows[at]);
+    if (encoder.tileCount > before) {
+      added++;
+    }
   }
 }
 
@@ -131,7 +148,9 @@ function addAll(encoder: DemandEncoder, list: TileList, sorted: boolean): void {
  *   1. placeholders for pages on screen: quick to render, and they cover the most area;
  *   2. sharp tiles for where the reader is heading, centre outwards, unless moving too fast;
  *   3. placeholders along the direction of travel, and a couple behind;
- *   4. the screens on either side in full, when not moving fast.
+ *   4. the screens on either side in full (`+1` ahead of `-1`), when not moving fast, capped so
+ *      visible tiles + placeholders + pre-warmed neighbours never exceed `cache.capacity`
+ *      (`--tile-budget-mb`).
  */
 export function buildDemand(encoder: DemandEncoder, inputs: DemandInputs): void {
   const { widths, heights, cache, pagesPerSecond } = inputs;
@@ -151,11 +170,18 @@ export function buildDemand(encoder: DemandEncoder, inputs: DemandInputs): void 
   const travelPages = Math.ceil(Math.abs(pagesPerSecond) * LOOKAHEAD_SECONDS);
   const ahead = Math.min(MAX_LOOKAHEAD_PAGES, MIN_LOOKAHEAD_PAGES + travelPages);
   const edge = direction > 0 ? inputs.lastVisiblePage : inputs.firstVisiblePage;
+  let lookaheadPlaceholders = 0;
   const addPlaceholder = (page: number): void => {
     if (page >= 0 && page < pageCount) {
       const scale = placeholderScale(widths[page], heights[page]);
       if (cache.find(page, scale, 0, 0) < 0) {
+        const before = encoder.tileCount;
         encoder.add(page, scale, 0, 0);
+        if (encoder.tileCount > before) {
+          lookaheadPlaceholders++;
+        }
+      } else {
+        lookaheadPlaceholders++;
       }
     }
   };
@@ -169,8 +195,109 @@ export function buildDemand(encoder: DemandEncoder, inputs: DemandInputs): void 
   }
 
   if (!fast) {
-    addAll(encoder, inputs.neighbours, true);
+    const visibleCells = Math.max(
+      inputs.wanted.length,
+      inputs.visibleTileCount ?? inputs.wanted.length,
+    );
+    const visiblePagesCount = Math.max(1, inputs.lastVisiblePage - inputs.firstVisiblePage + 1);
+    const reservedLayers =
+      visibleCells + visiblePagesCount + lookaheadPlaceholders + (inputs.residentNeighbourCount ?? 0);
+    const maxNewNeighbours = Math.max(0, cache.capacity - reservedLayers);
+    addAll(encoder, inputs.neighbours, true, maxNewNeighbours);
   }
+}
+
+/**
+ * Collects display-scale tiles for the current target spread/viewport and its adjacent spreads
+ * (`+1` next ahead of `-1` previous in `paginated` mode, including `'curl'` and `'slide'`),
+ * returning `{ visibleTileCount, residentNeighbourCount }` for `--tile-budget-mb` enforcement.
+ */
+export function collectTargetAndNeighbours(params: {
+  reader: Reader;
+  planner: FramePlanner;
+  viewWidth: number;
+  viewHeight: number;
+  targetScratch: PlacedPages;
+  aroundScratch: PlacedPages;
+  wanted: TileList;
+  neighbours: TileList;
+}): { visibleTileCount: number; residentNeighbourCount: number } {
+  const { reader, planner, viewWidth, viewHeight, targetScratch, aroundScratch, wanted, neighbours } =
+    params;
+  wanted.clear();
+  neighbours.clear();
+
+  targetScratch.clear();
+  let visibleTileCount = 0;
+  const activeCurls = reader.activeCurls;
+  if (activeCurls.length > 0) {
+    // Prioritize the newest destination (`baseCurl.toScreen`) ahead of outgoing/intermediate
+    // screens so fast riffles always sharpen the landing page first.
+    const newest = activeCurls[activeCurls.length - 1];
+    const priorityBand = viewWidth + viewHeight + 1;
+    reader.placeScreenAt(newest.toScreen, targetScratch);
+    visibleTileCount += planner.collectWanted(targetScratch, viewWidth, viewHeight, wanted, 0);
+
+    targetScratch.clear();
+    if (newest.fromScreen !== newest.toScreen) {
+      reader.placeScreenAt(newest.fromScreen, targetScratch);
+    }
+    if (activeCurls.length > 1) {
+      const older = activeCurls[0];
+      if (older.fromScreen !== newest.toScreen && older.fromScreen !== newest.fromScreen) {
+        reader.placeScreenAt(older.fromScreen, targetScratch);
+      }
+    }
+    if (targetScratch.count > 0) {
+      visibleTileCount += planner.collectWanted(
+        targetScratch,
+        viewWidth,
+        viewHeight,
+        wanted,
+        priorityBand,
+      );
+    }
+  } else {
+    reader.placeTarget(targetScratch);
+    visibleTileCount = planner.collectWanted(targetScratch, viewWidth, viewHeight, wanted, 0);
+  }
+
+  let totalNeighbourCells = 0;
+  if (reader.mode.kind === 'paginated') {
+    const adjacent = reader.adjacentScreens();
+    const priorityBand = viewWidth + viewHeight + 1;
+    if (adjacent.next !== null) {
+      aroundScratch.clear();
+      reader.placeScreenAt(adjacent.next, aroundScratch);
+      totalNeighbourCells += planner.collectWanted(
+        aroundScratch,
+        viewWidth,
+        viewHeight,
+        neighbours,
+        0,
+      );
+    }
+    if (adjacent.prev !== null) {
+      aroundScratch.clear();
+      reader.placeScreenAt(adjacent.prev, aroundScratch);
+      totalNeighbourCells += planner.collectWanted(
+        aroundScratch,
+        viewWidth,
+        viewHeight,
+        neighbours,
+        priorityBand,
+      );
+    }
+  } else {
+    aroundScratch.clear();
+    reader.neighbours(aroundScratch);
+    totalNeighbourCells = planner.collectWanted(aroundScratch, viewWidth, viewHeight, neighbours, 0);
+  }
+
+  return {
+    visibleTileCount,
+    residentNeighbourCount: Math.max(0, totalNeighbourCells - neighbours.length),
+  };
 }
 
 /** Sends demand lists, one at a time, keeping only the newest while one is in flight. */

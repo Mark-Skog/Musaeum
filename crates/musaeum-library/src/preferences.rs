@@ -83,6 +83,19 @@ pub enum Motion {
     Reduce,
 }
 
+/// How paginated reading turns pages when motion is allowed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageTurnStyle {
+    /// Physical sheet curl on fixed-layout books (smooth slide on flowing books).
+    #[default]
+    Curl,
+    /// Smooth horizontal slide.
+    Slide,
+    /// Instant page swap without animation.
+    None,
+}
+
 /// Every preference, each with a value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +104,8 @@ pub struct Preferences {
     pub language: String,
     pub theme: Theme,
     pub motion: Motion,
+    /// How paginated reading turns pages when motion is not reduced.
+    pub page_turn_style: PageTurnStyle,
     /// The name annotations are signed with in a PDF, an XFDF file or a report; empty for the
     /// system's user name.
     pub annotation_author: String,
@@ -114,6 +129,7 @@ impl Default for Preferences {
             language: Locale::default().tag().to_owned(),
             theme: Theme::default(),
             motion: Motion::default(),
+            page_turn_style: PageTurnStyle::default(),
             annotation_author: String::new(),
             ocr_languages: DEFAULT_OCR_LANGUAGES.map(str::to_owned).to_vec(),
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -139,6 +155,7 @@ pub struct PreferencesPatch {
     pub language: Option<String>,
     pub theme: Option<String>,
     pub motion: Option<String>,
+    pub page_turn_style: Option<String>,
     pub annotation_author: Option<String>,
     pub ocr_languages: Option<Vec<String>>,
     pub sidebar_width: Option<i64>,
@@ -165,6 +182,11 @@ fn checked(patch: &PreferencesPatch) -> Result<Vec<(&'static str, Value)>> {
         let motion: Motion = serde_json::from_value(Value::from(motion.as_str()))
             .map_err(|_| Error::Refused(tr!(PreferenceMotionUnknown, value = motion)))?;
         rows.push(("motion", serde_json::to_value(motion)?));
+    }
+    if let Some(style) = &patch.page_turn_style {
+        let style: PageTurnStyle = serde_json::from_value(Value::from(style.as_str()))
+            .map_err(|_| Error::Refused(tr!(PreferencePageTurnUnknown, value = style)))?;
+        rows.push(("pageTurnStyle", serde_json::to_value(style)?));
     }
     if let Some(author) = &patch.annotation_author {
         rows.push(("annotationAuthor", Value::from(checked_author(author)?)));
@@ -380,6 +402,11 @@ fn apply_kept(preferences: &mut Preferences, key: &str, value: Value) {
         "motion" => {
             if let Ok(motion) = serde_json::from_value(value) {
                 preferences.motion = motion;
+            }
+        }
+        "pageTurnStyle" => {
+            if let Ok(style) = serde_json::from_value(value) {
+                preferences.page_turn_style = style;
             }
         }
         "annotationAuthor" => {

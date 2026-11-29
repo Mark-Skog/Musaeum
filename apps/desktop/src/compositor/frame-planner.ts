@@ -347,11 +347,20 @@ export class FramePlanner {
 
   /**
    * Lists the tiles at the wanted scale that `placed` would show and the cache does not have,
-   * nearest the viewport's centre first. This is what gets rendered sharp.
+   * nearest the viewport's centre first (offset by `priorityOffset` so `+1` and `-1` neighbour
+   * spreads maintain deterministic band ordering). Returns the total number of display-scale tile
+   * cells covered by `placed` (both resident and missing) for `--tile-budget-mb` accounting.
    */
-  collectWanted(placed: PlacedPages, viewWidth: number, viewHeight: number, out: TileList): void {
+  collectWanted(
+    placed: PlacedPages,
+    viewWidth: number,
+    viewHeight: number,
+    out: TileList,
+    priorityOffset = 0,
+  ): number {
     const centreX = viewWidth / 2;
     const centreY = viewHeight / 2;
+    let totalCells = 0;
     for (let at = 0; at < placed.count; at++) {
       const page = placed.pages[at];
       const scale = placed.scales[at];
@@ -370,14 +379,176 @@ export class FramePlanner {
       const lastRow = Math.min(rows - 1, Math.floor((viewHeight - 1 - pageY) / tileDevice));
       for (let y = firstRow; y <= lastRow; y++) {
         for (let x = firstColumn; x <= lastColumn; x++) {
+          totalCells++;
           if (this.cache.find(page, target, x, y) >= 0) {
             continue;
           }
           const middleX = pageX + (x + 0.5) * tileDevice;
           const middleY = pageY + (y + 0.5) * tileDevice;
-          out.add(page, target, x, y, Math.abs(middleX - centreX) + Math.abs(middleY - centreY));
+          out.add(
+            page,
+            target,
+            x,
+            y,
+            priorityOffset + Math.abs(middleX - centreX) + Math.abs(middleY - centreY),
+          );
         }
       }
     }
+    return totalCells;
+  }
+
+  /**
+   * Emits a single page's paper plate and best resident tiles (exact scale first, then finer or
+   * coarser fallback) in local `[0, 0, widthPx, heightPx]` coordinates for offscreen FBO capture,
+   * without mutating the main frame's `counters` or `missingPlaceholders`.
+   */
+  renderPageLocal(
+    frame: number,
+    page: number,
+    widthPx: number,
+    heightPx: number,
+    sink: QuadSink,
+    sourceScale?: number,
+  ): { exact: number; fallback: number; uncovered: number } {
+    if (page < 0 || page >= this.widths.length || widthPx <= 0 || heightPx <= 0) {
+      return { exact: 0, fallback: 0, uncovered: 0 };
+    }
+    const widthPt = Math.max(1, this.widths[page]);
+    const heightPt = Math.max(1, this.heights[page]);
+    const scaleX = widthPx / widthPt;
+    const scaleY = heightPx / heightPt;
+    const pixelsPerPoint = sourceScale !== undefined && sourceScale > 0 ? sourceScale : scaleX;
+    const target = wantedScale(pixelsPerPoint, widthPt, heightPt);
+    const span = TILE_SIZE / scaleFactor(target);
+    const columns = tileCount(widthPt, target);
+    const rows = tileCount(heightPt, target);
+    const scales = this.cache.scalesOf(page);
+
+    sink.plate(0, 0, widthPx, heightPx);
+
+    let exact = 0;
+    let fallback = 0;
+    let uncovered = 0;
+
+    for (let y = 0; y < rows; y++) {
+      const top = y * span;
+      const bottom = Math.min(heightPt, top + span);
+      for (let x = 0; x < columns; x++) {
+        const left = x * span;
+        const right = Math.min(widthPt, left + span);
+        const layer = this.cache.find(page, target, x, y);
+        if (layer >= 0) {
+          this.cache.touch(layer, frame);
+          sink.tile(
+            left * scaleX,
+            top * scaleY,
+            (right - left) * scaleX,
+            (bottom - top) * scaleY,
+            0,
+            0,
+            (right - left) / span,
+            (bottom - top) / span,
+            layer,
+          );
+          exact++;
+          continue;
+        }
+        if (this.drawLocalFallback(frame, page, scales, target, left, top, right, bottom, scaleX, scaleY, sink)) {
+          fallback++;
+        } else {
+          uncovered++;
+        }
+      }
+    }
+
+    return { exact, fallback, uncovered };
+  }
+
+  private drawLocalFallback(
+    frame: number,
+    page: number,
+    scales: readonly number[],
+    target: number,
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+    scaleX: number,
+    scaleY: number,
+    sink: QuadSink,
+  ): boolean {
+    let split = scales.length;
+    while (split > 0 && scales[split - 1] > target) {
+      split--;
+    }
+    for (let at = split; at < scales.length; at++) {
+      if (scales[at] > target * MAX_FINER_RATIO) {
+        break;
+      }
+      if (this.coverLocal(frame, page, scales[at], left, top, right, bottom, scaleX, scaleY, sink)) {
+        return true;
+      }
+    }
+    for (let at = split - 1; at >= 0; at--) {
+      const source = scales[at];
+      if (
+        source !== target &&
+        this.coverLocal(frame, page, source, left, top, right, bottom, scaleX, scaleY, sink)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private coverLocal(
+    frame: number,
+    page: number,
+    source: number,
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+    scaleX: number,
+    scaleY: number,
+    sink: QuadSink,
+  ): boolean {
+    const span = TILE_SIZE / scaleFactor(source);
+    const lastColumn = tileCount(this.widths[page], source) - 1;
+    const lastRow = tileCount(this.heights[page], source) - 1;
+    const firstX = Math.min(lastColumn, Math.floor(left / span));
+    const lastX = Math.min(lastColumn, Math.ceil(right / span) - 1);
+    const firstY = Math.min(lastRow, Math.floor(top / span));
+    const lastY = Math.min(lastRow, Math.ceil(bottom / span) - 1);
+    for (let y = firstY; y <= lastY; y++) {
+      for (let x = firstX; x <= lastX; x++) {
+        if (this.cache.find(page, source, x, y) < 0) {
+          return false;
+        }
+      }
+    }
+    for (let y = firstY; y <= lastY; y++) {
+      for (let x = firstX; x <= lastX; x++) {
+        const layer = this.cache.find(page, source, x, y);
+        this.cache.touch(layer, frame);
+        const cutLeft = Math.max(left, x * span);
+        const cutTop = Math.max(top, y * span);
+        const cutRight = Math.min(right, (x + 1) * span);
+        const cutBottom = Math.min(bottom, (y + 1) * span);
+        sink.tile(
+          cutLeft * scaleX,
+          cutTop * scaleY,
+          (cutRight - cutLeft) * scaleX,
+          (cutBottom - cutTop) * scaleY,
+          (cutLeft - x * span) / span,
+          (cutTop - y * span) / span,
+          (cutRight - x * span) / span,
+          (cutBottom - y * span) / span,
+          layer,
+        );
+      }
+    }
+    return true;
   }
 }

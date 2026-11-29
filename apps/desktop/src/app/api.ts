@@ -3,7 +3,10 @@
 import type { RegionSelection } from '../compositor/annotator';
 import { invoke } from '@tauri-apps/api/core';
 
+import type { PageTurnStyle } from '../protocol';
 import type { FlowMode, SectionPlan } from '../reader/messages';
+
+export type { PageTurnStyle };
 
 export interface RootSummary {
   id: number;
@@ -469,6 +472,8 @@ export interface Preferences {
   language: string;
   theme: ThemeChoice;
   motion: MotionChoice;
+  /** How paginated reading turns pages when motion is not reduced. */
+  pageTurnStyle: PageTurnStyle;
   /** The name annotations are signed with; empty for the system's user name. */
   annotationAuthor: string;
   /** The OCR's languages, as Tesseract names them, in order. */

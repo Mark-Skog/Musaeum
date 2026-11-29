@@ -24,6 +24,11 @@ export const preferences: Record<keyof typeof pt, string> = {
   'prefs.motion.state.full': 'full',
   'prefs.motion.reduce': 'Always reduced',
   'prefs.motion.hint': 'Reduced: pages turn without animation, and the library and the reader change without transitions.',
+  'prefs.pageTurn.label': 'Page turn',
+  'prefs.pageTurn.curl': 'Physical curl',
+  'prefs.pageTurn.slide': 'Slide',
+  'prefs.pageTurn.none': 'None',
+  'prefs.pageTurn.hint': 'Physical curl applies to fixed-page books (PDF, comics and DjVu), using a smooth slide in other formats; reduced motion turns animations off without changing this choice.',
 
   'prefs.sidebar.heading': 'Sidebar',
   'prefs.sidebar.showEmpty': 'Show empty sections in sidebar',

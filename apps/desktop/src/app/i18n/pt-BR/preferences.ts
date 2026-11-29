@@ -22,6 +22,11 @@ export const preferences = {
   'prefs.motion.state.full': 'completo',
   'prefs.motion.reduce': 'Sempre reduzido',
   'prefs.motion.hint': 'Reduzido: a página vira sem animação, e a biblioteca e o leitor mudam sem transições.',
+  'prefs.pageTurn.label': 'Virada de página',
+  'prefs.pageTurn.curl': 'Folha física',
+  'prefs.pageTurn.slide': 'Deslize',
+  'prefs.pageTurn.none': 'Nenhuma',
+  'prefs.pageTurn.hint': 'A dobra física vale em livros de página fixa (PDF, quadrinhos e DjVu), usando deslize suave nos demais formatos; o movimento reduzido desativa animações sem alterar essa escolha.',
 
   'prefs.sidebar.heading': 'Barra lateral',
   'prefs.sidebar.showEmpty': 'Mostrar seções vazias na barra lateral',

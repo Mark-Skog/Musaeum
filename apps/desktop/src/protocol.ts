@@ -86,6 +86,13 @@ export function tileBaseUrl(sessionId: number): string {
   return `http://tile.localhost/${sessionId}`;
 }
 
+/** How paginated reading turns pages when motion is allowed. */
+export type PageTurnStyle = 'curl' | 'slide' | 'none';
+
+export function isPageTurnStyle(value: unknown): value is PageTurnStyle {
+  return value === 'curl' || value === 'slide' || value === 'none';
+}
+
 /** Where the reader was, as `reading_state` keeps it. */
 export interface SavedReadingState {
   page: number;

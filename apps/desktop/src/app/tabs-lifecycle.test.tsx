@@ -82,6 +82,7 @@ vi.mock('./preferences/store', () => ({
   isMotionReduced: () => true,
   onMotionChange: () => () => {},
   currentPreferences: () => null,
+  usePreferences: () => null,
   updatePreferences: async () => null,
 }));
 
@@ -236,6 +237,7 @@ vi.mock('../fixed/fixed-reader', () => {
 
     send(): void {}
     setReducedMotion(): void {}
+    setPageTurnStyle(): void {}
     setTool(tool: string): void {
       this.toolsSet.push(tool);
     }
@@ -401,6 +403,11 @@ vi.mock('./reader/flow-reader', () => {
     }
     setAnimated(animated: boolean): void {
       this.animated = animated;
+    }
+    setPageTurnStyle(_style: string, animationPreference?: boolean): void {
+      if (animationPreference !== undefined) {
+        this.animated = animationPreference;
+      }
     }
     setReducedMotion(): void {}
     setLanguage(): void {}

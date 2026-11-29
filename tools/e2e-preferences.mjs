@@ -306,7 +306,8 @@ async function run(work) {
     const defaults = await main.evaluate('window.musaeumApp.preferences().preferences');
     step(
       'the defaults: pt-BR, the system theme and motion, no author, OCR in por and eng, nothing written',
-      defaults.language === 'pt-BR' && defaults.theme === 'system' && defaults.motion === 'system' && defaults.annotationAuthor === '' &&
+      defaults.language === 'pt-BR' && defaults.theme === 'system' && defaults.motion === 'system' &&
+        defaults.pageTurnStyle === 'curl' && defaults.annotationAuthor === '' &&
         JSON.stringify(defaults.ocrLanguages) === '["por","eng"]' && !existsSync(preferencesFile),
       { defaults, written: existsSync(preferencesFile) },
     );
@@ -339,6 +340,19 @@ async function run(work) {
     await waitFor(main, "document.documentElement.dataset.motion !== 'reduce' || matchMedia('(prefers-reduced-motion: reduce)').matches", { timeoutMs: 5000, what: 'motion again' });
     const moving = await main.evaluate("getComputedStyle(document.querySelector('#prefs-close')).transitionDuration");
     step('reduced motion takes every transition away, and the system\'s choice gives them back', still.split(',').every((part) => part.trim() === '0s') && moving !== still, { still, moving });
+
+    // 4b. Page-turn style radio group in the dialog: curl, slide and none.
+    await click(main, '#prefs-page-turn-slide');
+    const choseSlide = await waitFor(main, "window.musaeumApp.preferences()?.preferences?.pageTurnStyle === 'slide'", { timeoutMs: 5000, what: 'slide page turn' }).catch(() => false);
+    await click(main, '#prefs-page-turn-none');
+    const choseNone = await waitFor(main, "window.musaeumApp.preferences()?.preferences?.pageTurnStyle === 'none'", { timeoutMs: 5000, what: 'none page turn' }).catch(() => false);
+    await click(main, '#prefs-page-turn-curl');
+    const choseCurl = await waitFor(main, "window.musaeumApp.preferences()?.preferences?.pageTurnStyle === 'curl'", { timeoutMs: 5000, what: 'curl page turn' }).catch(() => false);
+    step('the three page-turn styles (curl, slide, none) can be chosen in the Preferences', choseSlide === true && choseNone === true && choseCurl === true, {
+      choseSlide,
+      choseNone,
+      choseCurl,
+    });
 
     // 5. The author, typed and saved.
     await typeInto(main, 'input#prefs-author, #prefs-author input', 'Ana Lima');
@@ -423,16 +437,30 @@ async function run(work) {
       await waitFor(main, "window.musaeumApp.reader()?.status?.mode === 'paginated'", { timeoutMs: 8000, what: 'paginated' });
     }
     const before = await waitFor(main, 'window.musaeumApp.reader()?.status', { timeoutMs: 5000 });
+    await setPreferences(main, { pageTurnStyle: 'slide' });
+    const statusSlide = await waitFor(main, "(() => { const s = window.musaeumApp.reader()?.status; return s && s.pageTurnStyle === 'slide' && s.animating === true ? s : null; })()", { timeoutMs: 8000, what: 'slide turn in reader' }).catch(() => null);
+    await setPreferences(main, { pageTurnStyle: 'none' });
+    const statusNone = await waitFor(main, "(() => { const s = window.musaeumApp.reader()?.status; return s && s.pageTurnStyle === 'none' && s.animating === false ? s : null; })()", { timeoutMs: 8000, what: 'no turn in reader' }).catch(() => null);
+    await setPreferences(main, { pageTurnStyle: 'curl' });
+    const statusCurl = await waitFor(main, "(() => { const s = window.musaeumApp.reader()?.status; return s && s.pageTurnStyle === 'curl' && s.animating === true ? s : null; })()", { timeoutMs: 8000, what: 'curl turn in reader' }).catch(() => null);
+    step('page-turn styles apply live in the open fixed reader (curl, slide, none)', statusSlide !== null && statusNone !== null && statusCurl !== null, {
+      statusSlide,
+      statusNone,
+      statusCurl,
+    });
+
     await setPreferences(main, { motion: 'reduce' });
-    const reduced = await waitFor(main, "(() => { const s = window.musaeumApp.reader()?.status; return s && s.animating === false ? s : null; })()", { timeoutMs: 8000, what: 'the page turns to stop' }).catch(() => null);
+    const reduced = await waitFor(main, "(() => { const s = window.musaeumApp.reader()?.status; return s && s.animating === false && s.pageTurnStyle === 'none' ? s : null; })()", { timeoutMs: 8000, what: 'the page turns to stop' }).catch(() => null);
+    const savedStyleUnderReduce = await main.evaluate('window.musaeumApp.preferences().preferences.pageTurnStyle');
     await setPreferences(main, { motion: 'system' });
-    const restored = await waitFor(main, `(() => { const s = window.musaeumApp.reader()?.status; return s && s.animating === ${before.animationPreference} ? s : null; })()`, {
+    const restored = await waitFor(main, `(() => { const s = window.musaeumApp.reader()?.status; return s && s.animating === ${before.animationPreference} && s.pageTurnStyle === 'curl' ? s : null; })()`, {
       timeoutMs: 8000,
       what: 'the page turns as the person chose',
     }).catch(() => null);
-    step('reduced motion stops the fixed reader\'s page turns and keeps the person\'s own choice', reduced !== null && reduced.animationPreference === before.animationPreference && restored !== null, {
+    step('reduced motion stops the fixed reader\'s page turns and keeps the person\'s own choice', reduced !== null && reduced.animationPreference === before.animationPreference && savedStyleUnderReduce === 'curl' && restored !== null, {
       before,
       reduced,
+      savedStyleUnderReduce,
       restored,
     });
 
@@ -530,8 +558,8 @@ async function run(work) {
     );
     step('after clearing, the focus is back on its button, and Escape closes the Preferences', focusAfterClear === 'prefs-cache-clear' && closedAfterClear === true, { focusAfterClear });
 
-    // 10. What will be read again: English, dark, reduced motion, the author, OCR in eng only.
-    await setPreferences(main, { language: 'en', theme: 'dark', motion: 'reduce', ocrLanguages: ['eng'] });
+    // 10. What will be read again: English, dark, reduced motion, slide page turn, the author, OCR in eng only.
+    await setPreferences(main, { language: 'en', theme: 'dark', motion: 'reduce', pageTurnStyle: 'slide', ocrLanguages: ['eng'] });
     await click(main, '#back-to-library');
     await waitForLibrary(main);
   } finally {
@@ -547,7 +575,7 @@ async function run(work) {
     const page = await main.evaluate("({ lang: document.documentElement.lang, theme: document.documentElement.dataset.theme ?? null, motion: document.documentElement.dataset.motion ?? null, bg: getComputedStyle(document.body).backgroundColor, button: document.querySelector('#library-actions')?.getAttribute('aria-label') ?? null })");
     step(
       'opened again: every preference kept, and the page in English, dark and still from the start',
-      kept.language === 'en' && kept.theme === 'dark' && kept.motion === 'reduce' && kept.annotationAuthor === 'Ana Lima' && JSON.stringify(kept.ocrLanguages) === '["eng"]' &&
+      kept.language === 'en' && kept.theme === 'dark' && kept.motion === 'reduce' && kept.pageTurnStyle === 'slide' && kept.annotationAuthor === 'Ana Lima' && JSON.stringify(kept.ocrLanguages) === '["eng"]' &&
         page.lang === 'en' && page.theme === 'dark' && page.motion === 'reduce' && page.bg === 'rgb(24, 25, 27)' && page.button === EN['library.actions.label'],
       { kept, page },
     );

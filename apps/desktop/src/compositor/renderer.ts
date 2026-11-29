@@ -5,7 +5,20 @@
  */
 
 import { TILE_SIZE } from '../protocol';
+import type { CurlGeometry } from './curl-math';
+import { CurlShaderPipeline } from './curl-shader';
 import type { QuadSink } from './frame-planner';
+import {
+  type CapturedSpreadFbos,
+  captureSpreadFbos,
+  DEFAULT_PAGE_FBO_IDLE_MS,
+  PageFboPool,
+  type PageFboSlot,
+  type PageFboSlotId,
+  type PageRectCss,
+  sampleBorderPaperColor,
+  type SpreadFboCaptureDeps,
+} from './page-fbo';
 import { layersForBudget } from './tile-cache';
 
 const VERTEX_SHADER = `#version 300 es
@@ -86,7 +99,7 @@ uniform float u_paperLevel;
 out vec4 o_color;
 void main() {
   vec3 under = texelFetch(u_frame, ivec2(gl_FragCoord.xy), 0).rgb;
-  vec3 paper = textureLod(u_frame, gl_FragCoord.xy / u_viewport, u_paperLevel).rgb;
+  vec3 paper = textureLod(u_frame, gl_FragCoord.xy / vec2(textureSize(u_frame, 0)), u_paperLevel).rgb;
   float luminance = dot(paper, vec3(0.299, 0.587, 0.114));
   float light = smoothstep(0.30, 0.60, luminance);
   o_color = vec4(mix(max(under, v_dark), min(under, v_light), light), 1.0);
@@ -128,6 +141,7 @@ export class TileRenderer implements QuadSink {
   private markVertexArray: WebGLVertexArrayObject | null = null;
   private markBuffer: WebGLBuffer | null = null;
   private markViewportUniform: WebGLUniformLocation | null = null;
+  private curlShader: CurlShaderPipeline | null = null;
   private readonly contextListeners = new AbortController();
   private destroyed = false;
   /** Marks dropped because a frame had more than `MAX_MARKS`. Should stay at zero. */
@@ -137,6 +151,8 @@ export class TileRenderer implements QuadSink {
   readonly gpuName: string;
   /** Layers in the texture array: as many as the budget pays for and the GPU allows. */
   readonly layers: number;
+  /** Offscreen page FBO pool (up to 6 RGBA8 textures) for physical page-curl transitions. */
+  readonly pageFboPool: PageFboPool;
 
   constructor(
     private readonly canvas: OffscreenCanvas,
@@ -156,6 +172,7 @@ export class TileRenderer implements QuadSink {
       throw new Error('WebGL2 is not available on OffscreenCanvas');
     }
     this.gl = gl;
+    this.pageFboPool = new PageFboPool(gl);
 
     const maxLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number;
     this.layers = layersForBudget(budgetBytes, maxLayers);
@@ -172,6 +189,8 @@ export class TileRenderer implements QuadSink {
           return;
         }
         event.preventDefault();
+        this.pageFboPool.resetAfterContextLoss();
+        this.curlShader?.resetAfterContextLoss();
         onContextLost();
       },
       { signal },
@@ -259,6 +278,15 @@ export class TileRenderer implements QuadSink {
     gl.enableVertexAttribArray(3);
     gl.vertexAttribPointer(3, 3, gl.FLOAT, false, markStride, 44);
     gl.vertexAttribDivisor(3, 1);
+
+    if (this.curlShader === null) {
+      this.curlShader = new CurlShaderPipeline(gl, linkProgram);
+    } else {
+      this.curlShader.recreate(linkProgram);
+    }
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
     gl.bindVertexArray(this.tileVertexArray);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.tileBuffer);
     gl.useProgram(program);
@@ -279,10 +307,10 @@ export class TileRenderer implements QuadSink {
   }
 
   /** Gives the frame texture the canvas's size, when that changed. */
-  private fitFrame(): void {
+  private fitFrame(targetWidth?: number, targetHeight?: number): void {
     const { gl } = this;
-    const width = Math.max(1, this.canvas.width);
-    const height = Math.max(1, this.canvas.height);
+    const width = Math.max(1, targetWidth ?? this.canvas.width);
+    const height = Math.max(1, targetHeight ?? this.canvas.height);
     if (this.frame === null || (width === this.frameWidth && height === this.frameHeight)) {
       return;
     }
@@ -307,6 +335,12 @@ export class TileRenderer implements QuadSink {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.frameWidth = width;
     this.frameHeight = height;
+  }
+
+  private ensureFrameCapacity(minWidth: number, minHeight: number): void {
+    if (minWidth > this.frameWidth || minHeight > this.frameHeight) {
+      this.fitFrame(Math.max(this.frameWidth, minWidth), Math.max(this.frameHeight, minHeight));
+    }
   }
 
   /** Copies one tile to the GPU. The array accepts both normal and shared buffers. */
@@ -446,6 +480,7 @@ export class TileRenderer implements QuadSink {
     const { gl } = this;
     const width = this.canvas.width;
     const height = this.canvas.height;
+    gl.viewport(0, 0, width, height);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.frame);
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (this.quadCount > 0) {
@@ -478,6 +513,175 @@ export class TileRenderer implements QuadSink {
   }
 
   /**
+   * Renders a single page (tiles + all `Annotator` highlights, underlines, boxes and strokes) into
+   * the managed `PageFboPool` slot in local `[0, 0, width, height]` coordinates, extracts a safe
+   * border `paperColor`, and restores `null` framebuffer + main viewport.
+   */
+  renderPageToFbo(
+    slot: PageFboSlotId,
+    pageIndex: number,
+    pageRectCss: PageRectCss,
+    dpr: number,
+    drawTilesAndAnnotations: (sink: TileRenderer, width: number, height: number) => boolean | void,
+    options?: {
+      revisionKey?: string;
+      nowMs?: number;
+      skipIfCurrent?: boolean;
+      preservePages?: ReadonlySet<number>;
+    },
+  ): PageFboSlot {
+    if (this.destroyed) {
+      throw new Error('TileRenderer has been destroyed');
+    }
+    const mainWidth = Math.max(1, this.canvas.width);
+    const mainHeight = Math.max(1, this.canvas.height);
+
+    return this.pageFboPool.renderPageToFbo(
+      slot,
+      pageIndex,
+      pageRectCss,
+      dpr,
+      (ctx) => {
+        const { gl } = this;
+        this.quadCount = 0;
+        this.markCount = 1;
+        const hasTilePixels = drawTilesAndAnnotations(this, ctx.width, ctx.height);
+
+        gl.useProgram(this.tileProgram);
+        gl.bindVertexArray(this.tileVertexArray);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.tileBuffer);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tileTexture);
+
+        if (this.markCount <= 1) {
+          // Fast path when the page has no marks: draw tiles directly into `ctx.fbo`.
+          if (this.quadCount > 0) {
+            gl.uniform2f(this.viewportUniform, ctx.width, ctx.height);
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.quads, 0, this.quadCount * FLOATS_PER_QUAD);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.quadCount);
+          }
+          this.quadCount = 0;
+          this.markCount = 1;
+          if (hasTilePixels === false) {
+            return [PAPER_COLOR[0], PAPER_COLOR[1], PAPER_COLOR[2]];
+          }
+          return sampleBorderPaperColor(gl, ctx.width, ctx.height, PAPER_COLOR);
+        }
+
+        // Two-pass composition when the page has annotations: tiles into `this.frame`, mipmap for
+        // adaptive light/dark highlighter blending, then copy + marks into `ctx.fbo`.
+        this.ensureFrameCapacity(ctx.width, ctx.height);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.frame);
+        gl.viewport(0, 0, ctx.width, ctx.height);
+        gl.clearColor(PAPER_COLOR[0], PAPER_COLOR[1], PAPER_COLOR[2], 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        if (this.quadCount > 0) {
+          gl.uniform2f(this.viewportUniform, ctx.width, ctx.height);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.quads, 0, this.quadCount * FLOATS_PER_QUAD);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.quadCount);
+        }
+        this.quadCount = 0;
+
+        // Extract paper color from the raw tiles before marks near margins are blended over them.
+        const paperColor = sampleBorderPaperColor(gl, ctx.width, ctx.height, PAPER_COLOR);
+
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.frameTexture);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.activeTexture(gl.TEXTURE0);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, ctx.fbo);
+        gl.viewport(0, 0, ctx.width, ctx.height);
+        if (this.markProgram !== null) {
+          this.write(
+            0,
+            [0, 0, ctx.width, 0, ctx.width, ctx.height, 0, ctx.height],
+            COPY_LIGHT,
+            COPY_DARK,
+          );
+          gl.useProgram(this.markProgram);
+          gl.bindVertexArray(this.markVertexArray);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.markBuffer);
+          gl.uniform2f(this.markViewportUniform, ctx.width, ctx.height);
+          gl.uniform1f(this.markPaperLevelUniform, this.paperLevel);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.marks, 0, this.markCount * FLOATS_PER_MARK);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.markCount);
+          gl.useProgram(this.tileProgram);
+          gl.bindVertexArray(this.tileVertexArray);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.tileBuffer);
+        }
+        this.markCount = 1;
+        return paperColor;
+      },
+      {
+        revisionKey: options?.revisionKey,
+        nowMs: options?.nowMs,
+        skipIfCurrent: options?.skipIfCurrent,
+        preservePages: options?.preservePages,
+        mainViewport: [0, 0, mainWidth, mainHeight],
+        restoreClearColor: [BACKDROP_COLOR[0], BACKDROP_COLOR[1], BACKDROP_COLOR[2], 1],
+      },
+    );
+  }
+
+  /**
+   * Releases page FBO textures/framebuffers unused for `idleTimeoutMs` (`2000` ms by default) so
+   * static reading holds `0 bytes` of FBO VRAM, and shrinks `frameTexture` back to canvas size if
+   * an oversized page FBO had temporarily grown it.
+   */
+  releaseIdlePageFbos(nowMs: number, idleTimeoutMs = DEFAULT_PAGE_FBO_IDLE_MS): number {
+    if (this.destroyed) {
+      return 0;
+    }
+    const released = this.pageFboPool.releaseIdle(nowMs, idleTimeoutMs);
+    const canvasW = Math.max(1, this.canvas.width);
+    const canvasH = Math.max(1, this.canvas.height);
+    if (
+      this.pageFboPool.activeSlotCount === 0 &&
+      (this.frameWidth !== canvasW || this.frameHeight !== canvasH)
+    ) {
+      this.fitFrame(canvasW, canvasH);
+    }
+    return released;
+  }
+
+  /**
+   * Captures (or incrementally updates on mid-drag sharp-tile arrivals) offscreen page FBOs for
+   * `currSpreadIndex` and `nextSpreadIndex`.
+   */
+  captureSpreadFbos(
+    deps: Omit<SpreadFboCaptureDeps, 'renderer'>,
+    currSpreadIndex: number,
+    nextSpreadIndex?: number | null,
+    options?: { overlay?: boolean; preservePages?: ReadonlySet<number> },
+  ): CapturedSpreadFbos {
+    return captureSpreadFbos({ ...deps, renderer: this }, currSpreadIndex, nextSpreadIndex, options);
+  }
+
+  /**
+   * Draws one physical page-curl frame directly to the main canvas from `CapturedSpreadFbos` and
+   * `CurlGeometry` (opaque base pass when `overlayOnly === false`, alpha-blended upper leaf when
+   * `overlayOnly === true`), then restores the tile program and unit-0 texture array bindings.
+   */
+  renderCurlFrame(fbos: CapturedSpreadFbos, geometry: CurlGeometry, overlayOnly = false): void {
+    if (this.destroyed || this.curlShader === null) {
+      return;
+    }
+    this.quadCount = 0;
+    this.markCount = 1;
+    const width = Math.max(1, this.canvas.width);
+    const height = Math.max(1, this.canvas.height);
+    this.curlShader.draw(width, height, fbos, geometry, BACKDROP_COLOR, overlayOnly);
+
+    const { gl } = this;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tileTexture);
+    gl.useProgram(this.tileProgram);
+    gl.bindVertexArray(this.tileVertexArray);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.tileBuffer);
+  }
+
+  /**
    * Explicitly deletes all GPU textures, buffers, vertex arrays, shader programs and framebuffers,
    * shrinks the `OffscreenCanvas` to `0x0`, and releases the WebGL2 context immediately without
    * triggering a spurious `webglcontextrestored` cycle.
@@ -490,6 +694,10 @@ export class TileRenderer implements QuadSink {
     this.contextListeners.abort();
     this.quadCount = 0;
     this.markCount = 1;
+
+    this.pageFboPool.destroy();
+    this.curlShader?.destroy();
+    this.curlShader = null;
 
     const { gl } = this;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);

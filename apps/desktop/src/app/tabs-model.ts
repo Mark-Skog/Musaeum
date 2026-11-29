@@ -5,6 +5,7 @@
  */
 
 import type { Tool } from '../compositor/annotator';
+import type { PageTurnStyle } from '../protocol';
 import type { FlowMode } from '../reader/messages';
 import type { ReadingStyle } from '../reader/typography';
 import type { AnnotationKind, BookRow, ReaderTarget } from './api';
@@ -39,6 +40,8 @@ export interface ReaderTabSnapshot {
   readonly layout: 'fixed' | 'flow';
   readonly mode?: FlowMode;
   readonly pageTurnAnimation?: boolean;
+  readonly pageTurnStyle?: PageTurnStyle;
+  readonly pageTurnOverride?: boolean;
   // Fixed-layout state (PDF / DjVu / CBZ / CBR / images)
   readonly page?: number;
   readonly pageCount?: number;
@@ -73,6 +76,48 @@ export function deriveFixedFitMode(mode: FlowMode, zoom: number): FixedFitMode {
     return mode === 'continuous' ? 'width' : 'page';
   }
   return 'manual';
+}
+
+export interface PageTurnResolution {
+  /** Style chosen for this tab before reduced-motion override (`'curl' | 'slide' | 'none'`). */
+  readonly chosenStyle: PageTurnStyle;
+  /** Effective style sent to fixed/flow readers (`'none'` whenever `reducedMotion` is active). */
+  readonly effectiveStyle: PageTurnStyle;
+  /** Whether page-turn animation is enabled as the user's choice for this tab. */
+  readonly animationPreference: boolean;
+}
+
+/** Restores a non-none turn style when toggling animation ON via `A` (`'curl'` when global is `'none'`). */
+export function resolveRestoredTurnStyle(globalStyle: PageTurnStyle): 'curl' | 'slide' {
+  return globalStyle === 'slide' ? 'slide' : 'curl';
+}
+
+/**
+ * Derives the tab's chosen and effective `PageTurnStyle` from the global preference, reduced-motion
+ * state, per-tab `A` shortcut override, and optional persisted `reading_state` animation flag.
+ */
+export function deriveTabPageTurn(params: {
+  globalStyle: PageTurnStyle;
+  reducedMotion: boolean;
+  tabOverride?: boolean | null;
+  savedAnimation?: boolean | null;
+}): PageTurnResolution {
+  const { globalStyle, reducedMotion, tabOverride, savedAnimation } = params;
+  let chosenStyle: PageTurnStyle;
+  if (tabOverride === false) {
+    chosenStyle = 'none';
+  } else if (tabOverride === true) {
+    chosenStyle = resolveRestoredTurnStyle(globalStyle);
+  } else if (globalStyle === 'none') {
+    chosenStyle = 'none';
+  } else if (savedAnimation === false) {
+    chosenStyle = 'none';
+  } else {
+    chosenStyle = globalStyle;
+  }
+  const animationPreference = chosenStyle !== 'none';
+  const effectiveStyle: PageTurnStyle = reducedMotion ? 'none' : chosenStyle;
+  return { chosenStyle, effectiveStyle, animationPreference };
 }
 
 /** Resolves the numeric zoom factor to restore for a fixed-layout tab snapshot. */

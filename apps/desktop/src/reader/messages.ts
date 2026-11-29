@@ -6,8 +6,11 @@
  * again, and what the benchmark needs, which is not there outside a benchmark.
  */
 
+import { isPageTurnStyle, type PageTurnStyle } from '../protocol';
 import type { FlowMark } from './annotations';
 import { isReadingStyle, type ReadingStyle } from './typography';
+
+export type { PageTurnStyle };
 
 export type ReaderScenario = 'interactive' | 'layout' | 'security' | 'memory' | 'smoke';
 
@@ -39,6 +42,7 @@ export type ToReader =
       type: 'open';
       mode: FlowMode;
       animated: boolean;
+      pageTurnStyle?: PageTurnStyle;
       style: ReadingStyle;
       position: string | null;
       sections: SectionPlan[];
@@ -49,6 +53,7 @@ export type ToReader =
     }
   | { type: 'set-mode'; mode: FlowMode }
   | { type: 'set-animation'; animated: boolean }
+  | { type: 'set-page-turn-style'; pageTurnStyle: PageTurnStyle }
   | { type: 'set-reduced-motion'; on: boolean }
   /** The language changed: the frames' titles, as in `open`. */
   | { type: 'set-section-title'; template: string }
@@ -257,6 +262,7 @@ export function isToReader(data: unknown): data is ToReader {
       return (
         (message.mode === 'paginated' || message.mode === 'continuous') &&
         typeof message.animated === 'boolean' &&
+        (message.pageTurnStyle === undefined || isPageTurnStyle(message.pageTurnStyle)) &&
         isReadingStyle(message.style) &&
         (message.position === null || typeof message.position === 'string') &&
         Array.isArray(message.sections)
@@ -265,6 +271,12 @@ export function isToReader(data: unknown): data is ToReader {
       return message.mode === 'paginated' || message.mode === 'continuous';
     case 'set-animation':
       return typeof message.animated === 'boolean';
+    case 'set-page-turn-style':
+      return isPageTurnStyle(message.pageTurnStyle);
+    case 'set-reduced-motion':
+      return typeof message.on === 'boolean';
+    case 'set-section-title':
+      return typeof message.template === 'string';
     case 'set-style':
       return isReadingStyle(message.style);
     case 'go-to':

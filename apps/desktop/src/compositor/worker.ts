@@ -20,7 +20,12 @@ import {
   tileBaseUrl,
 } from '../protocol';
 import { SabRingConsumer } from '../sab-ring';
-import { buildDemand, DemandEncoder, DemandSender } from './demand';
+import {
+  buildDemand,
+  collectTargetAndNeighbours,
+  DemandEncoder,
+  DemandSender,
+} from './demand';
 import {
   type Delivery,
   DirectDelivery,
@@ -28,7 +33,12 @@ import {
   RingDelivery,
   type TileConsumer,
 } from './delivery';
-import { FramePlanner, TileList, wantedScale } from './frame-planner';
+import {
+  FramePlanner,
+  type QuadSink,
+  TileList,
+  wantedScale,
+} from './frame-planner';
 import { Annotator } from './annotator';
 import { parseGeometry } from './layout';
 import type {
@@ -40,6 +50,7 @@ import type {
   ToWorker,
 } from './messages';
 import { Reader, type ReadingSnapshot } from './reader';
+import { type CapturedSpreadFbos, DEFAULT_PAGE_FBO_IDLE_MS } from './page-fbo';
 import { TileRenderer } from './renderer';
 import type { PageLayoutHint } from './spreads';
 import { defaultBudgetBytes, TileCache } from './tile-cache';
@@ -62,6 +73,11 @@ const IDLE_AFTER_MS = 400;
 const SAVE_AFTER_MS = 400;
 const HUD_INTERVAL_MS = 500;
 const CLOCK_SAMPLES = 16;
+
+const NOOP_QUAD_SINK: QuadSink = {
+  plate(): void {},
+  tile(): void {},
+};
 
 function post(message: FromWorker): void {
   scope.postMessage(message);
@@ -116,6 +132,7 @@ class Compositor {
   private readonly around = new PlacedPages(64);
   private readonly wanted = new TileList(2048);
   private readonly neighbours = new TileList(2048);
+  private readonly overlayPreservePages = new Set<number>();
   private readonly annotator: Annotator;
 
   private viewWidth: number;
@@ -124,6 +141,7 @@ class Compositor {
   private frameNumber = 0;
   private frameScheduled = false;
   private rafId = 0;
+  private fboIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private lastFrameTime = 0;
   private lastActivityTime = 0;
   private contextLost = false;
@@ -241,11 +259,13 @@ class Compositor {
         reader.key(message.key, message.ctrl, message.shift, now);
         break;
       case 'pointer': {
-        // A press on text selects; anywhere else it pans, as it always did.
+        // A press on text selects; anywhere else it pans (or slides in `'slide'` mode).
         const placed = this.current;
         if (message.phase === 'down') {
           if (!this.annotator.pointerDown(message.x, message.y, now, placed)) {
-            reader.pointerDown(message.x, message.y, now);
+            if (reader.effectivePageTurnStyle !== 'curl' || reader.canPanCurrentScreen()) {
+              reader.pointerDown(message.x, message.y, now);
+            }
           }
         } else if (message.phase === 'move') {
           if (!this.annotator.pointerMove(message.x, message.y, placed)) {
@@ -256,6 +276,18 @@ class Compositor {
         }
         break;
       }
+      case 'pointer-curl-start':
+        reader.pointerCurlStart(message.x, message.y, now);
+        break;
+      case 'pointer-curl-move':
+        reader.pointerCurlMove(message.x, message.y, now);
+        break;
+      case 'pointer-curl-end':
+        reader.pointerCurlEnd(message.x, message.y, now);
+        break;
+      case 'pointer-curl-cancel':
+        reader.pointerCurlCancel(now);
+        break;
       case 'chars':
         this.annotator.setChars(message.page, message.buffer);
         break;
@@ -286,6 +318,9 @@ class Compositor {
       case 'set-animation':
         reader.setAnimation(message.on);
         break;
+      case 'set-page-turn-style':
+        reader.setPageTurnStyle(message.pageTurnStyle, message.animationPreference);
+        break;
       case 'set-reduced-motion':
         reader.setReducedMotion(message.on);
         break;
@@ -293,7 +328,13 @@ class Compositor {
         reader.setSpreads(message.spreads);
         break;
       case 'turn':
-        reader.turn(message.step);
+        reader.turn(message.step, now);
+        break;
+      case 'turn-hold-start':
+        reader.turnHoldStart(message.step, now);
+        break;
+      case 'turn-hold-stop':
+        reader.turnHoldStop(now);
         break;
       case 'go-to-page':
         if (Number.isSafeInteger(message.page) && message.page >= 0 && message.page < reader.pageCount) {
@@ -351,6 +392,10 @@ class Compositor {
     if (this.rafId !== 0) {
       scope.cancelAnimationFrame(this.rafId);
       this.rafId = 0;
+    }
+    if (this.fboIdleTimer !== null) {
+      clearTimeout(this.fboIdleTimer);
+      this.fboIdleTimer = null;
     }
     this.delivery.stop();
     this.cache.clear();
@@ -451,10 +496,13 @@ class Compositor {
     this.rafId = 0;
     this.frameScheduled = false;
     if (this.destroyed || this.contextLost) {
+      // The loop stops here until something wakes it: the wait is not animation time.
+      this.parkClock();
       return;
     }
     const workStarted = performance.now();
     this.frameNumber++;
+    // The first frame after the loop parked has no interval: the pause was not a frame.
     const frameInterval = this.lastFrameTime > 0 ? now - this.lastFrameTime : 0;
     this.lastFrameTime = now;
 
@@ -477,15 +525,78 @@ class Compositor {
       after.v !== before.v ||
       after.u !== before.u;
 
-    this.current.clear();
-    this.reader.placeCurrent(this.current);
+    const activeCurls = this.reader.activeCurls;
     const { viewWidth, viewHeight } = this;
-    this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, this.renderer);
-    // Marks and the selection go over the very pages this frame drew.
-    this.annotator.want(this.current, now);
-    this.annotator.draw(this.renderer, this.current);
-    this.updateDemand(now);
-    this.renderer.flush();
+    if (activeCurls.length > 0) {
+      const baseCurl = activeCurls[activeCurls.length - 1];
+      const overlayCurl = activeCurls.length > 1 ? activeCurls[0] : null;
+
+      this.current.clear();
+      this.reader.placeScreenAt(baseCurl.toScreen, this.current);
+      if (baseCurl.fromScreen !== baseCurl.toScreen) {
+        this.reader.placeScreenAt(baseCurl.fromScreen, this.current);
+      }
+      if (overlayCurl !== null) {
+        if (
+          overlayCurl.toScreen !== baseCurl.toScreen &&
+          overlayCurl.toScreen !== baseCurl.fromScreen
+        ) {
+          this.reader.placeScreenAt(overlayCurl.toScreen, this.current);
+        }
+        if (
+          overlayCurl.fromScreen !== baseCurl.toScreen &&
+          overlayCurl.fromScreen !== baseCurl.fromScreen &&
+          overlayCurl.fromScreen !== overlayCurl.toScreen
+        ) {
+          this.reader.placeScreenAt(overlayCurl.fromScreen, this.current);
+        }
+      }
+      // Keep LRU touches, missing-placeholder tracking and counters fresh without emitting quads.
+      this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, NOOP_QUAD_SINK);
+      this.annotator.want(this.current, now);
+
+      let preservePages: ReadonlySet<number> | undefined;
+      if (overlayCurl !== null) {
+        this.overlayPreservePages.clear();
+        const rows = this.reader.spreadRows;
+        for (const scr of [overlayCurl.fromScreen, overlayCurl.toScreen]) {
+          const row = rows[scr];
+          if (row !== undefined) {
+            for (const p of row.pages) {
+              this.overlayPreservePages.add(p);
+            }
+          }
+        }
+        preservePages = this.overlayPreservePages;
+      }
+
+      const baseFbos = this.captureSpreadFbos(
+        baseCurl.fromScreen,
+        baseCurl.toScreen,
+        now,
+        false,
+        preservePages,
+      );
+      const overlayFbos =
+        overlayCurl !== null
+          ? this.captureSpreadFbos(overlayCurl.fromScreen, overlayCurl.toScreen, now, true)
+          : null;
+
+      this.updateDemand(now);
+      this.renderer.renderCurlFrame(baseFbos, baseCurl.geometry, false);
+      if (overlayCurl !== null && overlayFbos !== null) {
+        this.renderer.renderCurlFrame(overlayFbos, overlayCurl.geometry, true);
+      }
+    } else {
+      this.current.clear();
+      this.reader.placeCurrent(this.current);
+      this.planner.plan(this.frameNumber, this.current, viewWidth, viewHeight, this.renderer);
+      // Marks and the selection go over the very pages this frame drew.
+      this.annotator.want(this.current, now);
+      this.annotator.draw(this.renderer, this.current);
+      this.updateDemand(now);
+      this.renderer.flush();
+    }
 
     const workMs = performance.now() - workStarted;
     this.measureFrame(now, frameInterval, workMs, uploadMs, moved);
@@ -495,14 +606,36 @@ class Compositor {
     if (moved || uploadMs > 0.05) {
       this.lastActivityTime = now;
     }
+    if (!moving && this.renderer.pageFboPool.activeSlotCount > 0) {
+      this.renderer.releaseIdlePageFbos(now);
+      if (this.renderer.pageFboPool.activeSlotCount > 0) {
+        this.schedulePageFboIdleRelease();
+      }
+    }
     const savePending = this.pendingSnapshot !== null;
-    if (this.player !== null || savePending || now - this.lastActivityTime < IDLE_AFTER_MS) {
+    if (
+      this.player !== null ||
+      savePending ||
+      this.reader.hasPendingRiffle() ||
+      now - this.lastActivityTime < IDLE_AFTER_MS
+    ) {
       this.frameScheduled = true;
       this.rafId = scope.requestAnimationFrame(this.onFrame);
     } else {
+      this.parkClock();
       this.delivery.notifyOnArrival(() => this.wake());
     }
   };
+
+  /**
+   * The frame loop is parking: neither the reader's animations nor the frame statistics may take
+   * the coming pause for a step. Whatever wakes the loop (a key, the wheel, a tile) then starts
+   * from a clean clock, and a page turn begun after a long look at a page animates from its start.
+   */
+  private parkClock(): void {
+    this.lastFrameTime = 0;
+    this.reader.parkClock();
+  }
 
   /** Drives the reader from a benchmark scenario. Returns false when the scenario has finished. */
   private playScenario(now: number): boolean {
@@ -541,13 +674,21 @@ class Compositor {
     // Sharp tiles for where the reader is heading, as soon as that is known.
     this.wanted.clear();
     this.neighbours.clear();
+    let visibleTileCount = 0;
+    let residentNeighbourCount = 0;
     if (this.reader.zoomSettled(now)) {
-      this.target.clear();
-      this.reader.placeTarget(this.target);
-      this.planner.collectWanted(this.target, this.viewWidth, this.viewHeight, this.wanted);
-      this.around.clear();
-      this.reader.neighbours(this.around);
-      this.planner.collectWanted(this.around, this.viewWidth, this.viewHeight, this.neighbours);
+      const collected = collectTargetAndNeighbours({
+        reader: this.reader,
+        planner: this.planner,
+        viewWidth: this.viewWidth,
+        viewHeight: this.viewHeight,
+        targetScratch: this.target,
+        aroundScratch: this.around,
+        wanted: this.wanted,
+        neighbours: this.neighbours,
+      });
+      visibleTileCount = collected.visibleTileCount;
+      residentNeighbourCount = collected.residentNeighbourCount;
     }
     buildDemand(this.encoder, {
       widths: this.widths,
@@ -556,6 +697,8 @@ class Compositor {
       missingPlaceholders: this.planner.missingPlaceholders,
       wanted: this.wanted,
       neighbours: this.neighbours,
+      visibleTileCount,
+      residentNeighbourCount,
       firstVisiblePage: this.planner.firstVisiblePage,
       lastVisiblePage: this.planner.lastVisiblePage,
       pagesPerSecond: this.reader.pagesPerSecond,
@@ -579,6 +722,9 @@ class Compositor {
       mode: reader.mode.kind,
       animating: reader.mode.kind === 'paginated' && reader.mode.animate,
       animationPreference: reader.animationPreference,
+      pageTurnStyle: reader.effectivePageTurnStyle,
+      direction: reader.readingDirection,
+      curlZones: reader.curlZones(),
       spreads: reader.spreads,
       zoom: reader.zoomFactor,
       page: snapshot.page,
@@ -697,6 +843,55 @@ class Compositor {
     this.hudTiles = 0;
   }
 
+  /**
+   * Captures (or incrementally updates if sharper tiles arrived mid-drag) offscreen page FBOs for
+   * `currSpreadIndex` and `nextSpreadIndex` (base slots `0..3`, or `overlay0..overlay1` with page
+   * reuse when `overlay === true`), and arms the 2-second idle VRAM release timer.
+   */
+  captureSpreadFbos(
+    currSpreadIndex: number,
+    nextSpreadIndex?: number | null,
+    nowMs = performance.now(),
+    overlay = false,
+    preservePages?: ReadonlySet<number>,
+  ): CapturedSpreadFbos {
+    const captured = this.renderer.captureSpreadFbos(
+      {
+        reader: this.reader,
+        widths: this.widths,
+        heights: this.heights,
+        cache: this.cache,
+        planner: this.planner,
+        annotator: this.annotator,
+        frameNumber: this.frameNumber,
+        nowMs,
+      },
+      currSpreadIndex,
+      nextSpreadIndex,
+      { overlay, preservePages },
+    );
+    this.schedulePageFboIdleRelease();
+    return captured;
+  }
+
+  private schedulePageFboIdleRelease(): void {
+    if (this.fboIdleTimer !== null) {
+      clearTimeout(this.fboIdleTimer);
+    }
+    this.fboIdleTimer = setTimeout(() => {
+      this.fboIdleTimer = null;
+      if (this.destroyed || this.contextLost) {
+        return;
+      }
+      if (!this.reader.isMoving() && this.reader.activeCurls.length === 0) {
+        this.renderer.releaseIdlePageFbos(performance.now());
+      }
+      if (this.renderer.pageFboPool.activeSlotCount > 0) {
+        this.schedulePageFboIdleRelease();
+      }
+    }, DEFAULT_PAGE_FBO_IDLE_MS + 16);
+  }
+
   private finishBench(): void {
     this.delivery.stop();
     const open = this.recorders[0]?.frameInterval.summary();
@@ -768,6 +963,8 @@ async function start(message: InitMessage): Promise<void> {
       devicePixelRatio: message.devicePixelRatio,
       comfortableScale: message.comfortableScale,
       prefersReducedMotion: message.prefersReducedMotion,
+      pageTurnStyle: message.pageTurnStyle,
+      animationPreference: message.animationPreference,
     },
     initialReading,
   );

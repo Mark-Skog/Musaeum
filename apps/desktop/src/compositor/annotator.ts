@@ -182,6 +182,8 @@ export class Annotator {
   /** Pages on the screen without characters yet, and since when. */
   private readonly onScreenSince = new Map<number, number>();
   private readonly marksByPage = new Map<number, FixedMark[]>();
+  /** Monotonic counter incremented whenever marks, text selection, or region overlays change. */
+  private overlayRevision = 0;
   /** The selection as it started (a word, a line…) and as it is now. */
   private anchor: { start: Caret; end: Caret } | null = null;
   private focus: { start: Caret; end: Caret } | null = null;
@@ -358,6 +360,21 @@ export class Annotator {
       list.push(mark);
       this.marksByPage.set(mark.page, list);
     }
+    this.overlayRevision++;
+  }
+
+  /** Monotonic revision of annotation marks and active selection/region overlays for `page`. */
+  pageOverlayRevision(page: number): string {
+    const markCount = this.marksByPage.get(page)?.length ?? 0;
+    const hasSel =
+      this.anchor !== null &&
+      this.focus !== null &&
+      page >= Math.min(this.anchor.start.page, this.focus.start.page) &&
+      page <= Math.max(this.anchor.end.page, this.focus.end.page);
+    const hasReg =
+      (this.gesture !== null && this.gesture.page === page) ||
+      (this.region !== null && this.region.selection.page === page);
+    return `${this.overlayRevision}:${markCount}:${hasSel ? `${this.focus?.start.index ?? 0}-${this.focus?.end.index ?? 0}` : '0'}:${hasReg ? `${this.gesture?.end.x ?? 0},${this.gesture?.end.y ?? 0},${this.region !== null ? 1 : 0}` : '0'}`;
   }
 
   /** Where a point of the canvas is on a page, in the page's stored frame. */
@@ -704,12 +721,15 @@ export class Annotator {
   /** Forgets the selection and any region drawn, telling the main page if there was one. */
   clear(tell: boolean): void {
     const had = this.anchor !== null;
-    const hadRegion = this.region !== null;
+    const hadRegion = this.region !== null || this.gesture !== null;
     this.anchor = null;
     this.focus = null;
     this.gesture = null;
     this.region = null;
     this.pressing = false;
+    if (had || hadRegion) {
+      this.overlayRevision++;
+    }
     if (had && tell) {
       this.post({ type: 'selection', spans: [], text: '', rect: null });
     }
@@ -771,61 +791,93 @@ export class Annotator {
     const drawn = drawing?.shown ?? this.region?.shown ?? null;
     for (let at = 0; at < placed.count; at++) {
       const page = placed.pages[at];
-      const marks = this.marksByPage.get(page);
-      const span = spans.find((candidate) => candidate.page === page);
-      const region = page === drawnPage ? drawn : null;
-      if (marks === undefined && span === undefined && region === null) {
-        continue;
-      }
-      const rotation = this.rotationOf(page);
       const width = this.widths[page] * placed.scales[at];
       const height = this.heights[page] * placed.scales[at];
-      const x0 = placed.x[at];
-      const y0 = placed.y[at];
-      const place = (quad: ArrayLike<number>): void => {
+      this.emitPageMarks(sink, page, placed.x[at], placed.y[at], width, height, spans, drawnPage, drawn, corners);
+    }
+  }
+
+  /**
+   * Draws all annotation layers of a single `page` (highlights, underlines, note tabs, boxes,
+   * freehand strokes, and selection) in local FBO coordinates `[0, 0, width, height]`, excluding
+   * HTML popovers (which live on the main thread DOM).
+   */
+  drawPageLocal(
+    sink: { mark(corners: ArrayLike<number>, light: ArrayLike<number>, dark: ArrayLike<number>): void },
+    page: number,
+    width: number,
+    height: number,
+  ): void {
+    const corners = new Float32Array(8);
+    const spans = this.anchor === null ? [] : this.spans();
+    const drawing = this.gesture !== null ? this.gestureQuads() : null;
+    const drawnPage = this.gesture?.page ?? this.region?.selection.page ?? -1;
+    const drawn = drawing?.shown ?? this.region?.shown ?? null;
+    this.emitPageMarks(sink, page, 0, 0, width, height, spans, drawnPage, drawn, corners);
+  }
+
+  private emitPageMarks(
+    sink: { mark(corners: ArrayLike<number>, light: ArrayLike<number>, dark: ArrayLike<number>): void },
+    page: number,
+    x0: number,
+    y0: number,
+    width: number,
+    height: number,
+    spans: readonly PageSpan[],
+    drawnPage: number,
+    drawn: number[][] | null,
+    corners: Float32Array,
+  ): void {
+    const marks = this.marksByPage.get(page);
+    const span = spans.find((candidate) => candidate.page === page);
+    const region = page === drawnPage ? drawn : null;
+    if (marks === undefined && span === undefined && region === null) {
+      return;
+    }
+    const rotation = this.rotationOf(page);
+    const place = (quad: ArrayLike<number>): void => {
+      for (let corner = 0; corner < 4; corner++) {
+        const [sx, sy] = toShown(quad[corner * 2], quad[corner * 2 + 1], rotation);
+        corners[corner * 2] = x0 + sx * width;
+        corners[corner * 2 + 1] = y0 + sy * height;
+      }
+    };
+    for (const mark of marks ?? []) {
+      const { fill, ink } = paintOf(mark.color);
+      const fillDark = dimmed(fill);
+      mark.quads.forEach((quad, index) => {
+        place(quad);
+        if (mark.kind === 'underline') {
+          underline(corners);
+          sink.mark(corners, ink, fill);
+        } else {
+          sink.mark(corners, fill, fillDark);
+        }
+        if (mark.note && index === 0) {
+          place(quad);
+          noteTab(corners);
+          sink.mark(corners, ink, fill);
+        }
+      });
+    }
+    const layer = this.pages.get(page);
+    if (span !== undefined && layer !== undefined) {
+      for (const quad of lineQuads(layer, span.start, span.end)) {
+        place(quad);
+        sink.mark(corners, SELECTION, SELECTION_DARK);
+      }
+    }
+    if (region !== null) {
+      // As shown already: placed without turning.
+      for (const quad of region) {
         for (let corner = 0; corner < 4; corner++) {
-          const [sx, sy] = toShown(quad[corner * 2], quad[corner * 2 + 1], rotation);
-          corners[corner * 2] = x0 + sx * width;
-          corners[corner * 2 + 1] = y0 + sy * height;
+          corners[corner * 2] = x0 + quad[corner * 2] * width;
+          corners[corner * 2 + 1] = y0 + quad[corner * 2 + 1] * height;
         }
-      };
-      for (const mark of marks ?? []) {
-        const { fill, ink } = paintOf(mark.color);
-        const fillDark = dimmed(fill);
-        mark.quads.forEach((quad, index) => {
-          place(quad);
-          if (mark.kind === 'underline') {
-            underline(corners);
-            sink.mark(corners, ink, fill);
-          } else {
-            sink.mark(corners, fill, fillDark);
-          }
-          if (mark.note && index === 0) {
-            place(quad);
-            noteTab(corners);
-            sink.mark(corners, ink, fill);
-          }
-        });
-      }
-      const layer = this.pages.get(page);
-      if (span !== undefined && layer !== undefined) {
-        for (const quad of lineQuads(layer, span.start, span.end)) {
-          place(quad);
-          sink.mark(corners, SELECTION, SELECTION_DARK);
-        }
-      }
-      if (region !== null) {
-        // As shown already: placed without turning.
-        for (const quad of region) {
-          for (let corner = 0; corner < 4; corner++) {
-            corners[corner * 2] = x0 + quad[corner * 2] * width;
-            corners[corner * 2 + 1] = y0 + quad[corner * 2 + 1] * height;
-          }
-          sink.mark(corners, SELECTION, SELECTION_DARK);
-          if (this.tool === 'rect') {
-            for (const edge of boxEdges(corners)) {
-              sink.mark(edge, BOX_EDGE, BOX_EDGE_DARK);
-            }
+        sink.mark(corners, SELECTION, SELECTION_DARK);
+        if (this.tool === 'rect') {
+          for (const edge of boxEdges(corners)) {
+            sink.mark(edge, BOX_EDGE, BOX_EDGE_DARK);
           }
         }
       }

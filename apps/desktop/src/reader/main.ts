@@ -161,6 +161,7 @@ async function openPackage(): Promise<void> {
           {
             mode: message.mode,
             animated: message.animated,
+            pageTurnStyle: message.pageTurnStyle,
             style: message.style,
             sandbox: sectionSandbox,
             reducedMotion: message.reducedMotion,
@@ -179,6 +180,9 @@ async function openPackage(): Promise<void> {
         return;
       case 'set-animation':
         engine?.setAnimated(message.animated);
+        return;
+      case 'set-page-turn-style':
+        engine?.setPageTurnStyle(message.pageTurnStyle);
         return;
       case 'set-reduced-motion':
         engine?.setReducedMotion(message.on);
