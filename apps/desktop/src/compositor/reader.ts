@@ -356,6 +356,35 @@ export class Reader {
     return this.zoomTarget;
   }
 
+  /** Fits the current page either wholly inside the viewport (`'page'`) or to viewport/column width (`'width'`). */
+  fit(target: 'page' | 'width', now: number): void {
+    if (this.pageCount === 0) {
+      return;
+    }
+    if (target === 'page') {
+      if (this.mode.kind === 'paginated') {
+        this.setZoom(1, now);
+        return;
+      }
+      const page = clamp(this.locator.page, 0, this.pageCount - 1);
+      const availW = Math.max(1, this.view.width - 2 * this.margin);
+      const availH = Math.max(1, this.view.height - 2 * this.margin);
+      const fitScale = Math.min(availW / Math.max(1, this.widths[page]), availH / Math.max(1, this.heights[page]));
+      const base = Math.max(1e-6, this.continuousScale(1));
+      this.setZoom(fitScale / base, now);
+      return;
+    }
+    if (this.mode.kind === 'continuous') {
+      this.setZoom(1, now);
+      return;
+    }
+    const page = clamp(this.locator.page, 0, this.pageCount - 1);
+    const availW = Math.max(1, this.view.width - 2 * this.margin);
+    const fitScale = availW / Math.max(1, this.widths[page]);
+    const base = Math.max(1e-6, this.screenScale(this.screen, 1));
+    this.setZoom(fitScale / base, now);
+  }
+
   // --- Navigation ---
 
   /** Turns one screen in reading order: +1 is the next one. */

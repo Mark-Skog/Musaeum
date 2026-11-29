@@ -104,4 +104,10 @@ export const reader: Record<keyof typeof pt, string> = {
   'reader.mark.noText': 'This mark has no text.',
   'reader.removed': 'Annotation removed.',
   'reader.section': 'Section {number}',
+  'reader.menu.label': 'Reader menu',
+  'reader.menu.addNote': 'Add note…',
+  'reader.menu.fitPage': 'Fit to page',
+  'reader.menu.fitWidth': 'Fit to width',
+  'reader.menu.fullscreen': 'Fullscreen',
+  'reader.menu.exitFullscreen': 'Exit fullscreen',
 };

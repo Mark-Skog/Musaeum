@@ -102,4 +102,10 @@ export const reader = {
   'reader.mark.noText': 'Esta marca não tem texto.',
   'reader.removed': 'Anotação removida.',
   'reader.section': 'Seção {number}',
+  'reader.menu.label': 'Menu do leitor',
+  'reader.menu.addNote': 'Adicionar nota…',
+  'reader.menu.fitPage': 'Ajustar à página',
+  'reader.menu.fitWidth': 'Ajustar à largura',
+  'reader.menu.fullscreen': 'Tela cheia',
+  'reader.menu.exitFullscreen': 'Sair da tela cheia',
 };

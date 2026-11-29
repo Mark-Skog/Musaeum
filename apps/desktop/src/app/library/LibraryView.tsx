@@ -6,7 +6,7 @@
  * several, and the details then change all of them at once. A double click or Enter opens a book.
  */
 
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Button,
   Cell,
@@ -33,10 +33,11 @@ import {
 } from 'react-aria-components';
 
 import { type BookRow, coverUrl, type FolderEntry, type LibraryInfo, type ReaderTarget, type SelectedBook, api } from '../api';
+import { type ContextMenuEntry, findEditableTarget, useContextMenu } from '../ContextMenu';
 import { tn, useLocale, useT } from '../i18n';
-import type { ExchangeAction } from '../exchange';
+import { type ExchangeAction, reasonText, runExchange } from '../exchange';
 import { useExchange } from '../ExchangeSection';
-import { onEscape, useFocusReturn } from '../focus';
+import { focusIsLost, useFocusReturn } from '../focus';
 import { OverlayScrollbar } from '../OverlayScrollbar';
 import { isMotionReduced, updatePreferences, usePreferences } from '../preferences/store';
 import { expDamp } from '../scrollbar';
@@ -69,7 +70,6 @@ const SEARCH_AFTER_MS = 90;
 const RESIZE_DAMPING_K = 20;
 const RESIZE_SETTLE_EPSILON = 0.5;
 const GRID_REFLOW_MS = 340;
-const INSPECTOR_CLOSE_MS = 280;
 
 const TABLE_LAYOUT_OPTIONS = { rowHeight: 36, headingHeight: 34 };
 
@@ -319,39 +319,9 @@ interface Chosen {
 
 export type SearchIn = 'titles' | 'text';
 
-export interface InspectorShellProps {
-  open: boolean;
-  onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
-  children: ReactNode;
-}
-
-/**
- * Animated right-hand details host kept mounted in the DOM so open/close glides smoothly without
- * snapping grid columns; keeps last rendered content briefly during close while `inert` +
- * `aria-hidden` prevent interaction or focus.
- */
-export function InspectorShell({ open, onKeyDown, children }: InspectorShellProps): React.JSX.Element {
-  const [retained, setRetained] = useState<ReactNode>(open ? children : null);
-
-  useEffect(() => {
-    if (open) {
-      setRetained(children);
-      return;
-    }
-    if (isMotionReduced()) {
-      setRetained(null);
-      return;
-    }
-    const timer = setTimeout(() => setRetained(null), INSPECTOR_CLOSE_MS);
-    return () => clearTimeout(timer);
-  }, [open, children]);
-
-  return (
-    <div className={open ? 'inspector-shell' : 'inspector-shell closed'} inert={!open || undefined} aria-hidden={!open || undefined} onKeyDown={onKeyDown}>
-      <div className="inspector-inner">{open ? children : retained}</div>
-    </div>
-  );
-}
+type DetailsModalTarget =
+  | { readonly kind: 'selection'; readonly restoreFocusTo: HTMLElement | null }
+  | { readonly kind: 'book'; readonly book: BookRow; readonly restoreFocusTo: HTMLElement | null };
 
 /** What the library keeps while a book is open, so it comes back as it was left. */
 export interface LibraryMemory {
@@ -386,6 +356,8 @@ export interface LibraryViewProps {
   onPreferences?(): void;
   /** Exposes library menu actions to the unified top-left gear menu in `TitleBar`. */
   actionsRef?: React.MutableRefObject<((action: LibraryMenuAction) => void) | null>;
+  /** Exposes opening the centered `Details` modal for an arbitrary book (e.g. from `TitleBar` or `ReaderView`). */
+  openBookDetailsRef?: React.MutableRefObject<((book: BookRow, restoreFocusTo?: HTMLElement | null) => void) | null>;
   /** Reports whether library-wide JSON-LD export/import is currently busy. */
   onExchangeBusyChange?(busy: boolean): void;
   /** Synchronizes open book tabs when a work's title is edited in the Inspector. */
@@ -396,6 +368,16 @@ export interface LibraryViewProps {
   onWorksMerged?(keepWorkId: number, mergedWorkIds: readonly number[]): void;
   /** Synchronizes open book tabs when a duplicate suggestion is accepted. */
   onSuggestionAccepted?(keepWorkId: number, candidateWorkId: number, candidateDocumentId: number): void;
+  /** Document IDs currently open in the tab strip (distinguishes "Open" vs "Go to open tab"). */
+  openDocumentIds?: ReadonlySet<number>;
+  /** Opens multiple selected books in tabs (with confirmation when above threshold). */
+  onOpenMany?(books: BookRow[]): void;
+  /** Copies book files to the OS clipboard as `CF_HDROP` and shows discrete toast feedback. */
+  onCopyFiles?(documentIds: number[]): void;
+  /** Reveals a book file pre-selected in Windows File Explorer. */
+  onRevealFile?(documentId: number): void;
+  /** Displays a discrete polite toast notification without shifting layout or stealing focus. */
+  onToast?(message: string, failed?: boolean): void;
 }
 
 export function LibraryView({
@@ -411,14 +393,21 @@ export function LibraryView({
   calibreRequest = null,
   onPreferences,
   actionsRef,
+  openBookDetailsRef,
   onExchangeBusyChange,
   onWorkSaved,
   onRootRemoved,
   onWorksMerged,
   onSuggestionAccepted,
+  openDocumentIds,
+  onOpenMany,
+  onCopyFiles,
+  onRevealFile,
+  onToast,
 }: LibraryViewProps): React.JSX.Element {
   const t = useT();
   const locale = useLocale();
+  const { openContextMenu } = useContextMenu();
   const prefs = usePreferences();
   const prefWidth = clampSidebarWidth(prefs?.preferences.sidebarWidth);
   const prefCollapsed = prefs?.preferences.sidebarCollapsed ?? false;
@@ -430,10 +419,11 @@ export function LibraryView({
   const [coverWidth, setCoverWidth] = useState(prefCoverWidth);
   const [fieldsOpen, setFieldsOpen] = useState(false);
   const [foldersOpen, setFoldersOpen] = useState(false);
+  const [detailsModal, setDetailsModal] = useState<DetailsModalTarget | null>(null);
 
   const zoomSaveTimerRef = useRef<number | null>(null);
   const reflowTimerRef = useRef<number | null>(null);
-  const prevReflowRef = useRef<{ collapsed: boolean; panelOpen: boolean; coverWidth: number } | null>(null);
+  const prevReflowRef = useRef<{ collapsed: boolean; coverWidth: number } | null>(null);
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const resizerRef = useRef<HTMLDivElement>(null);
@@ -640,23 +630,50 @@ export function LibraryView({
       return;
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) {
+      if (event.defaultPrevented || document.querySelector('.modal-overlay') !== null) {
         return;
       }
-      if (event.key.toLowerCase() !== 'b') {
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        event.key === 'Enter' &&
+        chosenRef.current.size >= 1 &&
+        filterRef.current.kind !== 'review'
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        openSelectionDetailsRef.current();
         return;
       }
-      if (isEditableTarget(event.target) || isEditableTarget(document.activeElement)) {
+      if (event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) {
         return;
       }
-      if (document.querySelector('.modal-overlay') !== null) {
+      const lower = event.key.toLowerCase();
+      if (lower === 'b') {
+        if (isEditableTarget(event.target) || isEditableTarget(document.activeElement)) {
+          return;
+        }
+        event.preventDefault();
+        toggleSidebar();
         return;
       }
-      event.preventDefault();
-      toggleSidebar();
+      if (
+        lower === 'c' &&
+        !event.metaKey &&
+        chosenRef.current.size >= 1 &&
+        filterRef.current.kind !== 'review' &&
+        !isEditableTarget(event.target) &&
+        !isEditableTarget(document.activeElement) &&
+        (window.getSelection()?.toString() ?? '') === ''
+      ) {
+        event.preventDefault();
+        onCopyFilesRef.current?.([...chosenRef.current.keys()]);
+      }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [active, info?.open, toggleSidebar]);
 
   const startResize = useCallback(
@@ -855,6 +872,64 @@ export function LibraryView({
   filterRef.current = filter;
   const searchQueryRef = useRef(inText ? '' : query);
   searchQueryRef.current = inText ? '' : query;
+  const chosenRef = useRef(chosen);
+  chosenRef.current = chosen;
+  const onCopyFilesRef = useRef(onCopyFiles);
+  onCopyFilesRef.current = onCopyFiles;
+
+  const openSelectionDetails = useCallback((explicitRestore?: HTMLElement | null) => {
+    const activeEl = document.activeElement as HTMLElement | null;
+    const restoreFocusTo =
+      explicitRestore ??
+      (activeEl !== null && shelf.current?.contains(activeEl) ? activeEl : null);
+    setDetailsModal({ kind: 'selection', restoreFocusTo });
+  }, []);
+  const openSelectionDetailsRef = useRef(openSelectionDetails);
+  openSelectionDetailsRef.current = openSelectionDetails;
+
+  const openExternalBookDetails = useCallback((book: BookRow, restoreFocusTo?: HTMLElement | null) => {
+    setDetailsModal({
+      kind: 'book',
+      book,
+      restoreFocusTo: restoreFocusTo ?? (document.activeElement as HTMLElement | null),
+    });
+  }, []);
+
+  useEffect(() => {
+    if (openBookDetailsRef === undefined) {
+      return;
+    }
+    openBookDetailsRef.current = openExternalBookDetails;
+    return () => {
+      if (openBookDetailsRef.current === openExternalBookDetails) {
+        openBookDetailsRef.current = null;
+      }
+    };
+  }, [openBookDetailsRef, openExternalBookDetails]);
+
+  const closeDetailsModal = useCallback(() => {
+    setDetailsModal((prev) => {
+      if (prev === null) {
+        return null;
+      }
+      const target = prev.restoreFocusTo;
+      const returnToShelf = prev.kind === 'selection';
+      const restore = (): void => {
+        if (target !== null && target.isConnected && target.closest('[hidden], [inert]') === null) {
+          target.focus();
+          return;
+        }
+        if (returnToShelf) {
+          focusShelf();
+        }
+      };
+      restore();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(restore);
+      }
+      return null;
+    });
+  }, [focusShelf]);
 
   const openBook = useCallback((key: Key) => {
     const book = byIdRef.current.get(Number(key));
@@ -903,7 +978,12 @@ export function LibraryView({
   // One work chosen (one book, or its formats) is edited as itself; more, all at once.
   const single = works.length === 1 ? (current.find((book) => book.row !== null)?.row ?? null) : null;
   const reviewing = filter.kind === 'review';
-  const panelOpen = info?.open === true && !reviewing && (works.length >= 2 || single !== null);
+
+  useEffect(() => {
+    if (detailsModal?.kind === 'selection' && (reviewing || (works.length < 2 && single === null))) {
+      setDetailsModal(null);
+    }
+  }, [detailsModal, reviewing, single, works.length]);
 
   useEffect(() => {
     const host = shelf.current;
@@ -950,11 +1030,11 @@ export function LibraryView({
     };
     grid.addEventListener('scroll', stopReflow, { passive: true });
     const prev = prevReflowRef.current;
-    prevReflowRef.current = { collapsed: sidebarCollapsed, panelOpen, coverWidth };
+    prevReflowRef.current = { collapsed: sidebarCollapsed, coverWidth };
     if (
       prev !== null &&
       !isMotionReduced() &&
-      (prev.collapsed !== sidebarCollapsed || prev.panelOpen !== panelOpen || prev.coverWidth !== coverWidth)
+      (prev.collapsed !== sidebarCollapsed || prev.coverWidth !== coverWidth)
     ) {
       grid.classList.add('is-reflowing');
       if (reflowTimerRef.current !== null) {
@@ -968,7 +1048,7 @@ export function LibraryView({
     return () => {
       grid.removeEventListener('scroll', stopReflow);
     };
-  }, [info?.open, reviewing, inText, view, sidebarCollapsed, panelOpen, coverWidth]);
+  }, [info?.open, reviewing, inText, view, sidebarCollapsed, coverWidth]);
 
   const runLibraryAction = useCallback(
     (action: LibraryMenuAction): void => {
@@ -994,6 +1074,478 @@ export function LibraryView({
     [addFolders, everything],
   );
 
+  const notifyToast = useCallback(
+    (message: string, failed = false) => {
+      if (onToast !== undefined) {
+        onToast(message, failed);
+      } else {
+        setNotice(message);
+      }
+    },
+    [onToast],
+  );
+
+  const runWorksExchange = useCallback(
+    (action: ExchangeAction, targetWorkIds: number[]) => {
+      if (targetWorkIds.length === 0) {
+        return;
+      }
+      void runExchange(action, { kind: 'works', works: targetWorkIds })
+        .then((done) => {
+          if (done !== null) {
+            setNotice(done.text);
+          }
+        })
+        .catch((reason: unknown) => {
+          const message = t('common.couldNot', { reason: reasonText(reason) });
+          notifyToast(message, true);
+        });
+    },
+    [notifyToast, t],
+  );
+
+  const buildAddToSubmenu = useCallback(
+    (targetWorkIds: number[]): ContextMenuEntry | null => {
+      const subItems: ContextMenuEntry[] = [];
+      if (taxonomy.categories.length > 0) {
+        subItems.push({
+          kind: 'submenu',
+          id: 'add-to-categories',
+          label: t('details.categories'),
+          items: taxonomy.categories.map((cat) => ({
+            id: `add-cat-${cat.id}`,
+            label: cat.depth > 0 ? `${'  '.repeat(cat.depth)}${cat.name}` : cat.name,
+            onSelect: () => {
+              void api
+                .setCategoryWorks(targetWorkIds, cat.id, true)
+                .then(() => {
+                  changed();
+                  notifyToast(t('library.menu.addedTo', { name: cat.name }));
+                })
+                .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+            },
+          })),
+        });
+      }
+      if (taxonomy.tags.length > 0) {
+        subItems.push({
+          kind: 'submenu',
+          id: 'add-to-tags',
+          label: t('details.tags'),
+          items: taxonomy.tags.map((tag) => ({
+            id: `add-tag-${tag.id}`,
+            label: tag.name,
+            onSelect: () => {
+              void api
+                .setTagWorks(targetWorkIds, tag.id, true)
+                .then(() => {
+                  changed();
+                  notifyToast(t('library.menu.addedTo', { name: tag.name }));
+                })
+                .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+            },
+          })),
+        });
+      }
+      if (taxonomy.collections.length > 0) {
+        subItems.push({
+          kind: 'submenu',
+          id: 'add-to-collections',
+          label: t('details.collections'),
+          items: taxonomy.collections.map((col) => ({
+            id: `add-col-${col.id}`,
+            label: col.name,
+            onSelect: () => {
+              void api
+                .addToCollection(col.id, targetWorkIds, { at: 'last' })
+                .then(() => {
+                  changed();
+                  notifyToast(t('library.menu.addedTo', { name: col.name }));
+                })
+                .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+            },
+          })),
+        });
+      }
+      if (subItems.length === 0) {
+        return null;
+      }
+      return {
+        kind: 'submenu',
+        id: 'book-add-to',
+        label: t('library.menu.addTo'),
+        items: subItems,
+      };
+    },
+    [changed, notifyToast, t, taxonomy.categories, taxonomy.collections, taxonomy.tags],
+  );
+
+  const handleShelfContextMenu = useCallback(
+    (event: React.MouseEvent<HTMLElement>) => {
+      if (findEditableTarget(event.target) !== null) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+
+      const itemEl = (event.target as Element | null)?.closest<HTMLElement>('[data-document]') ?? null;
+      if (itemEl !== null && !reviewing && !inText) {
+        const clickedDocId = Number(itemEl.getAttribute('data-document'));
+        const clickedRow = byId.get(clickedDocId);
+        let activeEntries: Chosen[];
+        if (chosen.has(clickedDocId)) {
+          activeEntries = current;
+        } else if (clickedRow !== undefined) {
+          allAsked.current++;
+          given.current = new Set<Key>([clickedDocId]);
+          const singleEntry: Chosen = {
+            documentId: clickedDocId,
+            workId: clickedRow.workId,
+            row: clickedRow,
+          };
+          setChosen(new Map([[clickedDocId, singleEntry]]));
+          activeEntries = [singleEntry];
+        } else {
+          activeEntries = [];
+        }
+
+        if (activeEntries.length === 1) {
+          const targetEntry = activeEntries[0];
+          const book = targetEntry.row ?? clickedRow;
+          if (book === undefined) {
+            return;
+          }
+          const alreadyOpen = openDocumentIds?.has(book.documentId) === true;
+          const addToItem = buildAddToSubmenu([book.workId]);
+          const statuses: readonly ('unread' | 'reading' | 'read')[] = ['unread', 'reading', 'read'];
+
+          openContextMenu({
+            x: event.clientX,
+            y: event.clientY,
+            label: t('library.menu.bookLabel'),
+            restoreFocusTo: itemEl,
+            items: [
+              {
+                id: 'book-open',
+                label: alreadyOpen ? t('library.menu.goToOpenTab') : t('library.menu.open'),
+                shortcut: 'Enter',
+                onSelect: () => onOpen(book),
+              },
+              { kind: 'separator', id: 'book-sep-meta' },
+              {
+                id: 'book-details',
+                label: t('library.menu.details'),
+                shortcut: 'Alt+Enter',
+                onSelect: () => openSelectionDetails(itemEl),
+              },
+              {
+                kind: 'submenu',
+                id: 'book-status',
+                label: t('details.statusGroup'),
+                items: statuses.map((st) => ({
+                  id: `status-${st}`,
+                  label: t(`taxonomy.status.${st}`),
+                  onSelect: () => {
+                    void api
+                      .editWork(book.workId, { status: st })
+                      .then(() => changed())
+                      .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+                  },
+                })),
+              },
+              {
+                kind: 'submenu',
+                id: 'book-rating',
+                label: t('details.rating'),
+                items: [
+                  ...[1, 2, 3, 4, 5].map((stars) => ({
+                    id: `rating-${stars}`,
+                    label: tn('details.stars', stars),
+                    onSelect: () => {
+                      void api
+                        .editWork(book.workId, { rating: stars })
+                        .then(() => changed())
+                        .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+                    },
+                  })),
+                  { kind: 'separator' as const, id: 'rating-sep-clear' },
+                  {
+                    id: 'rating-clear',
+                    label: t('library.menu.clearRating'),
+                    onSelect: () => {
+                      void api
+                        .editWork(book.workId, { rating: null })
+                        .then(() => changed())
+                        .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+                    },
+                  },
+                ],
+              },
+              ...(addToItem !== null ? [addToItem] : []),
+              { kind: 'separator', id: 'book-sep-file' },
+              {
+                id: 'book-copy-file',
+                label: t('common.file.copy'),
+                shortcut: 'Ctrl+C',
+                onSelect: () => onCopyFiles?.([book.documentId]),
+              },
+              {
+                id: 'book-copy-title',
+                label: t('library.menu.copyTitle'),
+                onSelect: () => {
+                  void navigator.clipboard
+                    .writeText(book.title)
+                    .then(() => notifyToast(t('library.menu.titleCopied')))
+                    .catch(() => {});
+                },
+              },
+              {
+                id: 'book-reveal',
+                label: t('common.file.reveal'),
+                onSelect: () => onRevealFile?.(book.documentId),
+              },
+              { kind: 'separator', id: 'book-sep-annot' },
+              {
+                kind: 'submenu',
+                id: 'book-annotations',
+                label: t('details.annotations'),
+                items: [
+                  {
+                    id: 'book-annot-jsonld',
+                    label: t('exchange.export'),
+                    onSelect: () => runWorksExchange('export-jsonld', [book.workId]),
+                  },
+                  {
+                    id: 'book-annot-md',
+                    label: t('exchange.reportMd'),
+                    onSelect: () => runWorksExchange('report-md', [book.workId]),
+                  },
+                  {
+                    id: 'book-annot-pdf',
+                    label: t('exchange.reportPdf'),
+                    onSelect: () => runWorksExchange('report-pdf', [book.workId]),
+                  },
+                ],
+              },
+            ],
+          });
+          return;
+        }
+
+        if (activeEntries.length > 1) {
+          const count = activeEntries.length;
+          const docIds = activeEntries.map((entry) => entry.documentId);
+          const workIds = [...new Set(activeEntries.map((entry) => entry.workId))];
+          const openableRows = activeEntries
+            .map((entry) => entry.row ?? byId.get(entry.documentId))
+            .filter((row): row is BookRow => row !== undefined);
+          const addToItem = buildAddToSubmenu(workIds);
+          const statuses: readonly ('unread' | 'reading' | 'read')[] = ['unread', 'reading', 'read'];
+
+          openContextMenu({
+            x: event.clientX,
+            y: event.clientY,
+            label: t('library.menu.selectionLabel'),
+            restoreFocusTo: itemEl,
+            items: [
+              {
+                id: 'multi-open',
+                label: tn('library.menu.openMany', count),
+                disabled: openableRows.length === 0,
+                onSelect: () => onOpenMany?.(openableRows),
+              },
+              { kind: 'separator', id: 'multi-sep-meta' },
+              {
+                id: 'multi-details',
+                label: tn('library.menu.batchDetails', count),
+                shortcut: 'Alt+Enter',
+                onSelect: () => openSelectionDetails(itemEl),
+              },
+              {
+                kind: 'submenu',
+                id: 'multi-status',
+                label: t('details.statusGroup'),
+                items: statuses.map((st) => ({
+                  id: `multi-status-${st}`,
+                  label: t(`taxonomy.status.${st}`),
+                  onSelect: () => {
+                    void api
+                      .editWorks(workIds, { status: st })
+                      .then(() => changed())
+                      .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+                  },
+                })),
+              },
+              {
+                kind: 'submenu',
+                id: 'multi-rating',
+                label: t('details.rating'),
+                items: [
+                  ...[1, 2, 3, 4, 5].map((stars) => ({
+                    id: `multi-rating-${stars}`,
+                    label: tn('details.stars', stars),
+                    onSelect: () => {
+                      void api
+                        .editWorks(workIds, { rating: stars })
+                        .then(() => changed())
+                        .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+                    },
+                  })),
+                  { kind: 'separator' as const, id: 'multi-rating-sep-clear' },
+                  {
+                    id: 'multi-rating-clear',
+                    label: t('library.menu.clearRating'),
+                    onSelect: () => {
+                      void api
+                        .editWorks(workIds, { rating: null })
+                        .then(() => changed())
+                        .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+                    },
+                  },
+                ],
+              },
+              ...(addToItem !== null ? [addToItem] : []),
+              { kind: 'separator', id: 'multi-sep-file' },
+              {
+                id: 'multi-copy-files',
+                label: tn('common.file.copyMany', count),
+                shortcut: 'Ctrl+C',
+                onSelect: () => onCopyFiles?.(docIds),
+              },
+              {
+                kind: 'submenu',
+                id: 'multi-annotations',
+                label: t('details.annotations'),
+                items: [
+                  {
+                    id: 'multi-annot-jsonld',
+                    label: tn('library.menu.exportManyJsonLd', count),
+                    onSelect: () => runWorksExchange('export-jsonld', workIds),
+                  },
+                  {
+                    id: 'multi-annot-md',
+                    label: t('library.menu.combinedReportMd'),
+                    onSelect: () => runWorksExchange('report-md', workIds),
+                  },
+                  {
+                    id: 'multi-annot-pdf',
+                    label: t('library.menu.combinedReportPdf'),
+                    onSelect: () => runWorksExchange('report-pdf', workIds),
+                  },
+                ],
+              },
+              { kind: 'separator', id: 'multi-sep-clear' },
+              {
+                id: 'multi-clear',
+                label: t('library.menu.clearSelection'),
+                shortcut: 'Esc',
+                onSelect: () => {
+                  allAsked.current++;
+                  setChosen(new Map());
+                },
+              },
+            ],
+          });
+          return;
+        }
+      }
+
+      // Empty shelf surface context menu
+      openContextMenu({
+        x: event.clientX,
+        y: event.clientY,
+        label: t('library.menu.surfaceLabel'),
+        restoreFocusTo: shelf.current,
+        items: [
+          {
+            id: 'shelf-add-folders',
+            label: t('library.addFolder'),
+            onSelect: () => void addFolders(),
+          },
+          {
+            kind: 'submenu',
+            id: 'shelf-view',
+            label: t('library.view.label'),
+            items: [
+              {
+                id: 'shelf-view-grid',
+                label: t('library.view.grid'),
+                checked: view === 'grid',
+                onSelect: () => setView('grid'),
+              },
+              {
+                id: 'shelf-view-table',
+                label: t('library.view.table'),
+                checked: view === 'table',
+                onSelect: () => setView('table'),
+              },
+            ],
+          },
+          {
+            id: 'shelf-toggle-sidebar',
+            label: sidebarCollapsed ? t('sidebar.show') : t('sidebar.hide'),
+            shortcut: 'Ctrl+B',
+            onSelect: () => toggleSidebar(),
+          },
+          {
+            id: 'shelf-select-all',
+            label: t('library.menu.selectAll'),
+            shortcut: 'Ctrl+A',
+            disabled: reviewing || inText || books.total === 0,
+            onSelect: () => select('all'),
+          },
+          {
+            id: 'shelf-reconcile',
+            label: t('library.menu.reconcile'),
+            onSelect: () => {
+              void api
+                .reconcileLibrary()
+                .then(() => {
+                  notifyToast(t('library.menu.reconciling'));
+                  onChanged();
+                })
+                .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
+            },
+          },
+          { kind: 'separator', id: 'shelf-sep-prefs' },
+          {
+            id: 'shelf-preferences',
+            label: t('prefs.open'),
+            shortcut: 'Ctrl+,',
+            onSelect: () => onPreferences?.(),
+          },
+        ],
+      });
+    },
+    [
+      addFolders,
+      books.total,
+      buildAddToSubmenu,
+      byId,
+      changed,
+      chosen,
+      current,
+      inText,
+      notifyToast,
+      onChanged,
+      onCopyFiles,
+      onOpen,
+      onOpenMany,
+      onPreferences,
+      onRevealFile,
+      openContextMenu,
+      openDocumentIds,
+      openSelectionDetails,
+      reviewing,
+      runWorksExchange,
+      select,
+      sidebarCollapsed,
+      t,
+      toggleSidebar,
+      view,
+    ],
+  );
+
   useEffect(() => {
     if (actionsRef === undefined) {
       return;
@@ -1017,12 +1569,29 @@ export function LibraryView({
   const selection: Selection = last !== null && last.size === chosen.size && [...last].every((key) => chosen.has(Number(key))) ? last : new Set<Key>(chosen.keys());
   const forget = (): void => {
     allAsked.current++;
+    given.current = null;
     setChosen(new Map());
   };
-  // A click on the chosen book keeps it chosen, as in a file manager; Escape puts the details away.
+  // Escape on the shelf (when no modal or context menu is open) clears selection while keeping focus on the shelf.
   const putAway = (event: React.KeyboardEvent): void => {
-    if (event.key === 'Escape' && chosen.size > 0) {
+    if (
+      event.key === 'Escape' &&
+      chosen.size > 0 &&
+      detailsModal === null &&
+      document.querySelector('.modal-overlay, .context-menu') === null
+    ) {
+      event.preventDefault();
       forget();
+      if (focusIsLost() || !shelf.current?.contains(document.activeElement)) {
+        focusShelf();
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (focusIsLost() || !shelf.current?.contains(document.activeElement)) {
+            focusShelf();
+          }
+        });
+      }
     }
   };
   const filtered = query !== '' || filter.kind !== 'all';
@@ -1040,23 +1609,53 @@ export function LibraryView({
       };
     }
   }
-  const panel = reviewing ? null : works.length >= 2 ? (
-    <BatchPanel works={works} books={current.length} taxonomy={taxonomy} onSaved={changed} onClose={forget} onMerge={setMerging} />
-  ) : single !== null ? (
-    <Inspector
-      key={single.workId}
-      book={single}
-      taxonomy={taxonomy}
-      place={place}
-      onSaved={(saved) => {
-        changed();
-        if (saved !== undefined) {
-          onWorkSaved?.(saved.id, saved.title);
-        }
-      }}
-      onClose={forget}
-    />
-  ) : null;
+  const detailsDialog =
+    detailsModal === null ? null : detailsModal.kind === 'book' ? (
+      <Inspector
+        key={`ext-${detailsModal.book.workId}`}
+        book={detailsModal.book}
+        taxonomy={taxonomy}
+        place={null}
+        onSaved={(saved) => {
+          changed();
+          if (saved !== undefined) {
+            onWorkSaved?.(saved.id, saved.title);
+            setDetailsModal((prev) =>
+              prev?.kind === 'book' && prev.book.workId === saved.id
+                ? { ...prev, book: { ...prev.book, title: saved.title } }
+                : prev,
+            );
+          }
+        }}
+        onClose={closeDetailsModal}
+      />
+    ) : reviewing ? null : works.length >= 2 ? (
+      <BatchPanel
+        works={works}
+        books={current.length}
+        taxonomy={taxonomy}
+        onSaved={changed}
+        onClose={closeDetailsModal}
+        onMerge={(toMerge) => {
+          setDetailsModal(null);
+          setMerging(toMerge);
+        }}
+      />
+    ) : single !== null ? (
+      <Inspector
+        key={single.workId}
+        book={single}
+        taxonomy={taxonomy}
+        place={place}
+        onSaved={(saved) => {
+          changed();
+          if (saved !== undefined) {
+            onWorkSaved?.(saved.id, saved.title);
+          }
+        }}
+        onClose={closeDetailsModal}
+      />
+    ) : null;
   const merged = (keep: number): void => {
     const mergedIds = merging ?? [];
     setMerging(null);
@@ -1076,9 +1675,6 @@ export function LibraryView({
   ].join(' · ');
 
   const bodyClasses = ['library-body'];
-  if (panelOpen) {
-    bodyClasses.push('with-inspector');
-  }
   if (sidebarCollapsed) {
     bodyClasses.push('sidebar-collapsed');
   }
@@ -1194,7 +1790,7 @@ export function LibraryView({
           />
         </SidebarShell>
         {/* Caught on the way down: the items of a grid stop some keys before they reach the shelf. */}
-        <main ref={shelf} className="shelf" onKeyDownCapture={putAway}>
+        <main ref={shelf} className="shelf" onKeyDownCapture={putAway} onContextMenu={handleShelfContextMenu}>
           {reviewing ? (
             <ReviewView
               generation={generation + version}
@@ -1230,11 +1826,8 @@ export function LibraryView({
           )}
           <OverlayScrollbar hostRef={shelf} target=".book-grid, .book-table, .review, .text-results" watchKey={shelfWatchKey} />
         </main>
-        {/* Escape in the details goes back to the books; Escape there puts the details away. */}
-        <InspectorShell open={panel !== null} onKeyDown={onEscape(focusShelf)}>
-          {panel}
-        </InspectorShell>
       </div>
+      {detailsDialog}
       {merging !== null ? <MergeDialog works={merging} onClose={() => setMerging(null)} onMerged={merged} /> : null}
       {fieldsOpen ? <FieldsDialog fields={taxonomy.fields} onClose={() => setFieldsOpen(false)} onChanged={changed} /> : null}
       {foldersOpen ? <FoldersDialog roots={info.roots} onClose={() => setFoldersOpen(false)} onAddFolders={addFolders} onRemoveRoot={removeRoot} /> : null}

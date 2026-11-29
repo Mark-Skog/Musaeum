@@ -22,6 +22,7 @@ import {
 } from 'react-aria-components';
 
 import { api, type Category, type FolderEntry, type LibraryInfo, type SmartCollection, type Tag, type Taxonomy } from '../api';
+import { useContextMenu } from '../ContextMenu';
 import { useLocale, useT } from '../i18n';
 import { OverlayScrollbar } from '../OverlayScrollbar';
 import { CollectionDialog, ConfirmDialog, MoveCategoryDialog, NameDialog, SmartDialog, TagDialog } from './dialogs';
@@ -46,14 +47,25 @@ function Chevron({ hasChildItems, isExpanded }: { hasChildItems: boolean; isExpa
   );
 }
 
-function FolderItems({ nodes, showCounts }: { nodes: FolderNode[]; showCounts: boolean }): React.JSX.Element {
+function FolderItems({
+  nodes,
+  showCounts,
+  onFolderContextMenu,
+}: {
+  nodes: FolderNode[];
+  showCounts: boolean;
+  onFolderContextMenu(entry: FolderEntry, event: React.MouseEvent<HTMLElement>): void;
+}): React.JSX.Element {
   return (
     <>
       {nodes.map((node) => (
         <TreeItem key={node.entry.id} id={`folder:${node.entry.id}`} textValue={node.entry.name} className="folder-item">
           <TreeItemContent>
             {({ hasChildItems, isExpanded }) => (
-              <div className="folder-row">
+              <div
+                className="folder-row"
+                onContextMenu={(event) => onFolderContextMenu(node.entry, event)}
+              >
                 <Chevron hasChildItems={hasChildItems} isExpanded={isExpanded} />
                 <span className="folder-name" title={node.entry.name}>
                   {node.entry.parentId === null ? shortName(node.entry.name) : node.entry.name}
@@ -62,7 +74,9 @@ function FolderItems({ nodes, showCounts }: { nodes: FolderNode[]; showCounts: b
               </div>
             )}
           </TreeItemContent>
-          {node.children.length > 0 ? <FolderItems nodes={node.children} showCounts={showCounts} /> : null}
+          {node.children.length > 0 ? (
+            <FolderItems nodes={node.children} showCounts={showCounts} onFolderContextMenu={onFolderContextMenu} />
+          ) : null}
         </TreeItem>
       ))}
     </>
@@ -221,6 +235,7 @@ export const Sidebar = memo(function Sidebar({
 }: SidebarProps): React.JSX.Element {
   const t = useT();
   const locale = useLocale();
+  const { openContextMenu } = useContextMenu();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const { nodes: tree, singleRootPromoted } = useMemo(() => resolveVisibleFolders(folders, info.roots.length), [folders, info.roots.length, locale]);
   const categories = useMemo(() => categoryTree(taxonomy.categories), [taxonomy.categories]);
@@ -269,40 +284,78 @@ export const Sidebar = memo(function Sidebar({
     }
   };
 
+  const openRowMenu = (
+    event: React.MouseEvent<HTMLElement>,
+    name: string,
+    actions: [string, string, boolean?][],
+    run: (id: string) => void,
+  ): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    const restoreTo = event.currentTarget.closest<HTMLElement>('[role="row"], [role="gridcell"], .folder-item, .side-item') ?? event.currentTarget;
+    openContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      label: t('sidebar.actionsOf', { name }),
+      restoreFocusTo: restoreTo,
+      items: actions.map(([id, text, disabled]) =>
+        id.startsWith('---')
+          ? { kind: 'separator' as const, id }
+          : {
+              id,
+              label: text,
+              disabled: disabled === true,
+              danger: id === 'delete',
+              onSelect: () => run(id),
+            },
+      ),
+    });
+  };
+
+  const handleFolderContextMenu = (entry: FolderEntry, event: React.MouseEvent<HTMLElement>): void => {
+    openRowMenu(
+      event,
+      entry.parentId === null ? shortName(entry.name) : entry.name,
+      [['manage-folders', t('sidebar.folders.manage')]],
+      () => onManageFolders(),
+    );
+  };
+
   const categoryItems = (nodes: CategoryNode[]): React.JSX.Element => (
     <>
       {nodes.map((node) => {
         const category = node.category;
         const around = siblingsAround(taxonomy.categories, category.id);
+        const actions: [string, string, boolean?][] = [
+          ['sub', t('sidebar.newSubcategory')],
+          ['rename', t('sidebar.rename')],
+          ['move', t('sidebar.moveTo')],
+          ['up', t('sidebar.up'), around.before === null],
+          ['down', t('sidebar.down'), around.after === null],
+          ['---1', ''],
+          ['delete', t('sidebar.delete')],
+        ];
+        const runCategoryAction = (action: string): void => {
+          if (action === 'sub') setOpened({ kind: 'new-category', parent: category.id });
+          else if (action === 'rename') setOpened({ kind: 'rename-category', category });
+          else if (action === 'move') setOpened({ kind: 'move-category', id: category.id });
+          else if (action === 'up' || action === 'down') moveCategory(category, action);
+          else if (action === 'delete') setOpened({ kind: 'delete-category', category });
+        };
         return (
           <TreeItem key={category.id} id={`category:${category.id}`} textValue={category.name} className="folder-item" data-category={category.id}>
             <TreeItemContent>
               {({ hasChildItems, isExpanded }) => (
-                <div className="folder-row">
+                <div
+                  className="folder-row"
+                  onContextMenu={(event) => openRowMenu(event, category.name, actions, runCategoryAction)}
+                >
                   <Chevron hasChildItems={hasChildItems} isExpanded={isExpanded} />
                   <span className="folder-name" title={category.name}>
                     {category.name}
                   </span>
                   {showCounts ? <span className="folder-count">{category.total}</span> : null}
-                  <Actions
-                    label={category.name}
-                    actions={[
-                      ['sub', t('sidebar.newSubcategory')],
-                      ['rename', t('sidebar.rename')],
-                      ['move', t('sidebar.moveTo')],
-                      ['up', t('sidebar.up'), around.before === null],
-                      ['down', t('sidebar.down'), around.after === null],
-                      ['---1', ''],
-                      ['delete', t('sidebar.delete')],
-                    ]}
-                    run={(action) => {
-                      if (action === 'sub') setOpened({ kind: 'new-category', parent: category.id });
-                      else if (action === 'rename') setOpened({ kind: 'rename-category', category });
-                      else if (action === 'move') setOpened({ kind: 'move-category', id: category.id });
-                      else if (action === 'up' || action === 'down') moveCategory(category, action);
-                      else if (action === 'delete') setOpened({ kind: 'delete-category', category });
-                    }}
-                  />
+                  <Actions label={category.name} actions={actions} run={runCategoryAction} />
                 </div>
               )}
             </TreeItemContent>
@@ -380,7 +433,7 @@ export const Sidebar = memo(function Sidebar({
         }
       >
         <Tree aria-label={t('sidebar.folders.filter')} className="folders" selectionMode="single" selectedKeys={selectedIn('folder')} expandedKeys={expanded} onExpandedChange={setExpanded} onSelectionChange={choose}>
-          <FolderItems nodes={tree} showCounts={showCounts} />
+          <FolderItems nodes={tree} showCounts={showCounts} onFolderContextMenu={handleFolderContextMenu} />
         </Tree>
       </Section>
 
@@ -397,22 +450,31 @@ export const Sidebar = memo(function Sidebar({
         <Section title={t('sidebar.tags')} addLabel={t('sidebar.tags.new')} onAdd={() => setOpened({ kind: 'tag', tag: null })}>
           {taxonomy.tags.length === 0 ? <p className="side-empty">{t('sidebar.tags.none')}</p> : null}
           <GridList aria-label={t('sidebar.tags.filter')} className="side-list" selectionMode="single" selectedKeys={selectedIn('tag')} onSelectionChange={choose} items={taxonomy.tags} dependencies={[locale]}>
-            {(tag) => (
-              <GridListItem id={`tag:${tag.id}`} textValue={tag.name} className="side-item" data-tag={tag.id}>
-                <span className={`tag-dot tag-${tag.color ?? 'none'}`} aria-hidden="true" />
-                <span className="folder-name">{tag.name}</span>
-                {showCounts ? <span className="folder-count">{tag.works}</span> : null}
-                <Actions
-                  label={tag.name}
-                  actions={[
-                    ['edit', t('sidebar.tags.edit')],
-                    ['---1', ''],
-                    ['delete', t('sidebar.delete')],
-                  ]}
-                  run={(action) => setOpened(action === 'edit' ? { kind: 'tag', tag } : { kind: 'delete-tag', tag })}
-                />
-              </GridListItem>
-            )}
+            {(tag) => {
+              const actions: [string, string, boolean?][] = [
+                ['edit', t('sidebar.tags.edit')],
+                ['---1', ''],
+                ['delete', t('sidebar.delete')],
+              ];
+              const runTagAction = (action: string): void =>
+                setOpened(action === 'edit' ? { kind: 'tag', tag } : { kind: 'delete-tag', tag });
+              return (
+                <GridListItem
+                  id={`tag:${tag.id}`}
+                  textValue={tag.name}
+                  className="side-item"
+                  data-tag={tag.id}
+                  onContextMenu={(event: React.MouseEvent<HTMLElement>) =>
+                    openRowMenu(event, tag.name, actions, runTagAction)
+                  }
+                >
+                  <span className={`tag-dot tag-${tag.color ?? 'none'}`} aria-hidden="true" />
+                  <span className="folder-name">{tag.name}</span>
+                  {showCounts ? <span className="folder-count">{tag.works}</span> : null}
+                  <Actions label={tag.name} actions={actions} run={runTagAction} />
+                </GridListItem>
+              );
+            }}
           </GridList>
         </Section>
       ) : null}
@@ -423,27 +485,33 @@ export const Sidebar = memo(function Sidebar({
           <GridList aria-label={t('sidebar.collections.filter')} className="side-list" selectionMode="single" selectedKeys={selectedIn('collection')} onSelectionChange={choose} items={taxonomy.collections} dependencies={[locale]}>
             {(collection) => {
               const at = taxonomy.collections.indexOf(collection);
+              const actions: [string, string, boolean?][] = [
+                ['edit', t('sidebar.collections.edit')],
+                ['up', t('sidebar.up'), at === 0],
+                ['down', t('sidebar.down'), at === taxonomy.collections.length - 1],
+                ['---1', ''],
+                ['delete', t('sidebar.delete')],
+              ];
+              const runCollectionAction = (action: string): void => {
+                if (action === 'edit') setOpened({ kind: 'collection', collection });
+                else if (action === 'up' || action === 'down') moveCollection(collection.id, action);
+                else setOpened({ kind: 'delete-collection', id: collection.id, name: collection.name });
+              };
               return (
-                <GridListItem id={`collection:${collection.id}`} textValue={collection.name} className="side-item" data-collection={collection.id}>
+                <GridListItem
+                  id={`collection:${collection.id}`}
+                  textValue={collection.name}
+                  className="side-item"
+                  data-collection={collection.id}
+                  onContextMenu={(event: React.MouseEvent<HTMLElement>) =>
+                    openRowMenu(event, collection.name, actions, runCollectionAction)
+                  }
+                >
                   <span className="folder-name" title={collection.description || collection.name}>
                     {collection.name}
                   </span>
                   {showCounts ? <span className="folder-count">{collection.works}</span> : null}
-                  <Actions
-                    label={collection.name}
-                    actions={[
-                      ['edit', t('sidebar.collections.edit')],
-                      ['up', t('sidebar.up'), at === 0],
-                      ['down', t('sidebar.down'), at === taxonomy.collections.length - 1],
-                      ['---1', ''],
-                      ['delete', t('sidebar.delete')],
-                    ]}
-                    run={(action) => {
-                      if (action === 'edit') setOpened({ kind: 'collection', collection });
-                      else if (action === 'up' || action === 'down') moveCollection(collection.id, action);
-                      else setOpened({ kind: 'delete-collection', id: collection.id, name: collection.name });
-                    }}
-                  />
+                  <Actions label={collection.name} actions={actions} run={runCollectionAction} />
                 </GridListItem>
               );
             }}
@@ -455,32 +523,41 @@ export const Sidebar = memo(function Sidebar({
         <Section title={t('sidebar.smart')} addLabel={t('sidebar.smart.new')} onAdd={() => setOpened({ kind: 'smart', smart: null })}>
           {taxonomy.smart.length === 0 ? <p className="side-empty">{t('sidebar.smart.none')}</p> : null}
           <GridList aria-label={t('sidebar.smart.filter')} className="side-list" selectionMode="single" selectedKeys={selectedIn('smart')} onSelectionChange={choose} items={taxonomy.smart} dependencies={[locale]}>
-            {(smart) => (
-              <GridListItem id={`smart:${smart.id}`} textValue={smart.name} className="side-item" data-smart={smart.id}>
-                <span className="smart-mark" aria-hidden="true">
-                  ⚙
-                </span>
-                <span className="folder-name" title={smart.broken ?? smart.name}>
-                  {smart.name}
-                </span>
-                {smart.broken !== null ? (
-                  <span className="broken" title={smart.broken} aria-label={t('sidebar.smart.broken')}>
-                    !
+            {(smart) => {
+              const actions: [string, string, boolean?][] = [
+                ['edit', t('sidebar.smart.edit')],
+                ['---1', ''],
+                ['delete', t('sidebar.delete')],
+              ];
+              const runSmartAction = (action: string): void =>
+                setOpened(action === 'edit' ? { kind: 'smart', smart } : { kind: 'delete-smart', smart });
+              return (
+                <GridListItem
+                  id={`smart:${smart.id}`}
+                  textValue={smart.name}
+                  className="side-item"
+                  data-smart={smart.id}
+                  onContextMenu={(event: React.MouseEvent<HTMLElement>) =>
+                    openRowMenu(event, smart.name, actions, runSmartAction)
+                  }
+                >
+                  <span className="smart-mark" aria-hidden="true">
+                    ⚙
                   </span>
-                ) : showCounts ? (
-                  <span className="folder-count">{smart.works}</span>
-                ) : null}
-                <Actions
-                  label={smart.name}
-                  actions={[
-                    ['edit', t('sidebar.smart.edit')],
-                    ['---1', ''],
-                    ['delete', t('sidebar.delete')],
-                  ]}
-                  run={(action) => setOpened(action === 'edit' ? { kind: 'smart', smart } : { kind: 'delete-smart', smart })}
-                />
-              </GridListItem>
-            )}
+                  <span className="folder-name" title={smart.broken ?? smart.name}>
+                    {smart.name}
+                  </span>
+                  {smart.broken !== null ? (
+                    <span className="broken" title={smart.broken} aria-label={t('sidebar.smart.broken')}>
+                      !
+                    </span>
+                  ) : showCounts ? (
+                    <span className="folder-count">{smart.works}</span>
+                  ) : null}
+                  <Actions label={smart.name} actions={actions} run={runSmartAction} />
+                </GridListItem>
+              );
+            }}
           </GridList>
         </Section>
       ) : null}

@@ -22,6 +22,11 @@ export interface AddRootsResult {
   rejected: RejectedFolder[];
 }
 
+export interface CopyFilesResult {
+  copied: number;
+  missing: number;
+}
+
 export interface LibraryInfo {
   open: boolean;
   location: string | null;
@@ -525,16 +530,21 @@ export const api = {
   removeRoot: (id: number) => invoke<LibraryInfo>('library_remove_root', { id }),
   chooseExisting: () => invoke<LibraryInfo | null>('library_choose_existing'),
   browse: (query: BrowseFilter & { text: string; offset: number; limit: number }) => invoke<BrowsePage>('library_browse', { query }),
+  reconcileLibrary: () => invoke<void>('library_reconcile'),
+  revealBookInExplorer: (documentId: number) => invoke<void>('reveal_book_in_explorer', { documentId }),
+  copyBooksToClipboard: (documentIds: number[]) => invoke<CopyFilesResult>('copy_books_to_clipboard', { documentIds }),
   taxonomy: () => invoke<Taxonomy>('taxonomy'),
   createCategory: (parent: number | null, name: string, place: Place) => invoke<number>('category_create', { parent, name, place }),
   renameCategory: (id: number, name: string) => invoke<void>('category_rename', { id, name }),
   moveCategory: (id: number, parent: number | null, place: Place) => invoke<void>('category_move', { id, parent, place }),
   deleteCategory: (id: number) => invoke<void>('category_delete', { id }),
+  setCategoryWorks: (works: number[], category: number, member: boolean) => invoke<void>('category_set_works', { works, category, member }),
   createTag: (name: string, color: string | null) => invoke<number>('tag_create', { name, color }),
   /** `color` left out keeps the tag's color; `null` takes it away. */
   updateTag: (id: number, name: string | null, color?: string | null) =>
     invoke<void>('tag_update', { id, name, color: color ?? null, clearColor: color === null }),
   deleteTag: (id: number) => invoke<void>('tag_delete', { id }),
+  setTagWorks: (works: number[], tag: number, member: boolean) => invoke<void>('tag_set_works', { works, tag, member }),
   createCollection: (name: string, description: string, place: Place) => invoke<number>('collection_create', { name, description, place }),
   updateCollection: (id: number, name: string | null, description: string | null) => invoke<void>('collection_update', { id, name, description }),
   moveCollection: (id: number, place: Place) => invoke<void>('collection_move', { id, place }),

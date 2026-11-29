@@ -370,10 +370,37 @@ export class FlowEngine {
   private wire(doc: Document, index: number): void {
     doc.addEventListener('keydown', (event) => this.onKey(event));
     doc.addEventListener('click', (event) => this.onClick(event, index));
+    doc.addEventListener('contextmenu', (event) => this.onSectionContextMenu(event, doc));
     this.annotations.wire(doc, index);
     // Weakly, and pruned here: only the test hook below reads these.
     this.wired = this.wired.filter((ref) => (ref.deref()?.defaultView ?? null) !== null);
     this.wired.push(new WeakRef(doc));
+  }
+
+  /** Reports a right-click on the reader's own chrome/margin outside a section frame. */
+  onOuterContextMenu(event: MouseEvent): void {
+    event.preventDefault();
+    this.annotations.report();
+    this.send({
+      type: 'context-menu',
+      x: event.clientX,
+      y: event.clientY,
+      hasSelection: this.annotations.hasActiveSelection(),
+    });
+  }
+
+  private onSectionContextMenu(event: MouseEvent, doc: Document): void {
+    event.preventDefault();
+    this.annotations.report();
+    const box = doc.defaultView?.frameElement?.getBoundingClientRect();
+    const x = (box?.left ?? 0) + event.clientX;
+    const y = (box?.top ?? 0) + event.clientY;
+    this.send({
+      type: 'context-menu',
+      x,
+      y,
+      hasSelection: this.annotations.hasActiveSelection(),
+    });
   }
 
   /** For tests: clicks the first link to `href` in a section on screen, as a reader would. */

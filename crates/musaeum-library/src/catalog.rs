@@ -161,6 +161,21 @@ impl Library {
             .map(|mut files| files.pop())
     }
 
+    /// Whether `document` is a known document record in this library (even if its file is absent).
+    pub fn document_exists(&self, document: DocumentId) -> Result<bool> {
+        if document <= 0 {
+            return Ok(false);
+        }
+        self.database().read(move |connection| {
+            let exists: i64 = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM document WHERE id = ?1)",
+                params![document],
+                |row| row.get(0),
+            )?;
+            Ok(exists != 0)
+        })
+    }
+
     /// The file to open for every document that has one there, hashed, for work that is kept by
     /// the bytes, such as covers.
     pub fn hashed_book_files(&self) -> Result<Vec<BookFile>> {

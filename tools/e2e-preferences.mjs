@@ -362,22 +362,34 @@ async function run(work) {
     const grid = await main.evaluate("document.querySelector('.book-grid, .book-table')?.getAttribute('aria-label') ?? null");
     step('English at once: the dialog, the toolbar and the books\' grid', heading === EN['prefs.title'] && button === EN['library.actions.label'] && grid === EN['library.books.label'], { heading, button, grid });
 
-    // 7. The details beside the books: Escape in them goes back to the books, and Escape there
-    // puts them away, the focus staying with the books.
+    // 7. Pure selection + centered Details modal: clicking a book only selects it without opening
+    // Details; Alt+Enter opens the centered Details modal; Escape closes the modal and returns focus
+    // to the books; Escape again clears the selection with focus staying on the books.
     await click(main, `[data-document="${row.documentId}"]`);
-    await waitFor(main, "document.querySelector('.inspector') !== null", { timeoutMs: 10_000, what: 'the details' });
+    await waitFor(main, 'window.musaeumApp.selection().length === 1', { timeoutMs: 5000, what: 'the book selected' });
+    const pureClickNoDetails = await main.evaluate("document.querySelector('.inspector') === null");
+    await press(main, 'Enter', 1);
+    await waitFor(main, "document.querySelector('.inspector') !== null", { timeoutMs: 10_000, what: 'the details modal' });
     // The details read the work first; their fields come after.
     await waitFor(main, "document.querySelector('.inspector input') !== null", { timeoutMs: 10_000, what: 'the fields of the details' });
     await main.evaluate("document.querySelector('.inspector input').focus()");
     const inDetails = await activeInside(main, '.inspector');
     await press(main, 'Escape');
-    await delay(150);
-    const toBooks = await activeInside(main, '.shelf');
-    await press(main, 'Escape');
     await waitFor(main, "document.querySelector('.inspector') === null", { timeoutMs: 5000, what: 'the details to close' });
     await delay(150);
+    const toBooks = await activeInside(main, '.shelf');
+    const keptSelected = (await main.evaluate('window.musaeumApp.selection().length')) === 1;
+    await press(main, 'Escape');
+    await waitFor(main, 'window.musaeumApp.selection().length === 0', { timeoutMs: 5000, what: 'the selection to clear' });
+    await delay(150);
     const stillBooks = await activeInside(main, '.shelf');
-    step('the details: Escape goes back to the books, Escape again puts the details away, the focus stays with the books', inDetails && toBooks && stillBooks, { inDetails, toBooks, stillBooks });
+    step('the details: Escape goes back to the books, Escape again puts the details away, the focus stays with the books', pureClickNoDetails && inDetails && toBooks && keptSelected && stillBooks, {
+      pureClickNoDetails,
+      inDetails,
+      toBooks,
+      keptSelected,
+      stillBooks,
+    });
 
     // 8. In the reader, in English: a highlight, and everything the Rust side writes.
     await openBook(main, row.documentId);

@@ -70,6 +70,7 @@ import {
 } from './annotations/AnnotationUi';
 import { AnnotationStore, draft, type Entry } from './annotations/store';
 import { type ExchangeControls, useExchange } from '../ExchangeSection';
+import { findEditableTarget, useContextMenu } from '../ContextMenu';
 import { getLocale, type MessageKey, t, tn, useLocale, useT } from '../i18n';
 import { onEscape, useFocusReturn } from '../focus';
 import { ScrollFrame } from '../OverlayScrollbar';
@@ -372,6 +373,8 @@ export interface ReaderViewProps {
   onTargetReached?(): void;
   /** Opens the Preferences. */
   onPreferences?(): void;
+  /** Opens the centered `Details` modal for the currently open book. */
+  onOpenBookDetails?(book: BookRow, restoreFocusTo?: HTMLElement | null): void;
   /** Whether the window is currently in `F11` fullscreen. */
   isFullscreen?: boolean;
   /** Toggles `F11` fullscreen from reader shortcuts (including inside flowing books). */
@@ -395,11 +398,13 @@ export function ReaderView({
   targetSeq = 0,
   onTargetReached,
   onPreferences,
+  onOpenBookDetails,
   isFullscreen = false,
   onToggleFullscreen,
   onReaderShortcut,
 }: ReaderViewProps): React.JSX.Element {
   const t = useT();
+  const { openContextMenu } = useContextMenu();
   const kind = book.layout;
   const initialSnapshotRef = useRef<ReaderTabSnapshot | undefined>(snapshot);
   const hasOpenedLiveRef = useRef(false);
@@ -522,6 +527,9 @@ export function ReaderView({
     };
   }, [store]);
   const [selection, setSelection] = useState<ReaderSelection | null>(null);
+  const selectionRef = useRef<ReaderSelection | null>(null);
+  selectionRef.current = selection;
+  const openReaderContextMenuRef = useRef<(x: number, y: number, hasFlowSelection?: boolean) => void>(() => {});
   const [activeMark, setActiveMark] = useState<{ uuid: string; rect: ScreenRect } | null>(null);
   const [editing, setEditing] = useState<Entry | null>(null);
   const [panelOpen, setPanelOpen] = useState<boolean>(() => snapshot?.annotationsOpen ?? false);
@@ -916,7 +924,10 @@ export function ReaderView({
           const box = canvas.getBoundingClientRect();
           const rect = chosen.rect === null ? null : { ...chosen.rect, x: chosen.rect.x + box.left, y: chosen.rect.y + box.top };
           setActiveMark(null);
-          setSelection(chosen.spans.length === 0 ? null : { kind: 'fixed', spans: chosen.spans, text: chosen.text, rect });
+          const nextSel: ReaderSelection | null =
+            chosen.spans.length === 0 ? null : { kind: 'fixed', spans: chosen.spans, text: chosen.text, rect };
+          selectionRef.current = nextSel;
+          setSelection(nextSel);
         },
         onMarkClick: (id, rect) => {
           if (cancelled) {
@@ -1085,18 +1096,25 @@ export function ReaderView({
             return;
           }
           setActiveMark(null);
-          setSelection(
+          const nextSel: ReaderSelection | null =
             chosen.start === null || chosen.end === null
               ? null
-              : { kind: 'flow', start: chosen.start, end: chosen.end, text: chosen.text, rect: chosen.rect },
-          );
+              : { kind: 'flow', start: chosen.start, end: chosen.end, text: chosen.text, rect: chosen.rect };
+          selectionRef.current = nextSel;
+          setSelection(nextSel);
         },
         markClick: (id, rect) => {
           if (cancelled) {
             return;
           }
+          selectionRef.current = null;
           setSelection(null);
           setActiveMark({ uuid: id, rect });
+        },
+        contextMenu: ({ x, y, hasSelection }) => {
+          if (!cancelled) {
+            openReaderContextMenuRef.current(x, y, hasSelection);
+          }
         },
       },
       { restore: flowRestore, signal: abort.signal },
@@ -1413,6 +1431,177 @@ export function ReaderView({
   );
   onShortcut.current = shortcut;
 
+  const openReaderContextMenu = useCallback(
+    (x: number, y: number, hasFlowSelection?: boolean) => {
+      const currentSel = selectionRef.current;
+      const withSelection =
+        currentSel !== null && (hasFlowSelection === undefined || hasFlowSelection);
+
+      if (withSelection && currentSel !== null) {
+        const highlightColors: readonly { id: string; key: MessageKey; hex: string }[] = [
+          { id: 'yellow', key: 'annot.color.yellow', hex: '#ffe36b' },
+          { id: 'green', key: 'annot.color.green', hex: '#a8e6a1' },
+          { id: 'blue', key: 'annot.color.blue', hex: '#99c9fc' },
+          { id: 'pink', key: 'annot.color.pink', hex: '#faadd6' },
+          { id: 'purple', key: 'annot.color.purple', hex: '#c7b5fc' },
+        ];
+        openContextMenu({
+          x,
+          y,
+          label: t('reader.menu.label'),
+          restoreFocusTo: surface.current,
+          items: [
+            {
+              id: 'reader-copy',
+              label: t('common.edit.copy'),
+              shortcut: 'Ctrl+C',
+              onSelect: () => copySelection(currentSel),
+            },
+            {
+              kind: 'submenu',
+              id: 'reader-highlight',
+              label: t('annot.kind.highlight'),
+              items: highlightColors.map((swatch) => ({
+                id: `hl-${swatch.id}`,
+                label: t(swatch.key),
+                swatchColor: swatch.hex,
+                onSelect: () => {
+                  selectionRef.current = null;
+                  setSelection(null);
+                  void annotate(currentSel, 'highlight', swatch.id);
+                },
+              })),
+            },
+            {
+              id: 'reader-underline',
+              label: t('annot.bar.underline'),
+              onSelect: () => {
+                selectionRef.current = null;
+                setSelection(null);
+                void annotate(currentSel, 'underline', lastColor.current);
+              },
+            },
+            {
+              id: 'reader-note',
+              label: t('reader.menu.addNote'),
+              onSelect: () => {
+                selectionRef.current = null;
+                setSelection(null);
+                void annotate(currentSel, 'note', lastColor.current).then((written) => {
+                  if (written !== null) {
+                    setEditing(written);
+                  }
+                });
+              },
+            },
+          ],
+        });
+        return;
+      }
+
+      const fitMode =
+        kind === 'fixed' && status !== null
+          ? deriveFixedFitMode(status.mode, status.zoom)
+          : null;
+
+      openContextMenu({
+        x,
+        y,
+        label: t('reader.menu.label'),
+        restoreFocusTo: surface.current,
+        items: [
+          {
+            id: 'reader-mode-paginated',
+            label: t('reader.mode.paginated'),
+            checked: mode === 'paginated',
+            shortcut: mode !== 'paginated' ? 'C' : undefined,
+            onSelect: () => changeMode('paginated'),
+          },
+          {
+            id: 'reader-mode-continuous',
+            label: t('reader.mode.continuous'),
+            checked: mode === 'continuous',
+            shortcut: mode !== 'continuous' ? 'C' : undefined,
+            onSelect: () => changeMode('continuous'),
+          },
+          { kind: 'separator', id: 'reader-sep-panels' },
+          {
+            id: 'reader-toc',
+            label: t('reader.toc'),
+            checked: tocOpen,
+            onSelect: () => setTocOpen((open) => !open),
+          },
+          {
+            id: 'reader-annotations',
+            label:
+              entries.length > 0
+                ? t('reader.annotations.count', { count: entries.length })
+                : t('reader.annotations'),
+            checked: panelOpen,
+            onSelect: () => setPanelOpen((open) => !open),
+          },
+          ...(kind === 'fixed'
+            ? [
+                { kind: 'separator' as const, id: 'reader-sep-fit' },
+                {
+                  id: 'reader-fit-page',
+                  label: t('reader.menu.fitPage'),
+                  checked: fitMode === 'page',
+                  onSelect: () => fixed.current?.send({ type: 'fit', target: 'page' }),
+                },
+                {
+                  id: 'reader-fit-width',
+                  label: t('reader.menu.fitWidth'),
+                  checked: fitMode === 'width',
+                  onSelect: () => fixed.current?.send({ type: 'fit', target: 'width' }),
+                },
+              ]
+            : []),
+          { kind: 'separator', id: 'reader-sep-window' },
+          {
+            id: 'reader-fullscreen',
+            label: isFullscreen ? t('reader.menu.exitFullscreen') : t('reader.menu.fullscreen'),
+            shortcut: 'F11',
+            onSelect: () => onToggleFullscreen?.(),
+          },
+          {
+            id: 'reader-book-details',
+            label: t('common.tabs.bookDetails'),
+            shortcut: 'Alt+Enter',
+            onSelect: () => onOpenBookDetails?.(book, surface.current),
+          },
+          {
+            id: 'reader-reveal',
+            label: t('common.file.reveal'),
+            onSelect: () => {
+              void api
+                .revealBookInExplorer(book.documentId)
+                .catch((reason: unknown) => setNotice(String(reason)));
+            },
+          },
+        ],
+      });
+    },
+    [
+      annotate,
+      book,
+      changeMode,
+      copySelection,
+      entries.length,
+      isFullscreen,
+      kind,
+      mode,
+      onOpenBookDetails,
+      onToggleFullscreen,
+      openContextMenu,
+      panelOpen,
+      status,
+      t,
+      tocOpen,
+    ],
+  );
+  openReaderContextMenuRef.current = openReaderContextMenu;
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       const target = event.target as HTMLElement | null;
@@ -1425,6 +1614,18 @@ export function ReaderView({
       if (event.altKey && event.key === 'ArrowLeft') {
         event.preventDefault();
         void back();
+        return;
+      }
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        event.key === 'Enter' &&
+        document.querySelector('.modal-overlay') === null
+      ) {
+        event.preventDefault();
+        onOpenBookDetails?.(book, surface.current);
         return;
       }
       if (event.ctrlKey && (event.key === 'c' || event.key === 'C') && (selection?.kind === 'fixed' || selection?.kind === 'region')) {
@@ -1463,7 +1664,7 @@ export function ReaderView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [kind, shortcut, back, selection, activeMark, clearSelection, copySelection]);
+  }, [kind, shortcut, back, book, onOpenBookDetails, selection, activeMark, clearSelection, copySelection]);
 
   const sectionOf = useMemo(() => {
     const info = flow.current?.info;
@@ -1693,7 +1894,20 @@ export function ReaderView({
             </nav>
           </ScrollFrame>
         ) : null}
-            <div ref={surface} className={ready ? 'reader-surface is-ready' : 'reader-surface'} style={kind === 'flow' && style !== null ? { background: THEMES[style.theme].background } : undefined} />
+            <div
+              ref={surface}
+              tabIndex={-1}
+              className={ready ? 'reader-surface is-ready' : 'reader-surface'}
+              style={kind === 'flow' && style !== null ? { background: THEMES[style.theme].background } : undefined}
+              onContextMenu={(event) => {
+                if (findEditableTarget(event.target) !== null) {
+                  return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                openReaderContextMenu(event.clientX, event.clientY);
+              }}
+            />
         {panelOpen ? (
           <Inspector
             documentId={book.documentId}

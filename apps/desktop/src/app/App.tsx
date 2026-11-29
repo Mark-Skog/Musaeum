@@ -6,14 +6,16 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { StartupOptions } from '../protocol';
 import type { Shortcut } from '../reader/messages';
 import { api, type BookRow, type ReaderTarget, type SelectedBook } from './api';
+import { ContextMenuProvider } from './ContextMenu';
 import { exchangeHooks } from './ExchangeSection';
 import type { ExchangeAction } from './exchange';
-import { useT } from './i18n';
+import { tn, useT } from './i18n';
+import { ConfirmDialog, reasonOf } from './library/dialogs';
 import { FRESH_LIBRARY, type LibraryMemory, type LibraryMenuAction, LibraryView } from './library/LibraryView';
 import { useLibrary } from './library/use-books';
 import { PreferencesDialog } from './preferences/PreferencesDialog';
@@ -25,18 +27,24 @@ import {
   activeBookTab,
   closeActiveBookTab,
   closeAllBookTabs,
+  closeOtherTabs,
   closeTab,
   closeTabForDocument,
   closeTabsForFolders,
   closeTabsForWork,
   closeTabsForWorks,
+  closeTabsToRight,
   createInitialTabsState,
   HOME_TAB_ID,
+  MAX_UNCONFIRMED_BULK_TABS,
   mergeWorksInTabs,
   nextTab,
+  openBooksInTabs,
   openBookTab,
   prevTab,
+  type BookTab,
   type ReaderTabSnapshot,
+  reorderBookTab,
   selectTabByIndex,
   setTabSnapshot,
   type TabId,
@@ -82,9 +90,33 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
   const lastLibraryLocationRef = useRef<string | null>(null);
   const opened = useRef(0);
   const libraryActionsRef = useRef<((action: LibraryMenuAction) => void) | null>(null);
+  const openBookDetailsRef = useRef<((book: BookRow, restoreFocusTo?: HTMLElement | null) => void) | null>(null);
   const [exchangeBusy, setExchangeBusy] = useState(false);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const [pendingBulkOpen, setPendingBulkOpen] = useState<BookRow[] | null>(null);
+  const [toast, setToast] = useState<{ text: string; failed: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const openPreferences = useCallback(() => setPreferencesOpen(true), []);
+
+  const showToast = useCallback((text: string, failed = false) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ text, failed });
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 3200);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const activeTab = activeBookTab(tabs);
   const activeBook = activeTab?.book ?? null;
@@ -137,6 +169,87 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
     [transitionTabs],
   );
 
+  const handleCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      for (const key of consumedTargets.current.keys()) {
+        if (key !== keepTabId) {
+          consumedTargets.current.delete(key);
+        }
+      }
+      transitionTabs((prev) => closeOtherTabs(prev, keepTabId));
+    },
+    [transitionTabs],
+  );
+
+  const handleCloseTabsToRight = useCallback(
+    (fromTabId: string) => {
+      transitionTabs((prev) => {
+        const next = closeTabsToRight(prev, fromTabId);
+        const kept = new Set(next.bookTabs.map((tab) => tab.id));
+        for (const key of consumedTargets.current.keys()) {
+          if (!kept.has(key)) {
+            consumedTargets.current.delete(key);
+          }
+        }
+        return next;
+      });
+    },
+    [transitionTabs],
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    consumedTargets.current.clear();
+    transitionTabs(closeAllBookTabs);
+  }, [transitionTabs]);
+
+  const handleReorderTab = useCallback((fromIndex: number, toIndex: number) => {
+    setTabs((prev) => reorderBookTab(prev, fromIndex, toIndex));
+  }, []);
+
+  const handleOpenTabDetails = useCallback((tab: BookTab, triggerEl: HTMLElement | null) => {
+    const row = tab.book ?? rows.current.rows.find((candidate) => candidate.documentId === tab.documentId);
+    if (row !== undefined) {
+      openBookDetailsRef.current?.(row, triggerEl);
+    }
+  }, []);
+
+  const handleOpenReaderDetails = useCallback((book: BookRow, restoreFocusTo?: HTMLElement | null) => {
+    openBookDetailsRef.current?.(book, restoreFocusTo);
+  }, []);
+
+  const copyBookFiles = useCallback(
+    (documentIds: number[]) => {
+      if (documentIds.length === 0) {
+        return;
+      }
+      void api
+        .copyBooksToClipboard(documentIds)
+        .then((result) => {
+          if (result.missing > 0) {
+            showToast(
+              tn('common.file.copiedWithMissing', result.copied, {
+                copied: result.copied,
+                missing: result.missing,
+              }),
+            );
+          } else {
+            showToast(tn('common.file.copied', result.copied));
+          }
+        })
+        .catch((reason: unknown) => showToast(reasonOf(reason), true));
+    },
+    [showToast],
+  );
+
+  const revealBookFile = useCallback(
+    (documentId: number) => {
+      void api
+        .revealBookInExplorer(documentId)
+        .catch((reason: unknown) => showToast(reasonOf(reason), true));
+    },
+    [showToast],
+  );
+
   /** Switches back to the Library (`'home'`) tab while keeping the open book's tab in the strip. */
   const goHome = useCallback(() => {
     transitionTabs((prev) => activateTab(prev, HOME_TAB_ID));
@@ -162,6 +275,26 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
       transitionTabs((prev) => openBookTab(prev, next, at ?? null));
     },
     [transitionTabs],
+  );
+
+  const openMany = useCallback(
+    (booksToOpen: BookRow[]) => {
+      if (booksToOpen.length === 0) {
+        return;
+      }
+      if (booksToOpen.length > MAX_UNCONFIRMED_BULK_TABS) {
+        setPendingBulkOpen(booksToOpen);
+        return;
+      }
+      opened.current++;
+      transitionTabs((prev) => openBooksInTabs(prev, booksToOpen));
+    },
+    [transitionTabs],
+  );
+
+  const openDocumentIds = useMemo(
+    () => new Set(tabs.bookTabs.map((tab) => tab.documentId)),
+    [tabs.bookTabs],
   );
 
   const handleWorkSaved = useCallback((workId: number, nextTitle: string) => {
@@ -527,78 +660,117 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
       : null;
 
   return (
-    <div className="app">
-      <TitleBar
-        tabs={tabs.bookTabs}
-        activeTabId={tabs.activeTabId}
-        libraryOpen={library.info?.open === true}
-        exchangeBusy={exchangeBusy}
-        maximized={chrome.maximized}
-        hidden={chrome.fullscreen}
-        onSelectTab={selectTab}
-        onCloseTab={closeTabById}
-        onMenuAction={handleTitleBarMenuAction}
-        onOpenPreferences={openPreferences}
-        onMinimize={chrome.minimize}
-        onToggleMaximize={chrome.toggleMaximize}
-        onClose={() => void handleWindowClose()}
-      />
-      <div className="app-stage">
-        <div
-          className="library-host"
-          hidden={!isHomeActive}
-          inert={!isHomeActive || undefined}
-          aria-hidden={!isHomeActive || undefined}
-        >
-          <LibraryView
-            active={isHomeActive}
-            info={library.info}
-            folders={library.folders}
-            generation={library.generation}
-            onChanged={library.refresh}
-            onOpen={open}
-            memory={memory}
-            onRows={onRows}
-            onSelection={onSelection}
-            calibreRequest={calibreRequest}
-            onPreferences={openPreferences}
-            actionsRef={libraryActionsRef}
-            onExchangeBusyChange={setExchangeBusy}
-            onWorkSaved={handleWorkSaved}
-            onRootRemoved={handleRootRemoved}
-            onWorksMerged={handleWorksMerged}
-            onSuggestionAccepted={handleSuggestionAccepted}
-          />
+    <ContextMenuProvider>
+      <div className="app">
+        <TitleBar
+          tabs={tabs.bookTabs}
+          activeTabId={tabs.activeTabId}
+          libraryOpen={library.info?.open === true}
+          exchangeBusy={exchangeBusy}
+          maximized={chrome.maximized}
+          hidden={chrome.fullscreen}
+          onSelectTab={selectTab}
+          onCloseTab={closeTabById}
+          onCloseOtherTabs={handleCloseOtherTabs}
+          onCloseTabsToRight={handleCloseTabsToRight}
+          onCloseAllTabs={handleCloseAllTabs}
+          onReorderTab={handleReorderTab}
+          onTabDetails={handleOpenTabDetails}
+          onCopyTabFile={(docId) => copyBookFiles([docId])}
+          onRevealTabFile={revealBookFile}
+          onMenuAction={handleTitleBarMenuAction}
+          onOpenPreferences={openPreferences}
+          onMinimize={chrome.minimize}
+          onToggleMaximize={chrome.toggleMaximize}
+          onClose={() => void handleWindowClose()}
+        />
+        <div className="app-stage">
+          <div
+            className="library-host"
+            hidden={!isHomeActive}
+            inert={!isHomeActive || undefined}
+            aria-hidden={!isHomeActive || undefined}
+          >
+            <LibraryView
+              active={isHomeActive}
+              info={library.info}
+              folders={library.folders}
+              generation={library.generation}
+              onChanged={library.refresh}
+              onOpen={open}
+              memory={memory}
+              onRows={onRows}
+              onSelection={onSelection}
+              calibreRequest={calibreRequest}
+              onPreferences={openPreferences}
+              actionsRef={libraryActionsRef}
+              openBookDetailsRef={openBookDetailsRef}
+              onExchangeBusyChange={setExchangeBusy}
+              onWorkSaved={handleWorkSaved}
+              onRootRemoved={handleRootRemoved}
+              onWorksMerged={handleWorksMerged}
+              onSuggestionAccepted={handleSuggestionAccepted}
+              openDocumentIds={openDocumentIds}
+              onOpenMany={openMany}
+              onCopyFiles={copyBookFiles}
+              onRevealFile={revealBookFile}
+              onToast={showToast}
+            />
+          </div>
+          {activeTab !== null && activeBook !== null ? (
+            <ReaderView
+              key={activeTab.id}
+              book={activeBook}
+              options={options}
+              onBack={goHome}
+              onCloseTab={() => closeTabById(activeTab.id)}
+              onSessionClosed={library.refresh}
+              snapshot={activeTab.snapshot}
+              snapshotGetterRef={snapshotGetterRef}
+              onSnapshotCapture={(captured) => {
+                const tabId = activeTab.id;
+                setTabs((prev) => setTabSnapshot(prev, tabId, captured));
+              }}
+              flushRef={readerFlushRef}
+              probe={probe}
+              target={unconsumedTarget}
+              targetSeq={activeTab.targetSeq}
+              onTargetReached={() => {
+                consumedTargets.current.set(activeTab.id, activeTab.targetSeq);
+              }}
+              onPreferences={openPreferences}
+              onOpenBookDetails={handleOpenReaderDetails}
+              isFullscreen={chrome.fullscreen}
+              onToggleFullscreen={() => void chrome.toggleFullscreen()}
+              onReaderShortcut={handleReaderShortcut}
+            />
+          ) : null}
         </div>
-        {activeTab !== null && activeBook !== null ? (
-          <ReaderView
-            key={activeTab.id}
-            book={activeBook}
-            options={options}
-            onBack={goHome}
-            onCloseTab={() => closeTabById(activeTab.id)}
-            onSessionClosed={library.refresh}
-            snapshot={activeTab.snapshot}
-            snapshotGetterRef={snapshotGetterRef}
-            onSnapshotCapture={(captured) => {
-              const tabId = activeTab.id;
-              setTabs((prev) => setTabSnapshot(prev, tabId, captured));
+        {pendingBulkOpen !== null ? (
+          <ConfirmDialog
+            title={t('common.tabs.confirmBulkTitle', { count: pendingBulkOpen.length })}
+            message={t('common.tabs.confirmBulkMessage')}
+            confirmLabel={t('common.tabs.confirmBulkSubmit')}
+            onConfirm={async () => {
+              const batch = pendingBulkOpen;
+              setPendingBulkOpen(null);
+              opened.current++;
+              transitionTabs((prev) => openBooksInTabs(prev, batch));
             }}
-            flushRef={readerFlushRef}
-            probe={probe}
-            target={unconsumedTarget}
-            targetSeq={activeTab.targetSeq}
-            onTargetReached={() => {
-              consumedTargets.current.set(activeTab.id, activeTab.targetSeq);
-            }}
-            onPreferences={openPreferences}
-            isFullscreen={chrome.fullscreen}
-            onToggleFullscreen={() => void chrome.toggleFullscreen()}
-            onReaderShortcut={handleReaderShortcut}
+            onClose={() => setPendingBulkOpen(null)}
           />
         ) : null}
+        {preferencesOpen ? <PreferencesDialog onClose={() => setPreferencesOpen(false)} /> : null}
+        {toast !== null ? (
+          <div
+            className={toast.failed ? 'app-toast failed' : 'app-toast'}
+            role="status"
+            aria-live="polite"
+          >
+            {toast.text}
+          </div>
+        ) : null}
       </div>
-      {preferencesOpen ? <PreferencesDialog onClose={() => setPreferencesOpen(false)} /> : null}
-    </div>
+    </ContextMenuProvider>
   );
 }

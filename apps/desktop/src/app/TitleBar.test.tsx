@@ -346,8 +346,13 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
       scrollLeft = 0;
       scrollWidth = 900;
       clientWidth = 300;
+      rect = { left: 0, top: 0, width: 300, height: 35, right: 300, bottom: 35 };
       scrollIntoView = vi.fn();
       focus = vi.fn();
+      setPointerCapture = vi.fn();
+      releasePointerCapture = vi.fn();
+      hasPointerCapture = vi.fn(() => true);
+      getBoundingClientRect = () => this.rect;
       constructor(tag = 'DIV') {
         super();
         this.tagName = tag.toUpperCase();
@@ -427,6 +432,7 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
       addEventListener: () => {},
       removeEventListener: () => {},
     };
+    const winListeners = new Map<string, Set<(ev: MiniEvent) => void>>();
     const win = {
       __TAURI_INTERNALS__: { invoke: invokeSpy },
       document: doc,
@@ -435,8 +441,25 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
       SVGElement: MiniEl,
       Element: MiniEl,
       Node: MiniNode,
-      addEventListener: () => {},
-      removeEventListener: () => {},
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      addEventListener: (type: string, cb: (ev: MiniEvent) => void) => {
+        let set = winListeners.get(type);
+        if (!set) {
+          set = new Set();
+          winListeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener: (type: string, cb: (ev: MiniEvent) => void) => {
+        winListeners.get(type)?.delete(cb);
+      },
+      dispatchEvent: (ev: MiniEvent) => {
+        for (const cb of [...(winListeners.get(ev.type) ?? [])]) {
+          cb(ev);
+        }
+        return !ev.defaultPrevented;
+      },
     };
     doc.defaultView = win;
 
@@ -451,8 +474,9 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
 
     const onSelectTab = vi.fn();
     const onCloseTab = vi.fn();
+    const onReorderTab = vi.fn();
     const onMenuAction = vi.fn<(action: TitleBarMenuAction) => void>();
-    const sampleTabs = [makeBookTab(1, 'Solaris'), makeBookTab(2, 'Dune')];
+    const sampleTabs = [makeBookTab(1, 'Solaris'), makeBookTab(2, 'Dune'), makeBookTab(3, 'Foundation')];
 
     let latest: ReturnType<typeof useWindowChrome> | null = null;
     function Harness({ title, activeTabId }: { title: string; activeTabId: string }): React.JSX.Element | null {
@@ -466,6 +490,7 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
           hidden={chrome.fullscreen}
           onSelectTab={onSelectTab}
           onCloseTab={onCloseTab}
+          onReorderTab={onReorderTab}
           onMenuAction={onMenuAction}
           onMinimize={chrome.minimize}
           onToggleMaximize={chrome.toggleMaximize}
@@ -499,7 +524,7 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
 
     // Clicking background tab's close button closes it WITHOUT firing onSelectTab
     const tabItems = container.querySelectorAll('[data-tab-id]');
-    expect(tabItems).toHaveLength(2);
+    expect(tabItems).toHaveLength(3);
     expect(tabItems[0].scrollIntoView).toHaveBeenCalled();
 
     const secondCloseBtn = tabItems[1].querySelector('.titlebar-tab-close')!;
@@ -533,6 +558,61 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
       strip.dispatchEvent(new MiniEvent('wheel', { deltaY: 64, deltaX: 0, bubbles: true }));
     });
     expect(strip.scrollLeft).toBe(64);
+    strip.scrollLeft = 0;
+
+    // Assign realistic horizontal layout rects to the strip and the 3 book tabs ([40..140], [140..240], [240..340])
+    strip.rect = { left: 40, top: 4, width: 320, height: 36, right: 360, bottom: 40 };
+    strip.clientWidth = 320;
+    strip.scrollWidth = 320;
+    tabItems[0].rect = { left: 40, top: 4, width: 100, height: 36, right: 140, bottom: 40 };
+    tabItems[1].rect = { left: 140, top: 4, width: 100, height: 36, right: 240, bottom: 40 };
+    tabItems[2].rect = { left: 240, top: 4, width: 100, height: 36, right: 340, bottom: 40 };
+
+    // Movement below 6px threshold does NOT enter drag mode or reorder
+    act(() => {
+      tabItems[0].dispatchEvent(new MiniEvent('pointerdown', { button: 0, pointerId: 1, clientX: 80, bubbles: true }));
+      win.dispatchEvent(new MiniEvent('pointermove', { pointerId: 1, clientX: 84 }));
+      win.dispatchEvent(new MiniEvent('pointerup', { pointerId: 1, clientX: 84 }));
+    });
+    expect(tabItems[0].setPointerCapture).not.toHaveBeenCalled();
+    expect(onReorderTab).not.toHaveBeenCalled();
+
+    // Dragging tab 0 right past tab 2's center (+210px, clamped to strip bounds) captures pointer, shifts neighbors, and reorders 0 -> 2
+    act(() => {
+      tabItems[0].dispatchEvent(new MiniEvent('pointerdown', { button: 0, pointerId: 2, clientX: 80, bubbles: true }));
+      win.dispatchEvent(new MiniEvent('pointermove', { pointerId: 2, clientX: 300 }));
+    });
+    expect(tabItems[0].setPointerCapture).toHaveBeenCalledWith(2);
+    expect(tabItems[0].className).toContain('dragging');
+    // Clamped at maxDx = 200px so dragged tab [40+200..140+200] never invades window controls past 340
+    expect(tabItems[0].style.transform).toBe('translate(200px, 0)');
+    expect(tabItems[1].style.transform).toBe('translate(-100px, 0)');
+    expect(tabItems[2].style.transform).toBe('translate(-100px, 0)');
+
+    act(() => {
+      win.dispatchEvent(new MiniEvent('pointerup', { pointerId: 2, clientX: 300 }));
+    });
+    expect(onReorderTab).toHaveBeenCalledOnce();
+    expect(onReorderTab).toHaveBeenCalledWith(0, 2);
+    expect(tabItems[0].className).not.toContain('dragging');
+
+    // Pressing Escape during an active drag cancels reordering and restores original positions immediately
+    onReorderTab.mockClear();
+    act(() => {
+      tabItems[2].dispatchEvent(new MiniEvent('pointerdown', { button: 0, pointerId: 3, clientX: 290, bubbles: true }));
+      win.dispatchEvent(new MiniEvent('pointermove', { pointerId: 3, clientX: 90 }));
+    });
+    expect(tabItems[2].className).toContain('dragging');
+    // Clamped on left so tab 2 [240-200..340-200] = [40..140] never invades Home tab (< 40)
+    expect(tabItems[2].style.transform).toBe('translate(-200px, 0)');
+
+    act(() => {
+      win.dispatchEvent(new MiniEvent('keydown', { key: 'Escape' }));
+      win.dispatchEvent(new MiniEvent('pointerup', { pointerId: 3, clientX: 90 }));
+    });
+    expect(onReorderTab).not.toHaveBeenCalled();
+    expect(tabItems[2].className).not.toContain('dragging');
+    expect(tabItems[2].style.transform).toBe('');
 
     // Simulate OS Aero Snap maximizing the window
     windowMock.maximized = true;

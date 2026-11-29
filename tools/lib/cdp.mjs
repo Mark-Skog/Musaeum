@@ -404,16 +404,37 @@ export async function connectFrame(app, origin, pathname = '/reader.html', timeo
 /** Closes the window the way its close button would, and waits for the program to end. */
 export async function closeApp(app) {
   app.cdp.close();
-  execFileSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      `$p = Get-Process -Id ${app.child.pid} -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() }`,
-    ],
-    { windowsHide: true },
-  );
+  const closeScript = [
+    'Add-Type -Namespace MusaeumE2E -Name WinClose -MemberDefinition @"',
+    '  public delegate bool EnumProc(System.IntPtr hWnd, System.IntPtr lParam);',
+    '  [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, System.IntPtr lParam);',
+    '  [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint lpdwProcessId);',
+    '  [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetClassName(System.IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);',
+    '  [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr hWnd, uint Msg, System.IntPtr wParam, System.IntPtr lParam);',
+    '"@',
+    `$target = [uint32]${app.child.pid}`,
+    '$script:sent = $false',
+    '[MusaeumE2E.WinClose]::EnumWindows({',
+    '  param($h, $l)',
+    '  $wpid = [uint32]0',
+    '  [void][MusaeumE2E.WinClose]::GetWindowThreadProcessId($h, [ref]$wpid)',
+    '  if ($wpid -eq $target) {',
+    '    $cls = New-Object System.Text.StringBuilder 128',
+    '    [void][MusaeumE2E.WinClose]::GetClassName($h, $cls, 128)',
+    "    if ($cls.ToString() -eq 'Tauri Window') {",
+    '      [void][MusaeumE2E.WinClose]::PostMessage($h, 0x0010, [System.IntPtr]::Zero, [System.IntPtr]::Zero)',
+    '      $script:sent = $true',
+    '      return $false',
+    '    }',
+    '  }',
+    '  return $true',
+    '}, [System.IntPtr]::Zero) | Out-Null',
+    'if (-not $script:sent) {',
+    '  $p = Get-Process -Id $target -ErrorAction SilentlyContinue',
+    '  if ($p) { [void]$p.CloseMainWindow() }',
+    '}',
+  ].join('\n');
+  execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', closeScript], { windowsHide: true });
   const code = await Promise.race([app.exited, delay(20_000).then(() => 'timeout')]);
   if (code === 'timeout') {
     app.child.kill();

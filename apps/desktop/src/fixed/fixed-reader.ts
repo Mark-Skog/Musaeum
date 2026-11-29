@@ -280,6 +280,9 @@ function forwardInput(
   canvas.addEventListener(
     'pointerdown',
     (event) => {
+      if (event.button !== 0) {
+        return;
+      }
       canvas.setPointerCapture(event.pointerId);
       send({ type: 'pointer', phase: 'down', ...at(event) });
     },
@@ -301,6 +304,9 @@ function forwardInput(
     { signal },
   );
   const end = (event: PointerEvent): void => {
+    if (event.type === 'pointerup' && event.button !== 0 && !canvas.hasPointerCapture(event.pointerId)) {
+      return;
+    }
     if (canvas.hasPointerCapture(event.pointerId)) {
       canvas.releasePointerCapture(event.pointerId);
     }

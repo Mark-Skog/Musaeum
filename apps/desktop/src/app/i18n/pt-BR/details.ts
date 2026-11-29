@@ -39,5 +39,6 @@ export const details = {
   'details.custom': 'Campos personalizados',
   'details.annotations': 'Anotações',
   'details.annotations.idle': 'As anotações desta obra em JSON-LD, um JSON-LD trazido para ela, ou um relatório de estudo.',
+  'details.unsavedPrompt': 'Há alterações não salvas. Deseja descartá-las?',
   'details.discard': 'Descartar',
 };

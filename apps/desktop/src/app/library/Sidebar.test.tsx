@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 
 import type { FolderEntry, LibraryInfo, Taxonomy } from '../api';
 import { setLocale } from '../i18n';
-import { InspectorShell } from './LibraryView';
 import { Sidebar, SidebarShell } from './Sidebar';
 
 const baseInfo = (rootCount: number): LibraryInfo => ({
@@ -180,24 +179,5 @@ describe('Sidebar component presentation', () => {
     expect(shownCountsHtml).toContain('<span class="folder-count">7</span>');
     expect(shownCountsHtml).toContain('<span class="folder-count">4</span>');
     expect(shownCountsHtml).toContain('<span class="folder-count">6</span>');
-  });
-
-  it('marks InspectorShell closed, inert and aria-hidden when not open', () => {
-    const openHtml = renderToStaticMarkup(
-      <InspectorShell open>
-        <div className="inspector">Details</div>
-      </InspectorShell>,
-    );
-    expect(openHtml).toContain('class="inspector-shell"');
-    expect(openHtml).not.toContain('inert=""');
-    expect(openHtml).not.toContain('aria-hidden="true"');
-    expect(openHtml).toContain('Details');
-
-    const closedHtml = renderToStaticMarkup(
-      <InspectorShell open={false}>{null}</InspectorShell>,
-    );
-    expect(closedHtml).toContain('class="inspector-shell closed"');
-    expect(closedHtml).toContain('inert=""');
-    expect(closedHtml).toContain('aria-hidden="true"');
   });
 });

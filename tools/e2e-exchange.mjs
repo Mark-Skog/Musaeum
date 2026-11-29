@@ -540,6 +540,8 @@ async function run(work) {
 
     // One work's details: its report, with the EPUB's chapters.
     await click(main, `[data-document="${ids['anotar.epub'].documentId}"]`);
+    await waitFor(main, 'window.musaeumApp.selection().length === 1', { timeoutMs: 5000, what: 'the work selected' });
+    await press(main, 'Enter', 1);
     await waitFor(main, "document.querySelector('#work-exchange-report-md') !== null", { timeoutMs: 15_000, what: 'the details of the work' });
     const workMd = await exchange(main, 'details', 'report-md', files.workMd, GENERATED_AT);
     const workText = existsSync(files.workMd) ? readFileSync(files.workMd, 'utf8') : '';
@@ -552,9 +554,13 @@ async function run(work) {
     const workPdf = await exchange(main, 'details', 'report-pdf', files.workPdf, GENERATED_AT);
     const workPages = workPdf.ok ? await main.evaluate(`window.musaeumApp.pdfText(${JSON.stringify(files.workPdf)})`) : [];
     step('and as a PDF', workPdf.ok && workPages.join(' ').includes('Livro para anotar') && workPages.join(' ').includes('Terceiro'), { result: workPdf.done?.result ?? workPdf.error });
+    await press(main, 'Escape');
+    await waitFor(main, "document.querySelector('.inspector') === null", { timeoutMs: 5000, what: 'the details modal to close' });
 
     // Every book chosen: one report of them all, and their JSON-LD.
     await press(main, 'a', 2);
+    await waitFor(main, 'window.musaeumApp.selection().length === 4', { timeoutMs: 8000, what: 'every book selected' });
+    await press(main, 'Enter', 1);
     await waitFor(main, "document.querySelector('#batch-exchange-report-md') !== null", { timeoutMs: 15_000, what: 'the details of the books chosen' });
     const batchMd = await exchange(main, 'batch', 'report-md', files.batchMd, GENERATED_AT);
     const batchText = existsSync(files.batchMd) ? readFileSync(files.batchMd, 'utf8') : '';
@@ -565,6 +571,8 @@ async function run(work) {
     );
     const chosen = await exchange(main, 'batch', 'export-jsonld', files.chosen);
     step('several works in one JSON-LD', chosen.ok && chosen.done.result.annotations === 8 && chosen.done.result.works === 4, { result: chosen.done?.result ?? chosen.error });
+    await press(main, 'Escape');
+    await waitFor(main, "document.querySelector('.inspector') === null", { timeoutMs: 5000, what: 'the batch details modal to close' });
     await press(main, 'Escape');
 
     // The same file again: nothing new.

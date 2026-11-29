@@ -13,6 +13,9 @@ export const HOME_TAB_ID = 'home' as const;
 export type HomeTabId = typeof HOME_TAB_ID;
 export type TabId = HomeTabId | string;
 
+/** Threshold above which opening multiple selected books asks for confirmation first. */
+export const MAX_UNCONFIRMED_BULK_TABS = 15;
+
 export interface HomeTab {
   readonly id: HomeTabId;
   readonly kind: 'home';
@@ -237,6 +240,106 @@ export function openBookTab(
   };
 }
 
+/**
+ * Opens multiple books in tabs while preserving the hard ceiling of 1 active session:
+ * - Deduplicates `inputs` both internally and against already-open tabs (preserving order).
+ * - Refreshes metadata on already-open tabs without discarding their saved `snapshot`.
+ * - Appends new tabs in suspended state (`snapshot: undefined`) and activates ONLY the first book.
+ */
+export function openBooksInTabs(
+  state: TabsState,
+  inputs: readonly (OpenBookTabInput | BookRow)[],
+): TabsState {
+  if (inputs.length === 0) {
+    return state;
+  }
+
+  const seen = new Set<number>();
+  const uniqueInputs: (OpenBookTabInput | BookRow)[] = [];
+  for (const item of inputs) {
+    if (!seen.has(item.documentId)) {
+      seen.add(item.documentId);
+      uniqueInputs.push(item);
+    }
+  }
+
+  const byDocId = new Map<number, OpenBookTabInput | BookRow>();
+  for (const item of uniqueInputs) {
+    byDocId.set(item.documentId, item);
+  }
+
+  let anyExistingChanged = false;
+  const updatedExisting = state.bookTabs.map((current) => {
+    const incoming = byDocId.get(current.documentId);
+    if (incoming === undefined) {
+      return current;
+    }
+    const row = asBookRow(incoming);
+    const nextBook =
+      row !== undefined && (row.title !== incoming.title || row.workId !== incoming.workId)
+        ? { ...row, title: incoming.title, workId: incoming.workId }
+        : row;
+    const nextFormat = incoming.format ?? current.format;
+    const mergedBook =
+      nextBook ??
+      (current.book !== undefined &&
+      (current.book.title !== incoming.title || current.book.workId !== incoming.workId)
+        ? { ...current.book, title: incoming.title, workId: incoming.workId }
+        : current.book);
+
+    if (
+      current.title === incoming.title &&
+      current.workId === incoming.workId &&
+      current.format === nextFormat &&
+      current.book === mergedBook
+    ) {
+      return current;
+    }
+    anyExistingChanged = true;
+    return {
+      ...current,
+      workId: incoming.workId,
+      title: incoming.title,
+      format: nextFormat,
+      book: mergedBook,
+    };
+  });
+
+  const existingIds = new Set(state.bookTabs.map((tab) => tab.documentId));
+  const appended: BookTab[] = [];
+  for (const incoming of uniqueInputs) {
+    if (existingIds.has(incoming.documentId)) {
+      continue;
+    }
+    const row = asBookRow(incoming);
+    const nextBook =
+      row !== undefined && (row.title !== incoming.title || row.workId !== incoming.workId)
+        ? { ...row, title: incoming.title, workId: incoming.workId }
+        : row;
+    appended.push({
+      id: bookTabId(incoming.documentId),
+      documentId: incoming.documentId,
+      workId: incoming.workId,
+      title: incoming.title,
+      format: incoming.format,
+      book: nextBook,
+      target: null,
+      targetSeq: 0,
+    });
+  }
+
+  const firstActiveId = bookTabId(uniqueInputs[0].documentId);
+  if (!anyExistingChanged && appended.length === 0 && state.activeTabId === firstActiveId) {
+    return state;
+  }
+
+  return {
+    ...state,
+    bookTabs: appended.length > 0 ? [...updatedExisting, ...appended] : updatedExisting,
+    activeTabId: firstActiveId,
+  };
+}
+
 /** Activates an existing tab (`'home'` or a `BookTab.id`). Unknown IDs are safe no-ops. */
 export function activateTab(state: TabsState, tabId: TabId): TabsState {
   if (tabId === state.activeTabId) {
@@ -391,6 +494,36 @@ export function closeAllBookTabs(state: TabsState): TabsState {
   };
 }
 
+/**
+ * Closes every book tab except `keepTabId` (`'home'` is always preserved).
+ * Unknown `keepTabId` values are safe no-ops.
+ */
+export function closeOtherTabs(state: TabsState, keepTabId: TabId): TabsState {
+  if (keepTabId === HOME_TAB_ID) {
+    return closeAllBookTabs(state);
+  }
+  if (!state.bookTabs.some((tab) => tab.id === keepTabId)) {
+    return state;
+  }
+  return closeTabsWhere(state, (tab) => tab.id !== keepTabId);
+}
+
+/**
+ * Closes every book tab located to the right of `fromTabId`.
+ * Passing `'home'` closes all book tabs; passing the rightmost tab or an unknown ID is a safe no-op.
+ */
+export function closeTabsToRight(state: TabsState, fromTabId: TabId): TabsState {
+  if (fromTabId === HOME_TAB_ID) {
+    return closeAllBookTabs(state);
+  }
+  const fromIdx = state.bookTabs.findIndex((tab) => tab.id === fromTabId);
+  if (fromIdx < 0 || fromIdx >= state.bookTabs.length - 1) {
+    return state;
+  }
+  const rightIds = new Set(state.bookTabs.slice(fromIdx + 1).map((tab) => tab.id));
+  return closeTabsWhere(state, (tab) => rightIds.has(tab.id));
+}
+
 /** Closes any open tabs whose `book.folderId` belongs to a removed root folder tree. */
 export function closeTabsForFolders(state: TabsState, folderIds: ReadonlySet<number>): TabsState {
   if (folderIds.size === 0) {
@@ -459,6 +592,33 @@ export function mergeWorksInTabs(
     };
   });
   return changed ? { ...state, bookTabs: nextBookTabs } : state;
+}
+
+/**
+ * Moves a book tab from `fromIndex` to `toIndex` within `state.bookTabs`, preserving `'home'`
+ * immutably at position 0, `activeTabId`, and every `ReaderTabSnapshot`.
+ * Out-of-bounds, non-integer, or equal indices return `state` unchanged without mutation.
+ */
+export function reorderBookTab(state: TabsState, fromIndex: number, toIndex: number): TabsState {
+  const count = state.bookTabs.length;
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    fromIndex >= count ||
+    toIndex < 0 ||
+    toIndex >= count ||
+    fromIndex === toIndex
+  ) {
+    return state;
+  }
+  const nextBookTabs = [...state.bookTabs];
+  const [moved] = nextBookTabs.splice(fromIndex, 1);
+  nextBookTabs.splice(toIndex, 0, moved);
+  return {
+    ...state,
+    bookTabs: nextBookTabs,
+  };
 }
 
 /** Clears a one-shot navigation target once the reader has jumped to it. */

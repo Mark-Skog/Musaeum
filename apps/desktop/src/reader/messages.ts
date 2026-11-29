@@ -131,7 +131,9 @@ export type FromReader =
   /** What the reader selected, from where to where, or nothing (`start` null). */
   | { type: 'selection'; start: string | null; end: string | null; text: string; rect: ReaderRect | null }
   /** A click on a mark. */
-  | { type: 'mark-click'; id: string; rect: ReaderRect };
+  | { type: 'mark-click'; id: string; rect: ReaderRect }
+  /** Right-click inside the flowing reader's viewport (in CSS pixels of `reader.html`). */
+  | { type: 'context-menu'; x: number; y: number; hasSelection: boolean };
 
 const MAX_CFI = 4096;
 const MAX_HREF = 2048;
@@ -226,6 +228,16 @@ export function isFromReader(data: unknown): data is FromReader {
       );
     case 'mark-click':
       return typeof message.id === 'string' && UUID.test(message.id) && isRect(message.rect);
+    case 'context-menu':
+      return (
+        typeof message.x === 'number' &&
+        Number.isFinite(message.x) &&
+        Math.abs(message.x) < 1e6 &&
+        typeof message.y === 'number' &&
+        Number.isFinite(message.y) &&
+        Math.abs(message.y) < 1e6 &&
+        typeof message.hasSelection === 'boolean'
+      );
     default:
       return false;
   }

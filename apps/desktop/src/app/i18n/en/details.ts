@@ -41,5 +41,6 @@ export const details: Record<keyof typeof pt, string> = {
   'details.custom': 'Custom fields',
   'details.annotations': 'Annotations',
   'details.annotations.idle': 'This work’s annotations as JSON-LD, a JSON-LD brought into it, or a study report.',
+  'details.unsavedPrompt': 'You have unsaved changes. Discard them?',
   'details.discard': 'Discard',
 };

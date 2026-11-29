@@ -195,6 +195,20 @@ async function run(work) {
       const answer = await ask(main, 'open_in_browser', { url });
       step(`a link that is not on the web is not opened (${url.split(':')[0]})`, !answer.ok, { answer });
     }
+    for (const [command, args] of [
+      ['reveal_book_in_explorer', { documentId: 0 }],
+      ['reveal_book_in_explorer', { documentId: -1 }],
+      ['reveal_book_in_explorer', { documentId: 999999 }],
+      ['reveal_book_in_explorer', { path: secret }],
+      ['copy_books_to_clipboard', { documentIds: [] }],
+      ['copy_books_to_clipboard', { documentIds: [0] }],
+      ['copy_books_to_clipboard', { documentIds: [999999] }],
+      ['copy_books_to_clipboard', { documentIds: [documentId, 999999] }],
+      ['copy_books_to_clipboard', { paths: [secret] }],
+    ]) {
+      const answer = await ask(main, command, args);
+      step(`${command} refuses invalid document IDs and raw paths`, !answer.ok, { args, answer });
+    }
     if (sessionId > 0) {
       await ask(main, 'close_session');
     }

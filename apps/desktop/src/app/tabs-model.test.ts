@@ -8,20 +8,25 @@ import {
   clearTabTarget,
   closeActiveBookTab,
   closeAllBookTabs,
+  closeOtherTabs,
   closeTab,
   closeTabForDocument,
   closeTabsForFolders,
   closeTabsForWork,
   closeTabsForWorks,
+  closeTabsToRight,
   createInitialTabsState,
   deriveFixedFitMode,
   HOME_TAB_ID,
+  MAX_UNCONFIRMED_BULK_TABS,
   mergeWorksInTabs,
   nextTab,
+  openBooksInTabs,
   openBookTab,
   orderedTabIds,
   prevTab,
   type ReaderTabSnapshot,
+  reorderBookTab,
   resolveFixedSnapshotZoom,
   selectTabByIndex,
   setTabSnapshot,
@@ -247,5 +252,110 @@ describe('tabs-model pure state machine', () => {
     expect(merged.bookTabs.every((t) => t.workId === 500 && t.title === 'Obras Completas')).toBe(true);
     merged = closeTabForDocument(merged, 2);
     expect(merged.bookTabs.map((t) => t.documentId)).toEqual([1, 3]);
+  });
+
+  it('opens multiple books deduplicated activating only the first while keeping others suspended', () => {
+    expect(MAX_UNCONFIRMED_BULK_TABS).toBe(15);
+    let state = createInitialTabsState();
+    expect(openBooksInTabs(state, [])).toBe(state);
+
+    // Pre-open Book 2 with an existing snapshot to verify deduplication preserves its position
+    state = openBookTab(state, sampleBook(2, 'Existing Two'));
+    const savedSnap: ReaderTabSnapshot = { layout: 'fixed', page: 42, zoom: 1.5, fitMode: 'manual' };
+    state = setTabSnapshot(state, bookTabId(2), savedSnap);
+    state = activateTab(state, HOME_TAB_ID);
+
+    // Bulk-open [Book 3, Book 2 (updated title), Book 4, Book 3 (duplicate in input)]
+    const next = openBooksInTabs(state, [
+      sampleBook(3, 'Book Three', 'pdf'),
+      sampleBook(2, 'Existing Two (Renamed)', 'pdf'),
+      sampleBook(4, 'Book Four', 'epub'),
+      sampleBook(3, 'Book Three', 'pdf'),
+    ]);
+
+    // Existing tab order kept (`doc:2` first), new tabs (`doc:3`, `doc:4`) appended in order without duplicates
+    expect(next.bookTabs.map((t) => t.documentId)).toEqual([2, 3, 4]);
+    // ONLY the first book in the selection (`doc:3`) becomes active; others stay background/suspended
+    expect(next.activeTabId).toBe(bookTabId(3));
+    expect(next.bookTabs[0].title).toBe('Existing Two (Renamed)');
+    expect(next.bookTabs[0].snapshot).toEqual(savedSnap);
+    expect(next.bookTabs[1].snapshot).toBeUndefined();
+    expect(next.bookTabs[2].snapshot).toBeUndefined();
+  });
+
+  it('supports closeOtherTabs and closeTabsToRight while always keeping Home intact', () => {
+    let state = createInitialTabsState();
+    for (let id = 1; id <= 4; id++) {
+      state = openBookTab(state, sampleBook(id, `Book ${id}`));
+    }
+    // Active tab is `doc:4`
+    expect(state.activeTabId).toBe(bookTabId(4));
+
+    // Unknown IDs are safe no-ops
+    expect(closeOtherTabs(state, 'doc:999')).toBe(state);
+    expect(closeTabsToRight(state, 'doc:999')).toBe(state);
+    expect(closeTabsToRight(state, bookTabId(4))).toBe(state);
+
+    // Close tabs to the right of `doc:2` while `doc:4` is active -> removes `doc:3` & `doc:4`, active moves to `doc:2`
+    const trimmedRight = closeTabsToRight(state, bookTabId(2));
+    expect(trimmedRight.bookTabs.map((t) => t.documentId)).toEqual([1, 2]);
+    expect(trimmedRight.activeTabId).toBe(bookTabId(2));
+
+    // Close tabs to the right of `doc:2` while `doc:1` is active -> preserves `doc:1` as active
+    const fromFirst = activateTab(state, bookTabId(1));
+    const trimmedKeepFirst = closeTabsToRight(fromFirst, bookTabId(2));
+    expect(trimmedKeepFirst.bookTabs.map((t) => t.documentId)).toEqual([1, 2]);
+    expect(trimmedKeepFirst.activeTabId).toBe(bookTabId(1));
+
+    // Close other tabs keeping `doc:3` while `doc:4` is active -> keeps only `home` + `doc:3` and activates `doc:3`
+    const onlyThree = closeOtherTabs(state, bookTabId(3));
+    expect(orderedTabIds(onlyThree)).toEqual(['home', bookTabId(3)]);
+    expect(onlyThree.activeTabId).toBe(bookTabId(3));
+
+    // Close other tabs / tabs to right from `'home'` closes all book tabs
+    expect(closeOtherTabs(state, HOME_TAB_ID).bookTabs).toEqual([]);
+    expect(closeTabsToRight(state, HOME_TAB_ID).bookTabs).toEqual([]);
+  });
+
+  it('reorders book tabs immutably while keeping Home at index 0, activeTabId, and snapshots intact', () => {
+    let state = createInitialTabsState();
+    expect(reorderBookTab(state, 0, 1)).toBe(state);
+
+    for (let id = 1; id <= 4; id++) {
+      state = openBookTab(state, sampleBook(id, `Book ${id}`));
+    }
+    const snap2: ReaderTabSnapshot = { layout: 'fixed', page: 7, zoom: 1.5, fitMode: 'manual' };
+    const snap4: ReaderTabSnapshot = { layout: 'flow', readerCfi: 'epubcfi(/6/4!/4/2)', progress: 0.42 };
+    state = setTabSnapshot(state, bookTabId(2), snap2);
+    state = setTabSnapshot(state, bookTabId(4), snap4);
+    state = activateTab(state, bookTabId(2));
+
+    const originalOrder = state.bookTabs.map((t) => t.documentId);
+    expect(originalOrder).toEqual([1, 2, 3, 4]);
+
+    // Out-of-bounds, non-integer, or equal indices return exact same state without mutating bookTabs
+    expect(reorderBookTab(state, 1, 1)).toBe(state);
+    expect(reorderBookTab(state, -1, 2)).toBe(state);
+    expect(reorderBookTab(state, 0, 4)).toBe(state);
+    expect(reorderBookTab(state, 4, 0)).toBe(state);
+    expect(reorderBookTab(state, 1.5, 2)).toBe(state);
+    expect(reorderBookTab(state, Number.NaN, 1)).toBe(state);
+    expect(state.bookTabs.map((t) => t.documentId)).toEqual([1, 2, 3, 4]);
+
+    // Move index 0 (`doc:1`) forward to index 2 -> [2, 3, 1, 4]
+    const movedForward = reorderBookTab(state, 0, 2);
+    expect(movedForward.bookTabs.map((t) => t.documentId)).toEqual([2, 3, 1, 4]);
+    expect(orderedTabIds(movedForward)).toEqual(['home', 'doc:2', 'doc:3', 'doc:1', 'doc:4']);
+    expect(movedForward.activeTabId).toBe(bookTabId(2));
+    expect(movedForward.bookTabs[0].snapshot).toEqual(snap2);
+    expect(movedForward.bookTabs[3].snapshot).toEqual(snap4);
+
+    // Move index 3 (`doc:4`) backward to index 0 -> [4, 2, 3, 1]; Home still stays at index 0 in orderedTabIds
+    const movedBackward = reorderBookTab(movedForward, 3, 0);
+    expect(movedBackward.bookTabs.map((t) => t.documentId)).toEqual([4, 2, 3, 1]);
+    expect(orderedTabIds(movedBackward)[0]).toBe(HOME_TAB_ID);
+    expect(movedBackward.activeTabId).toBe(bookTabId(2));
+    expect(movedBackward.bookTabs[0].snapshot).toEqual(snap4);
+    expect(movedBackward.bookTabs[1].snapshot).toEqual(snap2);
   });
 });

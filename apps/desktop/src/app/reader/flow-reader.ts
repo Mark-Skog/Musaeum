@@ -45,6 +45,8 @@ export interface FlowReaderEvents {
   /** What the reader selected, with its box in CSS pixels of this page; `start` null when nothing. */
   selection?(selection: { start: string | null; end: string | null; text: string; rect: ReaderRect | null }): void;
   markClick?(id: string, rect: ReaderRect): void;
+  /** Right-click inside the flowing reader, translated to CSS pixels of the main window. */
+  contextMenu?(info: { x: number; y: number; hasSelection: boolean }): void;
 }
 
 export interface FlowReaderRestore {
@@ -237,6 +239,15 @@ export class FlowReader {
       case 'mark-click':
         this.events.markClick?.(message.id, this.toPage(message.rect));
         return;
+      case 'context-menu': {
+        const frame = this.frame.getBoundingClientRect();
+        this.events.contextMenu?.({
+          x: message.x + frame.left,
+          y: message.y + frame.top,
+          hasSelection: message.hasSelection,
+        });
+        return;
+      }
       case 'failed':
         failed(new Error(message.message));
         this.events.error(message.message);

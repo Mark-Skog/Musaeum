@@ -57,6 +57,12 @@ const TEXT = [
   ['tab-close-fg', 'tab-hover-bg'],
   ['tab-close-fg', 'tab-close-hover-bg'],
   ['tab-close-hover-fg', 'tab-close-hover-bg'],
+  ['menu-text', 'menu-bg'],
+  ['menu-text', 'menu-hover-bg'],
+  ['menu-muted', 'menu-bg'],
+  ['menu-muted', 'menu-hover-bg'],
+  ['menu-danger', 'menu-bg'],
+  ['menu-danger', 'menu-hover-bg'],
 ];
 /** What is not text but has to be seen: 3:1 against every ground it stands on. */
 const NON_TEXT = [
@@ -67,6 +73,10 @@ const NON_TEXT = [
   ['focus', 'tab-active-bg'],
   ['focus', 'tab-hover-bg'],
   ['focus', 'tab-close-hover-bg'],
+  ['focus', 'menu-bg'],
+  ['focus', 'menu-hover-bg'],
+  ['control-line', 'menu-bg'],
+  ['control-line', 'menu-hover-bg'],
   ['accent', 'tab-active-bg'],
   ['accent', 'tab-strip-bg'],
 ];

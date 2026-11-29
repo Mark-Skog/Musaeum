@@ -733,4 +733,22 @@ catalog! {
         pt: "Abrir no navegador ainda só existe no Windows.",
         en: "Opening in the browser exists only on Windows so far.",
     }
+
+    // --- File Explorer and the system clipboard ---
+    NoLibraryOpen {
+        pt: "não há nenhuma biblioteca aberta",
+        en: "there is no library open",
+    }
+    ExplorerDidNotOpen {
+        pt: "não foi possível abrir o Explorador de Arquivos: {error}",
+        en: "File Explorer could not be opened: {error}",
+    }
+    ClipboardBusy {
+        pt: "a área de transferência está em uso por outro programa",
+        en: "the clipboard is in use by another program",
+    }
+    ClipboardFailed {
+        pt: "não foi possível copiar para a área de transferência: {error}",
+        en: "could not copy to the clipboard: {error}",
+    }
 }
