@@ -6,7 +6,7 @@ Leitor de livros digitais e gerenciador de biblioteca livre e de código aberto 
 
 <img width="1280" height="720" alt="Adobe Express - 2026-11-25 03-44-23_1" src="https://github.com/user-attachments/assets/87c06ce7-d1a3-4255-bfd3-6ddf5b535b53" />
 
-**Versão 1.2.0**, para Windows 10 e 11 (x64). O histórico de versões está em
+**Versão 1.3.0**, para Windows 10 e 11 (x64). O histórico de versões está em
 [`CHANGELOG.md`](CHANGELOG.md), e as instruções de compilação, verificação e assinatura de código estão
 em [`docs/release.md`](docs/release.md).
 
@@ -17,11 +17,18 @@ em [`docs/release.md`](docs/release.md).
   <em>Leitura digital de alta fidelidade e anotações (esquerda); detecção de linhas curvas e OCR Tesseract sob demanda em páginas escaneadas (direita)</em>
 </p>
 
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/d984dc70-212f-4935-b399-2418269ae88f" alt="Animação Física de Virada de Página em WebGL2" width="48%">
+  <img src="https://github.com/user-attachments/assets/3bd1c31b-671d-4914-9de3-5fd9c5ff24af" alt="Menu de Contexto Customizado e Modal Centralizado de Detalhes" width="48%">
+  <br>
+  <em>Motor físico de virada de página em WebGL2 com trava analítica de lombada e verso real (esquerda); menu de contexto customizado e modal centralizado de Detalhes sem reflow da grade (direita)</em>
+</p>
+
 ## Instalação
 
-Baixe `Musaeum_1.2.0_x64-setup.exe` e execute-o: a instalação é por usuário, sem exigir privilégios de
+Baixe `Musaeum_1.3.0_x64-setup.exe` e execute-o: a instalação é por usuário, sem exigir privilégios de
 administrador, em português do Brasil ou inglês. Para implantações multiusuário, também há instaladores
-MSI para toda a máquina (`Musaeum_1.2.0_x64_pt-BR.msi` ou `..._en-US.msi`). Nada mais é necessário: o
+MSI para toda a máquina (`Musaeum_1.3.0_x64_pt-BR.msi` ou `..._en-US.msi`). Nada mais é necessário: o
 WebView2 já vem integrado ao Windows 11 (em máquinas sem ele, o instalador baixa da Microsoft), e o
 runtime do Visual C++ é vinculado estaticamente em todos os executáveis. Atualizar por cima do mesmo
 formato de pacote preserva todos os dados, e desinstalar remove apenas o programa—nunca sua biblioteca,
@@ -60,8 +67,9 @@ diário com leitor integrado), Fase 4 de anotações em texto, Fase 5 de suporte
 **marco Beta** (organização completa da biblioteca na Fase 6), Fase 7 de portabilidade de anotações e
 Fase 8 de preferências, localização, acessibilidade e endurecimento de lançamento—seguido pelas versões
 pós-1.0 com polimento visual da biblioteca, barra de título nativa customizada no Windows (`v1.1.0`) e
-abas de múltiplos livros estilo Acrobat com suspensão determinística de sessões WebGL2 (`v1.2.0`). Os
-recursos incluem:
+abas de múltiplos livros estilo Acrobat com suspensão determinística de sessões WebGL2 (`v1.2.0`) e
+menu de contexto customizado na biblioteca, modal centralizado de Detalhes, reordenação horizontal de
+abas e motor físico de virada de página em WebGL2 (`v1.3.0`). Os recursos incluem:
 
 - **Biblioteca e Organização:** Acompanha pastas escolhidas (com seleção múltipla nativa do Windows via
   `FOS_ALLOWMULTISELECT`) e exibe livros em grade de capas de tamanho fixo (ajustável por `Ctrl + Scroll`
@@ -71,18 +79,23 @@ recursos incluem:
   barra lateral redimensionável e persistente (`180–420 px`, recolhível com `Ctrl+B`) que oculta
   automaticamente seções de taxonomia vazias e filtra por pasta em disco, árvores de categorias de até 16
   níveis, etiquetas, coleções com ordenação manual e coleções inteligentes (regras como *"autor contém
-  Sagan e ano entre 1980 e 1999"*).
+  Sagan e ano entre 1980 e 1999"*). Clique simples seleciona sem deslocar a grade, e o botão direito
+  abre um menu de contexto customizado (suprimindo o padrão do WebView2) com *Mostrar no Explorador de
+  Arquivos* (`SHOpenFolderAndSelectItems`), *Copiar arquivo* (`CF_HDROP` / `Ctrl+C`) e modal
+  centralizado *Detalhes* (`Alt+Enter`).
 - **Abas de Múltiplos Livros e Barra Nativa Win32:** Faixa unificada de abas de `40 px` estilo Adobe
   Acrobat integrada à barra de título customizada via subclassing Win32 (`WM_NCCALCSIZE`,
   `DwmExtendFrameIntoClientArea` com compensação por DPI ao maximizar), preservando Aero Snap,
   redimensionamento pelas bordas, `Win + Setas`, `Win + Z`, Lei de Fitts no botão fechar maximizado e
   ocultação em tela cheia (`F11`). Inclui botão rápido de Preferências (`⚙`), aba fixa Casa (`🏠`)
   preservando o estado virtualizado da biblioteca em `0 ms`, abas de livros sem duplicação com fechamento
-  pelo botão do meio e espaçador de arrasto garantido, atalhos globais de abas (`Ctrl+Tab`,
+  pelo botão do meio, reordenação horizontal por arrastar e soltar e espaçador de arrasto garantido,
+  atalhos globais de abas (`Ctrl+Tab`,
   `Ctrl+Shift+Tab`, `Ctrl+W`/`Ctrl+F4`, `Ctrl+1`–`9` inclusive dentro de iframes fluidos), snapshots
   completos por aba (`ReaderTabSnapshot`) e suspensão determinística de GPU/SHM/workers garantindo teto
   rígido de no máximo `1` sessão de renderização ativa (`0` na aba Casa).
-- **Metadados, Edição em Lote, Deduplicação e Calibre:** O painel de Detalhes edita título, pessoas e
+- **Metadados, Edição em Lote, Deduplicação e Calibre:** Um modal centralizado de Detalhes (`Alt+Enter`)
+  edita título, pessoas e
   papéis, série, ano, idioma, identificadores, nota, status de leitura, sinopse e campos personalizados
   para um único livro ou vários selecionados ao mesmo tempo, usando proveniência por campo para que novas
   leituras de arquivos nunca sobrescrevam edições do usuário. Inclui tela de Revisão para reconciliar
@@ -91,7 +104,11 @@ recursos incluem:
 - **Leitores Fluido e de Página Fixa:** Leitor fluido para EPUB 2/3, MOBI, AZW3, FB2, TXT e Markdown
   (normalizados em worker isolado) com modo paginado com animações de virada ou rolagem contínua
   customizada, controles tipográficos e temas; leitor de página fixa para PDF, quadrinhos (CBZ/CBR) e
-  DjVu; barra unificada, sumário, atalhos e persistência exata da posição de leitura entre sessões e abas.
+  DjVu com seletor de 3 modos de virada (*Folha física* / *Deslize* / *Nenhuma*) apoiado por um shader
+  analítico de dobra física em WebGL2 com trava de lombada, verso real não espelhado, composição de
+  anotações em FBOs offscreen (`0 bytes` de VRAM ociosa), pega suave na margem e *riffle* exponencial
+  com efeito vento e duas folhas sobrepostas; barra unificada, sumário, atalhos e persistência exata da
+  posição de leitura entre sessões e abas.
 - **Anotações e Livros Escaneados (OCR):** Realces, sublinhados e notas em Markdown em livros fixos e
   fluidos com reancoragem por âncora tripla entre renomeações, movimentações e novas edições, apoiados
   pelo Inspetor de Anotações pesquisável. Em páginas escaneadas, a detecção de linhas em segundo plano
@@ -611,11 +628,11 @@ uma biblioteca pessoal real.
 | **Criador, Product Owner e Líder de QA** | **Mark Skog** (`@Mark-Skog`) | Visão de produto, requisitos funcionais e garantia de biblioteca somente leitura; decisões finais de arquitetura, UX e segurança em todos os 15 ADRs e versões pós-1.0; QA manual em biblioteca pessoal real (detectando casos reais como páginas escaneadas rotacionadas a 90°, sublinhados a lápis, corridas `0xc0000005` na abertura concorrente de PDFs e regressões de UI); aprovação final de cada versão. |
 | **Arquitetura, Especificação e Auditoria** | **Gemini** | Roteiro mestre em fases (Fases 0–8 e blocos pós-1.0), definição de escopo, especificações técnicas, engenharia de prompts e auditoria independente de relatórios de build, falhas E2E, cobertura de testes e compromissos arquiteturais. |
 | **Implementação Central (`v1.0.0`)** | **Claude (Opus 5.5 via Claude Code)** | Implementação ponta a ponta em Rust, TypeScript/React, WebGL2 e Tauri 2 até a Fase 8; isolamento de workers em sandbox; automação de testes unitários, integração, IPC e E2E em janela real; empacotamento NSIS/MSI no Windows; autoria dos ADRs. |
-| **Implementação Pós-1.0 (`v1.1.0` – `v1.2.0`)** | **Gemini 4 Carbon (via Antigravity)** | Polimento de UI/UX da biblioteca (`v1.1.0`), subclassing da barra de título nativa Win32, correção de *use-after-unmap* em `ICoreWebView2SharedBuffer` (`ShmRegion::from_borrowed_section`), abas múltiplas estilo Acrobat com suspensão determinística de WebGL2/SHM/workers e reidratação de `ReaderTabSnapshot` (`v1.2.0`), e correção de layout `ScrollFrame`/`VisuallyHidden`. |
+| **Implementação Pós-1.0 (`v1.1.0` – `v1.3.0`)** | **Gemini 4 Carbon e Claude Opus 5.5 (via Antigravity)** | Polimento de UI/UX da biblioteca (`v1.1.0`), subclassing da barra de título nativa Win32, correção de *use-after-unmap* em `ICoreWebView2SharedBuffer` (`ShmRegion::from_borrowed_section`), abas múltiplas estilo Acrobat com suspensão determinística de WebGL2/SHM/workers e reidratação de `ReaderTabSnapshot` (`v1.2.0`), menu de contexto customizado, cópia de arquivos `CF_HDROP`, modal centralizado `Detalhes`, reordenação de abas, motor físico de virada de página em WebGL2 (`curl-math.ts`, `curl-shader.ts`, `page-fbo.ts`) e correção do relógio de animação pós-ociosidade (`v1.3.0`). |
 
 ### Esforço Medido e Verificação
 
-- **Janela Registrada de Desenvolvimento:** `2026-10-31` – `2026-11-28` (`46` commits em `16` dias ativos)
+- **Janela Registrada de Desenvolvimento:** `2026-10-31` – `2026-11-29` (`61` commits)
 - **Execução Ativa Medida do Agente de Código (`v1.0.0`, logs locais `.jsonl` do Claude Code):**
   **35,2 h – 37,0 h** (usando tetos de 10 min e 30 min por passo, respectivamente) ao longo de
   **3 sessões principais**, **334 turnos de usuário** e **14.286 eventos de assistente/ferramentas**
@@ -625,14 +642,14 @@ uma biblioteca pessoal real.
   **10 turnos explícitos de usuário** e **1.339 eventos de modelo/sistema** (`1.241` de modelo + `98` de
   sistema; `1.349` passos registrados no total, `2026-11-25` – `2026-11-28`)
 - **Execução Medida Combinada dos Agentes de Código (`v1.0.0` – `v1.2.0`):** **39,7 h – 43,2 h**
-  *(exclui tempo ocioso humano, pausas por limite de taxa, QA manual e sessões de arquitetura/auditoria
+  *(exclui sessões do Antigravity da `v1.3.0` ainda não contabilizadas instrumentalmente, tempo ocioso humano, pausas por limite de taxa, QA manual e sessões de arquitetura/auditoria
   com o Gemini, que não foram cronometradas instrumentalmente)*
-- **Portões de Qualidade Verificados na `v1.2.0`:**
-  - **866** testes Rust e **279** testes Vitest aprovados (`cargo fmt`, `clippy -D warnings`,
+- **Portões de Qualidade Verificados na `v1.3.0`:**
+  - **870** testes Rust e **328** Vitest aprovados (`cargo fmt`, `clippy -D warnings`,
     `tsc --noEmit`, `cargo deny` e `npm audit` limpos; CI verde no GitHub Actions)
-  - Suítes E2E em janela real verificadas (`9/9` suítes incluindo teste de instalação limpa, auditoria de
-    sandbox e desinstalação em 52 etapas na `v1.0.0`; `e2e-preferences`, `e2e-exchange` e `e2e-ipc` — 36
-    checagens hostis de ACL IPC — revalidadas contra os binários de release da `v1.2.0`)
+  - Suítes E2E em janela real verificadas (`e2e-reader`, `e2e-preferences`, `e2e-ipc` — 45 checagens
+    hostis de ACL IPC — e o teste completo de instalação limpa, auditoria de sandbox e desinstalação
+    NSIS/MSI em `smoke-bundle.mjs` revalidados contra os instaladores de release da `v1.3.0`)
   - **15** Architecture Decision Records (`docs/adr/0001` – `docs/adr/0015`) documentando decisões de
     projeto, defeitos encontrados e limitações conhecidas
 

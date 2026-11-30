@@ -6,7 +6,7 @@ Free and open-source digital book reader and library manager (`GPL-3.0-or-later`
 
 <img width="1280" height="720" alt="Adobe Express - 2026-11-25 03-44-23_1" src="https://github.com/user-attachments/assets/87c06ce7-d1a3-4255-bfd3-6ddf5b535b53" />
 
-**Version 1.2.0**, for Windows 10 and 11 (x64). Version history is in
+**Version 1.3.0**, for Windows 10 and 11 (x64). Version history is in
 [`CHANGELOG.md`](CHANGELOG.md), and build, verification, and code-signing instructions are in
 [`docs/release.md`](docs/release.md).
 
@@ -17,11 +17,18 @@ Free and open-source digital book reader and library manager (`GPL-3.0-or-later`
   <em>High-fidelity digital reading & annotations (left); curved-line detection & on-demand Tesseract OCR on scanned pages (right)</em>
 </p>
 
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/d984dc70-212f-4935-b399-2418269ae88f" alt="WebGL2 Physical Page Curl Animation" width="48%">
+  <img src="https://github.com/user-attachments/assets/3bd1c31b-671d-4914-9de3-5fd9c5ff24af" alt="Custom Context Menu and Centered Details Modal" width="48%">
+  <br>
+  <em>WebGL2 physical page-curl engine with analytical spine lock &amp; real verso (left); custom context menu &amp; centered Details modal without grid reflow (right)</em>
+</p>
+
 ## Install
 
-Download `Musaeum_1.2.0_x64-setup.exe` and run it: it installs per-user without requiring administrator
+Download `Musaeum_1.3.0_x64-setup.exe` and run it: it installs per-user without requiring administrator
 privileges, in Brazilian Portuguese or English. For multi-user deployments, machine-wide MSIs are also
-available (`Musaeum_1.2.0_x64_pt-BR.msi` or `..._en-US.msi`). Nothing else is required: WebView2 is
+available (`Musaeum_1.3.0_x64_pt-BR.msi` or `..._en-US.msi`). Nothing else is required: WebView2 is
 already bundled with Windows 11 (on machines without it, the installer downloads it from Microsoft), and
 the Visual C++ runtime is statically linked into every executable. Upgrading in place over the same
 package format preserves all user data, and uninstalling removes only the program—never your library,
@@ -57,8 +64,10 @@ The project completed its Master Plan through Phase 8 (`v1.0.0`)—covering the 
 daily-driver library with an integrated reader), Phase 4 text annotations, Phase 5 scanned-book support,
 the **Beta milestone** (full library organization in Phase 6), Phase 7 annotation portability, and Phase 8
 preferences, localization, accessibility, and release hardening—followed by post-1.0 releases adding
-library UI/UX refinement, a native Win32 custom titlebar (`v1.1.0`), and Acrobat-style multi-book tabs
-with deterministic WebGL2/session suspension (`v1.2.0`). Features include:
+library UI/UX refinement, a native Win32 custom titlebar (`v1.1.0`), Acrobat-style multi-book tabs
+with deterministic WebGL2/session suspension (`v1.2.0`), and a custom library context menu, centered
+Details modal, horizontal tab reordering, and WebGL2 physical page-curl engine (`v1.3.0`). Features
+include:
 
 - **Library & Organization:** Watches chosen folders (with native Windows multi-folder selection via
   `FOS_ALLOWMULTISELECT`) and displays books as a fixed-size cover grid (adjustable via `Ctrl + Scroll`
@@ -67,17 +76,22 @@ with deterministic WebGL2/session suspension (`v1.2.0`). Features include:
   snippets, page/section, and jumping directly to the match). Includes a resizable, persistent sidebar
   (`180–420 px`, toggleable with `Ctrl+B`) that hides empty taxonomy sections automatically and filters
   by disk folder, up to 16-level category trees, tags, manually ordered collections, and smart
-  collections (rules such as *"author contains Sagan and year between 1980 and 1999"*).
+  collections (rules such as *"author contains Sagan and year between 1980 and 1999"*). Single-click
+  selects without shifting the grid, while right-click opens a custom context menu (suppressing WebView2
+  defaults) with native *Reveal in File Explorer* (`SHOpenFolderAndSelectItems`), *Copy file*
+  (`CF_HDROP` / `Ctrl+C`), and centered *Details* (`Alt+Enter`).
 - **Multi-Book Tabs & Native Win32 Chrome:** Acrobat-style `40 px` unified tab strip integrated into a
   Win32-subclassed custom titlebar (`WM_NCCALCSIZE`, `DwmExtendFrameIntoClientArea` with DPI-aware
   maximize inset), preserving Aero Snap, edge resizing, `Win + Arrows`, `Win + Z`, Fitts's Law on the
   maximized close button, and `F11` fullscreen hiding. Includes a quick Preferences button (`⚙`), a
   pinned Home (`🏠`) tab preserving the virtualized library state in `0 ms`, deduplicated book tabs with
-  middle-click close and a guaranteed drag spacer, global tab shortcuts (`Ctrl+Tab`, `Ctrl+Shift+Tab`,
+  middle-click close, horizontal drag-and-drop tab reordering, and a guaranteed drag spacer, global tab
+  shortcuts (`Ctrl+Tab`, `Ctrl+Shift+Tab`,
   `Ctrl+W`/`Ctrl+F4`, `Ctrl+1`–`9` including inside reflowable iframes), full per-tab state snapshots
   (`ReaderTabSnapshot`), and deterministic GPU/SHM/worker suspension enforcing a hard cap of at most `1`
   active render session (`0` on the Home tab).
-- **Metadata, Batch Editing, Deduplication & Calibre:** A details panel edits title, people and roles,
+- **Metadata, Batch Editing, Deduplication & Calibre:** A centered Details modal (`Alt+Enter`) edits
+  title, people and roles,
   series, year, language, identifiers, rating, reading status, synopsis, and custom fields for a single
   book or multiple selected books at once, using field-level provenance so re-reading files never
   overwrites user edits. Includes a Review view for reconciling duplicate files/works and merging them
@@ -86,7 +100,10 @@ with deterministic WebGL2/session suspension (`v1.2.0`). Features include:
 - **Reflowable & Fixed-Layout Readers:** Reflowable reader for EPUB 2/3, MOBI, AZW3, FB2, TXT, and
   Markdown (normalized in an isolated worker) supporting paginated view with page-turn animations or
   custom continuous scrolling, typography controls, and themes; fixed-layout reader for PDF, comics
-  (CBZ/CBR), and DjVu; unified toolbar, table of contents, shortcuts, and exact reading position
+  (CBZ/CBR), and DjVu featuring a 3-mode page-turn selector (*Physical page* / *Slide* / *None*) backed
+  by an analytical WebGL2 page-curl shader with spine locking, real non-mirrored verso, offscreen FBO
+  annotation compositing (`0 bytes` idle VRAM), smooth margin grab, and exponential wind riffle with two
+  overlapping leaves; unified toolbar, table of contents, shortcuts, and exact reading position
   persistence across sessions and tabs.
 - **Annotations & Scanned Books (OCR):** Highlights, underlines, and Markdown notes across fixed and
   reflowable books with triple-anchor re-anchoring across renames, moves, and new editions, backed by
@@ -260,7 +277,8 @@ Launching the app:
 
 When no library exists yet, the app prompts for one or more book folders or an existing library
 directory. It stores its database in `%LOCALAPPDATA%\Musaeum` (or the `--library` path) and never writes
-inside your book folders. Single-click selects a book and opens its details; double-click or `Enter`
+inside your book folders. Single-click selects a book without reflowing the grid (press `Alt+Enter` or right-click → *Details*
+to open the centered metadata modal, or `Ctrl+C` to copy files via `CF_HDROP`); double-click or `Enter`
 opens it in a tab (or focuses its existing tab); `← Library` (or `Alt+←`) switches back to the pinned
 Home (`🏠`) tab while keeping the book tab open. Use `Ctrl+Tab` / `Ctrl+Shift+Tab` to cycle tabs,
 `Ctrl+W` / `Ctrl+F4` or middle-click to close the active book tab, `Ctrl+1`–`9` to jump by tab index
@@ -343,8 +361,9 @@ Three invariants govern the library core:
   has a `+` action.
 - **Smart collections:** Rule builder over 16 standard fields plus custom fields with "all" / "any"
   matching, case- and accent-insensitive, showing live match counts while editing.
-- **Details panel:** Single-click selects a book and opens its details with smooth lateral transitions;
-  double-click or `Enter` opens it. Every field shows its provenance (*"from file"*, *"from Calibre"*,
+- **Details modal:** Single-click selects books without shifting the cover grid; press `Alt+Enter` or
+  choose *Details* from the custom context menu to open the centered modal (closing with `Escape`
+  restores grid focus); double-click or `Enter` opens the book. Every field shows its provenance (*"from file"*, *"from Calibre"*,
   *"edited"*). User edits are never overwritten by subsequent file rescans or imports. ISBNs validate
   their check digit.
 - **Custom fields:** Defined once (*Custom fields…*) as text, number, date, boolean, enum, or URL.
@@ -592,11 +611,11 @@ governance, phase-by-phase auditing, and manual QA against a real personal libra
 | **Creator, Product Owner & QA Lead** | **Mark Skog** (`@Mark-Skog`) | Product vision, functional requirements, and read-only library guarantee; final architectural, UX, and security decisions across all 15 ADRs and post-1.0 releases; manual QA on a personal library (catching real-world edge cases such as 90° rotated scanned pages, pencil underlines, `0xc0000005` concurrent PDF open races, and UI regressions); release sign-off. |
 | **Architecture, Specification & Audit** | **Gemini** | Phased master roadmap (Phases 0–8 and post-1.0 blocks), scope definition, technical specifications, prompt engineering, and independent auditing of build reports, E2E failures, test coverage, and architectural trade-offs. |
 | **Core Implementation (`v1.0.0`)** | **Claude (Opus 5.5 via Claude Code)** | End-to-end Rust, TypeScript/React, WebGL2, and Tauri 2 implementation through Phase 8; sandboxed worker isolation; unit, integration, IPC, and real-window E2E automation; Windows NSIS/MSI packaging; ADR authoring. |
-| **Post-1.0 Implementation (`v1.1.0` – `v1.2.0`)** | **Gemini 4 Carbon (via Antigravity)** | Library UI/UX polish (`v1.1.0`), native Win32 custom titlebar subclassing, `ICoreWebView2SharedBuffer` use-after-unmap fix (`ShmRegion::from_borrowed_section`), Acrobat-style multi-book tabs with deterministic WebGL2/SHM/worker suspension and `ReaderTabSnapshot` hydration (`v1.2.0`), and `ScrollFrame`/`VisuallyHidden` layout fix. |
+| **Post-1.0 Implementation (`v1.1.0` – `v1.3.0`)** | **Gemini 4 Carbon & Claude Opus 5.5 (via Antigravity)** | Library UI/UX polish (`v1.1.0`), native Win32 custom titlebar subclassing, `ICoreWebView2SharedBuffer` use-after-unmap fix (`ShmRegion::from_borrowed_section`), Acrobat-style multi-book tabs with deterministic WebGL2/SHM/worker suspension and `ReaderTabSnapshot` hydration (`v1.2.0`), custom library context menu, `CF_HDROP` file copy, centered `Details` modal, tab reordering, analytical WebGL2 physical page-curl engine (`curl-math.ts`, `curl-shader.ts`, `page-fbo.ts`), and post-idle animation clock wake-up fix (`v1.3.0`). |
 
 ### Measured Effort & Verification
 
-- **Logged Development Window:** `2026-10-31` – `2026-11-28` (`46` commits across `16` active days)
+- **Logged Development Window:** `2026-10-31` – `2026-11-29` (`61` commits)
 - **Measured Active Coding Agent Execution (`v1.0.0`, Claude Code local `.jsonl` logs):** **35.2 h – 37.0 h**
   (using 10-min and 30-min per-step caps, respectively) across **3 main sessions**, **334 user turns**,
   and **14,286 assistant/tool events** (`2026-10-31` – `2026-11-24`)
@@ -604,15 +623,15 @@ governance, phase-by-phase auditing, and manual QA against a real personal libra
   **4.5 h – 6.2 h** (using the same 10-min and 30-min per-step caps) across **2 sessions**, **10 explicit
   user turns**, and **1,339 model/system events** (`1,241` model + `98` system; `1,349` total logged steps,
   `2026-11-25` – `2026-11-28`)
-- **Combined Measured Coding Agent Execution (`v1.0.0` – `v1.2.0`):** **39.7 h – 43.2 h** *(excludes human
+- **Combined Measured Coding Agent Execution (`v1.0.0` – `v1.2.0`):** **39.7 h – 43.2 h** *(excludes `v1.3.0` Antigravity sessions not yet instrumentally tallied, human
   idle time, rate-limit pauses, manual QA, and Gemini architecture/audit sessions, which were not
   instrumentally timed)*
-- **Verified Quality Gates at `v1.2.0`:**
-  - **866** Rust tests and **279** Vitest tests passing (`cargo fmt`, `clippy -D warnings`,
+- **Verified Quality Gates at `v1.3.0`:**
+  - **870** Rust tests and **328** Vitest tests passing (`cargo fmt`, `clippy -D warnings`,
     `tsc --noEmit`, `cargo deny`, and `npm audit` clean; green GitHub Actions CI)
-  - Real-window E2E suites verified (`9/9` suites including a 52-step clean-install/sandbox-audit/uninstall
-    bundle smoke test at `v1.0.0`; `e2e-preferences`, `e2e-exchange`, and `e2e-ipc` — 36 hostile IPC ACL
-    checks — re-verified against `v1.2.0` release binaries)
+  - Real-window E2E suites verified (`e2e-reader`, `e2e-preferences`, `e2e-ipc` — 45 hostile IPC ACL
+    checks — and the full NSIS/MSI `smoke-bundle.mjs` clean-install/sandbox-audit/uninstall verification
+    re-verified against `v1.3.0` release installers)
   - **15** Architecture Decision Records (`docs/adr/0001` – `docs/adr/0015`) documenting design choices,
     defects caught, and known limitations
 

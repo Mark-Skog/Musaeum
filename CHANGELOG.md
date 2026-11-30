@@ -5,6 +5,47 @@ estão em [`docs/adr/`](docs/adr/); o procedimento de uma versão, em [`docs/rel
 O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), e as versões, o
 [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## 1.3.0 — 2026-11-29
+
+Motor físico de virada de página em WebGL2 com dobra analítica e verso real, menu de contexto
+customizado na biblioteca com ações nativas do Windows, modal centralizado de Detalhes,
+reordenação horizontal de abas e correção do relógio de animação pós-ociosidade.
+
+### Adicionado
+
+- **Motor físico de virada de página em WebGL2 (`Folha física`):** shader analítico de cilindro em
+  *Painter's Algorithm* (`curl-shader.ts`, `curl-math.ts`) com trava algébrica inviolável de lombada,
+  verso real não espelhado em folha dupla, contenção limpa em página única e anotações compostas em
+  FBOs offscreen (`page-fbo.ts`) com liberação automática para `0 bytes` de VRAM ociosa
+  (`fboIdleTimer`).
+- **Seletor de 3 modos de virada em Preferências:** escolha imediata entre `Folha física`, `Deslize`
+  e `Nenhuma`, persistida em `preferences.db` (`pageTurnStyle`), sincronizada ao vivo nos leitores
+  fixo e fluido e respeitando `prefers-reduced-motion`.
+- **Ergonomia de arrasto e *riffle* exponencial com efeito vento:** pega relativa na margem sem salto
+  inicial (`grabOffsetX` + seguidor exponencial `smoothTarget`), retorno/pouso amortecido por mola
+  $C^1$, e aceleração exponencial com variação harmônica determinística e até 2 folhas sobrepostas
+  ao segurar as setas ou girar o scroll em modo paginado (preservando `Ctrl + Scroll` para zoom e
+  pan quando há overflow).
+- **Menu de contexto customizado e ações nativas do Windows:** menu próprio na grade da biblioteca
+  (suprimindo o menu nativo do WebView2) com *Mostrar no Explorador de Arquivos*
+  (`SHOpenFolderAndSelectItems`) e *Copiar arquivo* (`CF_HDROP` via `Ctrl+C`, inclusive em seleção
+  múltipla), ambos protegidos por validação estrita de ACL IPC no host Rust.
+- **Modal centralizado de Detalhes e seleção sem reflow:** clique simples seleciona o livro sem
+  deslocar a grade; o modal centralizado `Detalhes` (`Alt+Enter` ou menu de contexto) concentra a
+  edição individual e em lote com devolução de foco ao fechar com `Escape`.
+- **Reordenação horizontal de abas:** arraste e solte abas de livros diretamente na barra de título
+  nativa para organizar a ordem de leitura.
+
+### Corrigido
+
+- **Salto de animação pós-ociosidade:** `Compositor.parkClock()` e o controle de passo em
+  `Reader.advance()` (`FIRST_FRAME_STEP_MS` / `MAX_FRAME_STEP_MS`) impedem que o intervalo parado
+  com o loop `requestAnimationFrame` estacionado (ou a realocação pós-`fboIdleTimer`) engula a
+  primeira virada nos modos `Folha física` e `Deslize`.
+- **Sombreamento da lombada central:** o gradiente central (`spineGutter`) em `curl-shader.ts` foi
+  confinado às camadas da base (Camadas 0 e 1), evitando faixa vertical escura sobre o verso da folha
+  em movimento.
+
 ## 1.2.0 — 2026-11-28
 
 Abas de múltiplos livros integradas à barra de título Win32, preservação instantânea da biblioteca
