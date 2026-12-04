@@ -177,7 +177,7 @@ const BookShelf = memo(function BookShelf({
   }, [coverWidth]);
 
   return view === 'grid' ? (
-    <Virtualizer layout={GridLayout} layoutOptions={gridLayoutOptions}>
+    <Virtualizer key="grid" layout={GridLayout} layoutOptions={gridLayoutOptions}>
       <GridList
         aria-label={t('library.books.label')}
         className="book-grid"
@@ -209,7 +209,7 @@ const BookShelf = memo(function BookShelf({
       </GridList>
     </Virtualizer>
   ) : (
-    <Virtualizer layout={TableLayout} layoutOptions={TABLE_LAYOUT_OPTIONS}>
+    <Virtualizer key="table" layout={TableLayout} layoutOptions={TABLE_LAYOUT_OPTIONS}>
       <Table
         aria-label={t('library.books.label')}
         className="book-table"

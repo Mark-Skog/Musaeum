@@ -1214,6 +1214,9 @@ body.app-mode {
 }
 
 .book-table [role='columnheader'] {
+  box-sizing: border-box;
+  height: 100%;
+  line-height: 33px;
   text-align: left;
   padding: 0 10px;
   font-weight: 600;
@@ -1223,12 +1226,18 @@ body.app-mode {
 }
 
 .book-row {
+  position: relative;
+  width: 100%;
+  height: 100%;
   contain: layout style paint;
   outline: none;
 }
 
 .book-row [role='rowheader'],
 .book-row [role='gridcell'] {
+  box-sizing: border-box;
+  height: 100%;
+  line-height: 35px;
   padding: 0 10px;
   white-space: nowrap;
   overflow: hidden;
