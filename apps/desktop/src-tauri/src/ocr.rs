@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 use musaeum_core::{BackgroundWork, FixedFormat, MAX_REGION_PIXELS, RegionRequest};
 use musaeum_i18n::tr;
+use musaeum_library::anchoring::dehyphenate::{dehyphenate, dehyphenate_quote};
+use musaeum_library::anchoring::fixed;
 use musaeum_library::anchoring::region::{self, Region, RegionLine, RegionTool};
 use musaeum_library::preferences::DEFAULT_OCR_LANGUAGES;
 use musaeum_library::{
@@ -283,10 +285,14 @@ fn fill_quote(app: &AppHandle, state: &AppState, job: &Job) -> Result<Option<Ann
     let Reading::Text(text, source) = reading else {
         return Ok(None);
     };
-    let quote = collapse(&text);
+    let selector_exact = collapse(&text);
+    let page_ctx = cache
+        .get(&job.session, found.page)
+        .map(|layer| fixed::text_of(&layer, 0, layer.chars.len()));
+    let quote = dehyphenate_quote(&text, page_ctx.as_deref());
     let selector = Selector {
         kind: SelectorKind::TextQuote,
-        data: json!({"exact": quote, "prefix": "", "suffix": ""}),
+        data: json!({"exact": selector_exact, "prefix": "", "suffix": ""}),
         priority: 2,
         normalizer_version: None,
         revision_id: None,
@@ -339,7 +345,12 @@ pub fn region_text(
             Some(LINES_VERSION),
             COPY_WAIT,
         )? {
-            Reading::Text(text, source) => view(text, source, false),
+            Reading::Text(text, source) => {
+                let page_ctx = cache
+                    .get(&session, found.page)
+                    .map(|layer| fixed::text_of(&layer, 0, layer.chars.len()));
+                view(dehyphenate(&text, page_ctx.as_deref()), source, false)
+            }
             Reading::Nothing => view(String::new(), QuoteSource::None, false),
             Reading::NotYet => view(String::new(), QuoteSource::None, true),
         },

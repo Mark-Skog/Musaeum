@@ -15,6 +15,7 @@ use musaeum_flow::NORMALIZER_VERSION;
 use musaeum_flow::cfi;
 use musaeum_flow::locator;
 use musaeum_i18n::tr;
+use musaeum_library::anchoring::dehyphenate::dehyphenate_quote;
 use musaeum_library::anchoring::region::{self, Region, RegionLine, RegionTool};
 use musaeum_library::anchoring::{self, fixed, flow as flow_anchor};
 use musaeum_library::{
@@ -450,7 +451,8 @@ pub fn create_fixed_annotation(
     }
     let count = session.pool.pages().len() as u32;
     let mut segments = Vec::with_capacity(spans.len());
-    let mut quotes = Vec::with_capacity(spans.len());
+    let mut raw_spans: Vec<String> = Vec::with_capacity(spans.len());
+    let mut page_contexts: Vec<String> = Vec::with_capacity(spans.len());
     let mut marks = Vec::with_capacity(spans.len());
     for (ordinal, span) in (0u32..).zip(&spans) {
         if span.page >= count || span.start >= span.end {
@@ -467,16 +469,37 @@ pub fn create_fixed_annotation(
             start: span.start,
             end: span.end,
         };
-        let (segment, quote) = fixed::segment_for(ordinal, range, &layer, revision);
+        let (segment, _quote) = fixed::segment_for(ordinal, range, &layer, revision);
         marks.push(PageMark {
             page: span.page,
             start: span.start,
             end: span.end,
             quads: line_quads(&layer.chars, span.start, span.end),
         });
-        quotes.push(quote.exact);
+        raw_spans.push(fixed::text_of(&layer, span.start, span.end));
+        page_contexts.push(fixed::text_of(&layer, 0, layer.chars.len()));
         segments.push(segment);
     }
+    let mut joined_raw = String::new();
+    for (idx, part) in raw_spans.iter().enumerate() {
+        if idx == 0 {
+            joined_raw.push_str(part);
+        } else {
+            let trimmed_end = joined_raw.trim_end_matches(['\r', '\n']);
+            let ends_with_hyphen = trimmed_end
+                .trim_end_matches([' ', '\t'])
+                .chars()
+                .last()
+                .is_some_and(|ch| matches!(ch, '-' | '\u{2010}' | '\u{2011}' | '\u{00AD}'));
+            if ends_with_hyphen {
+                joined_raw.truncate(trimmed_end.len());
+            }
+            joined_raw.push('\n');
+            joined_raw.push_str(part);
+        }
+    }
+    let oracle_ctx = page_contexts.join("\n");
+    let quote_text = dehyphenate_quote(&joined_raw, Some(&oracle_ctx));
     let progression = marks
         .first()
         .map(|mark| fixed_progression(mark.page, &mark.quads, count));
@@ -487,7 +510,7 @@ pub fn create_fixed_annotation(
             kind: mark.kind,
             color: mark.color,
             note: mark.note,
-            quote: Some(quotes.join(" ")),
+            quote: Some(quote_text),
             // DjVu's text is what OCR read off the scan.
             quote_source: if matches!(session.format, FixedFormat::Djvu) {
                 QuoteSource::Ocr
@@ -588,7 +611,9 @@ pub fn create_region_annotation(
         .filter(|_| !picture)
         .and_then(|layer| {
             let (start, end) = chars_in_quads(&layer.chars, &found.quads)?;
-            let quote = fixed::quote_at(&layer, start, end).exact;
+            let raw = fixed::text_of(&layer, start, end);
+            let page_ctx = fixed::text_of(&layer, 0, layer.chars.len());
+            let quote = dehyphenate_quote(&raw, Some(&page_ctx));
             (!quote.trim().is_empty()).then_some(quote)
         });
     let quote_source = match (&quote, session.format) {
@@ -791,7 +816,8 @@ pub fn create_flow_annotation(
         }
         let manifest = &book.manifest;
         let mut segments = Vec::new();
-        let mut quotes = Vec::new();
+        let mut raw_quotes = Vec::new();
+        let mut chapter_contexts = Vec::new();
         let mut ranges = Vec::new();
         for index in first..=last {
             let whole = book.document(index)?;
@@ -813,12 +839,19 @@ pub fn create_flow_annotation(
                 start: reader_start,
                 end: reader_end,
             });
-            quotes.push(quote.exact);
+            raw_quotes.push(
+                flow_anchor::text_between(&whole, a, b)
+                    .unwrap_or(&quote.exact)
+                    .to_owned(),
+            );
+            chapter_contexts.push(whole.text.clone());
             segments.push(segment);
         }
         if segments.is_empty() {
             return Err(tr!(NothingSelected));
         }
+        let oracle_ctx = chapter_contexts.join("\n");
+        let quote_text = dehyphenate_quote(&raw_quotes.join("\n"), Some(&oracle_ctx));
         let total = manifest.total_text().max(1);
         let progression =
             ((manifest.text_before(first) + from) as f64 / total as f64).clamp(0.0, 1.0);
@@ -829,7 +862,7 @@ pub fn create_flow_annotation(
                 kind: mark.kind,
                 color: mark.color,
                 note: mark.note,
-                quote: Some(quotes.join("\n")),
+                quote: Some(quote_text),
                 quote_source: QuoteSource::Flow,
                 progression: Some(progression),
                 anchor_state: AnchorState::Exact,

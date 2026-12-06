@@ -122,11 +122,11 @@ describe('single-root folder promotion vs. multiple roots', () => {
   });
 });
 
-describe('hiding empty sidebar sections', () => {
-  it('hides all empty sections by default and reveals each once populated', () => {
+describe('hiding empty sidebar sections while keeping unified Categories visible', () => {
+  it('always shows unified Categories and hides empty Tags, Collections, and Smart sections by default', () => {
     const tax = emptyTaxonomy();
     expect(visibleSidebarSections(tax, false)).toEqual({
-      categories: false,
+      categories: true,
       tags: false,
       collections: false,
       smart: false,
@@ -135,14 +135,13 @@ describe('hiding empty sidebar sections', () => {
 
     tax.tags.push({ id: 1, name: 'Sci-Fi', color: null, works: 2 });
     expect(visibleSidebarSections(tax, false)).toEqual({
-      categories: false,
+      categories: true,
       tags: true,
       collections: false,
       smart: false,
       hasHidden: true,
     });
 
-    tax.categories.push({ id: 1, parentId: null, name: 'Science', depth: 0, works: 1, total: 1 });
     tax.collections.push({ id: 1, name: 'Reading list', description: '', works: 1 });
     tax.smart.push({ id: 1, name: 'Unread', rules: { match: 'all', rules: [] }, works: 3, broken: null });
     expect(visibleSidebarSections(tax, false)).toEqual({

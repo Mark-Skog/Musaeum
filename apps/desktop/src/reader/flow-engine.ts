@@ -453,6 +453,10 @@ export class FlowEngine {
         ctrlShortcut = 'close-tab';
       } else if (!event.shiftKey && event.key === ',') {
         ctrlShortcut = 'preferences';
+      } else if (!event.shiftKey && (event.key === 'o' || event.key === 'O')) {
+        ctrlShortcut = 'open-file';
+      } else if (!event.shiftKey && (event.key === 'd' || event.key === 'D')) {
+        ctrlShortcut = 'toggle-bookmark';
       } else if (!event.shiftKey) {
         const digit = /^[1-9]$/.test(event.key)
           ? event.key

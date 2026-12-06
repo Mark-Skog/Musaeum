@@ -35,6 +35,7 @@ const harness = vi.hoisted(() => {
     fixedOpenCalls: [] as {
       document: string;
       documentId?: number | null;
+      ephemeralId?: string | null;
       initialState?: SavedReadingState | null;
       emitStatus: (status: ReaderStatus) => void;
     }[],
@@ -97,6 +98,24 @@ vi.mock('./api', async (importOriginal) => {
       fixedAnnotations: vi.fn(async () => []),
       flowAnnotations: vi.fn(async () => []),
       searchAnnotations: vi.fn(async () => []),
+      bookmarksList: vi.fn(async () => []),
+      bookmarkToggle: vi.fn(async (args: { target: { kind: string; pageIndex?: number }; label?: string }) => ({
+        action: 'added' as const,
+        bookmark: {
+          id: 1,
+          uuid: '019a6f0e-8c00-7000-8000-000000000001',
+          documentId: -1,
+          revisionId: null,
+          locationKind: 'page' as const,
+          pageIndex: args.target.pageIndex ?? 0,
+          locatorJson: null,
+          progression: 0.1,
+          label: args.label || 'Página 1',
+          createdAt: 1,
+          updatedAt: 1,
+          readerCfi: null,
+        },
+      })),
       closeBook: vi.fn(async (origin?: string) => {
         harness.closeBookCalls.push(origin);
         if (origin !== undefined) {
@@ -192,6 +211,7 @@ vi.mock('../fixed/fixed-reader', () => {
         harness.fixedOpenCalls.push({
           document: config.document,
           documentId: config.documentId,
+          ephemeralId: config.ephemeralId,
           initialState: config.initialState ?? null,
           emitStatus: (nextStatus) => {
             reader.lastStatus = nextStatus;
@@ -1263,5 +1283,90 @@ describe('Etapa 2B tab suspension, rich ReaderTabSnapshot rehydration, stress sw
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it('mounts standalone ephemeral tabs via opaque ephemeralId, gates library-only UI, and supports bookmarks', async () => {
+    const { rootHost } = setupMiniDom();
+    const root = createRoot(rootHost as unknown as HTMLElement);
+    const options = makeOptions();
+    const ephInfo = {
+      ephemeralId: 'eph_abcdef0123456789abcdef0123456789',
+      documentId: -1,
+      title: 'Standalone Monograph',
+      creators: null,
+      fileName: 'Standalone Monograph.pdf',
+      layout: 'fixed' as const,
+      format: 'pdf',
+      size: 2048,
+      hasParentFolder: true,
+    };
+    const syntheticBook: BookRow = {
+      documentId: -1,
+      workId: 0,
+      title: ephInfo.title,
+      creators: null,
+      layout: 'fixed',
+      format: 'pdf',
+      instanceId: 0,
+      revisionId: 0,
+      folderId: 0,
+      path: ephInfo.fileName,
+      state: 'present',
+      blake3: null,
+      size: 2048,
+      progress: null,
+      lastReadAt: null,
+    };
+
+    const onAddFolder = vi.fn();
+    const onReveal = vi.fn();
+    setLocale('en');
+
+    await act(async () => {
+      root.render(
+        <ReaderView
+          key="eph:1"
+          book={syntheticBook}
+          ephemeral={ephInfo}
+          options={options}
+          onBack={() => {}}
+          onAddEphemeralFolder={onAddFolder}
+          onRevealEphemeral={onReveal}
+        />,
+      );
+      await flushAsync();
+    });
+
+    // Opens FixedReader strictly with empty document path and opaque ephemeralId (zero path leakage)
+    expect(harness.fixedOpenCalls.length).toBe(1);
+    expect(harness.fixedOpenCalls[0].document).toBe('');
+    expect(harness.fixedOpenCalls[0].documentId).toBeNull();
+    expect(harness.fixedOpenCalls[0].ephemeralId).toBe(ephInfo.ephemeralId);
+
+    // Library-only Annotations toggle is safely gated out, while standalone bar & Bookmarks are rendered
+    expect(rootHost.querySelector('#annotations-toggle')).toBeNull();
+    expect(rootHost.querySelector('.ephemeral-bar')).not.toBeNull();
+    expect(rootHost.querySelector('#bookmark-toggle')).not.toBeNull();
+    expect(rootHost.querySelector('#bookmarks-toggle')).not.toBeNull();
+
+    // Clicking "Add folder to library" and "Show in File Explorer" pass only the opaque ephemeralId
+    await act(async () => {
+      rootHost.querySelector('#ephemeral-add-folder')!.dispatchEvent(new MiniEvent('click', { bubbles: true }));
+      rootHost.querySelector('#ephemeral-reveal-file')!.dispatchEvent(new MiniEvent('click', { bubbles: true }));
+      rootHost.querySelector('#bookmark-toggle')!.dispatchEvent(new MiniEvent('click', { bubbles: true }));
+      rootHost.querySelector('#bookmarks-toggle')!.dispatchEvent(new MiniEvent('click', { bubbles: true }));
+      await flushAsync();
+    });
+    expect(onAddFolder).toHaveBeenCalledWith(ephInfo.ephemeralId);
+    expect(onReveal).toHaveBeenCalledWith(ephInfo.ephemeralId);
+    expect(rootHost.querySelector('.bookmarks-panel')).not.toBeNull();
+    expect(rootHost.querySelector('#bookmarks-toggle')?.textContent).toContain('Bookmarks (1)');
+
+    await act(async () => {
+      root.unmount();
+      await flushAsync();
+    });
+    expect(harness.activeFixedSessions).toBe(0);
+    expect(harness.activeWebglContexts).toBe(0);
   });
 });

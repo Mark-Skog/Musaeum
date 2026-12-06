@@ -299,6 +299,22 @@ pub fn close(books: &BookState) {
     current.take();
 }
 
+/// Closes the book in the reader if it belongs to `document`. Returns `true` when closed.
+pub fn close_document(books: &BookState, document: i64) -> bool {
+    let mut current = books
+        .current
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    match current.as_ref().map(|session| &session.content) {
+        Some(BookContent::Package(flow)) if flow.document_id == document => {
+            books.generation.fetch_add(1, Ordering::AcqRel);
+            current.take();
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Closes the book in the reader if its origin matches `origin` (`None` closes whichever is open).
 /// Returns `true` when an open book was closed.
 pub fn close_matching(books: &BookState, origin: Option<&str>) -> bool {

@@ -25,6 +25,7 @@ import { isMotionReduced } from './preferences/store';
 import { type BookTab, HOME_TAB_ID, type TabId } from './tabs-model';
 
 export type TitleBarMenuAction =
+  | 'open-file'
   | 'add-folder'
   | 'manage-folders'
   | 'calibre'
@@ -55,6 +56,9 @@ export interface TitleBarProps {
   onTabDetails?(tab: BookTab, triggerEl: HTMLElement | null): void;
   onCopyTabFile?(documentId: number): void;
   onRevealTabFile?(documentId: number): void;
+  onCopyEphemeralFile?(ephemeralId: string): void;
+  onRevealEphemeralFile?(ephemeralId: string): void;
+  onAddEphemeralFolder?(ephemeralId: string): void;
   onMenuAction?(action: TitleBarMenuAction): void;
   onOpenPreferences?(): void;
   onMinimize(): void;
@@ -107,6 +111,9 @@ export const TitleBar = memo(function TitleBar({
   onTabDetails,
   onCopyTabFile,
   onRevealTabFile,
+  onCopyEphemeralFile,
+  onRevealEphemeralFile,
+  onAddEphemeralFolder,
   onMenuAction,
   onOpenPreferences,
   onMinimize,
@@ -517,6 +524,11 @@ export const TitleBar = memo(function TitleBar({
           </Button>
           <Popover className="popover menu-popover" placement="bottom start">
             <Menu className="menu" aria-label={actionsLabel} onAction={handleMenuAction}>
+              <MenuItem id="open-file" className="menu-item" data-action="open-file">
+                <span>{t('library.openFile')}</span>
+                <span className="menu-shortcut" aria-hidden="true">Ctrl+O</span>
+              </MenuItem>
+              <Separator className="menu-separator" />
               <MenuItem id="add-folder" className="menu-item" isDisabled={!libraryOpen}>
                 {t('library.addFolder')}
               </MenuItem>
@@ -583,6 +595,11 @@ export const TitleBar = memo(function TitleBar({
         >
           {tabs.map((tab, index) => {
             const isActive = activeTabId === tab.id;
+            const ephemeralId = tab.ephemeralId;
+            const isEphemeral = ephemeralId !== undefined;
+            const tabTooltip = isEphemeral
+              ? t('common.tabs.ephemeralTooltip', { title: tab.title })
+              : tab.title;
             const closeTabLabel = t('common.tabs.closeTab', { title: tab.title });
             let dragClass = '';
             let dragTransform: string | undefined;
@@ -611,9 +628,10 @@ export const TitleBar = memo(function TitleBar({
               <div
                 key={tab.id}
                 data-tab-id={tab.id}
-                title={tab.title}
+                data-ephemeral={isEphemeral ? 'true' : undefined}
+                title={tabTooltip}
                 role="presentation"
-                className={`${isActive ? 'titlebar-tab titlebar-book-tab active' : 'titlebar-tab titlebar-book-tab'}${dragClass}`}
+                className={`${isActive ? 'titlebar-tab titlebar-book-tab active' : 'titlebar-tab titlebar-book-tab'}${isEphemeral ? ' ephemeral' : ''}${dragClass}`}
                 style={dragTransform !== undefined ? { transform: dragTransform } : undefined}
                 onPointerDown={(event) => startTabPointerDrag(event, index)}
                 onClickCapture={(event) => {
@@ -668,23 +686,49 @@ export const TitleBar = memo(function TitleBar({
                         label: t('common.tabs.closeAll'),
                         onSelect: () => onCloseAllTabs?.(),
                       },
-                      { kind: 'separator', id: 'tab-sep-details' },
-                      {
-                        id: 'tab-book-details',
-                        label: t('common.tabs.bookDetails'),
-                        onSelect: () => onTabDetails?.(tab, triggerBtn),
-                      },
-                      { kind: 'separator', id: 'tab-sep-file' },
-                      {
-                        id: 'tab-copy-file',
-                        label: t('common.file.copy'),
-                        onSelect: () => onCopyTabFile?.(tab.documentId),
-                      },
-                      {
-                        id: 'tab-reveal-file',
-                        label: t('common.file.reveal'),
-                        onSelect: () => onRevealTabFile?.(tab.documentId),
-                      },
+                      ...(ephemeralId !== undefined
+                        ? [
+                            ...(tab.ephemeral?.hasParentFolder !== false
+                              ? [
+                                  { kind: 'separator' as const, id: 'tab-sep-details' },
+                                  {
+                                    id: 'tab-add-folder',
+                                    label: t('reader.ephemeral.addFolder'),
+                                    onSelect: () => onAddEphemeralFolder?.(ephemeralId),
+                                  },
+                                ]
+                              : []),
+                            { kind: 'separator' as const, id: 'tab-sep-file' },
+                            {
+                              id: 'tab-copy-file',
+                              label: t('common.file.copy'),
+                              onSelect: () => onCopyEphemeralFile?.(ephemeralId),
+                            },
+                            {
+                              id: 'tab-reveal-file',
+                              label: t('common.file.reveal'),
+                              onSelect: () => onRevealEphemeralFile?.(ephemeralId),
+                            },
+                          ]
+                        : [
+                            { kind: 'separator' as const, id: 'tab-sep-details' },
+                            {
+                              id: 'tab-book-details',
+                              label: t('common.tabs.bookDetails'),
+                              onSelect: () => onTabDetails?.(tab, triggerBtn),
+                            },
+                            { kind: 'separator' as const, id: 'tab-sep-file' },
+                            {
+                              id: 'tab-copy-file',
+                              label: t('common.file.copy'),
+                              onSelect: () => onCopyTabFile?.(tab.documentId),
+                            },
+                            {
+                              id: 'tab-reveal-file',
+                              label: t('common.file.reveal'),
+                              onSelect: () => onRevealTabFile?.(tab.documentId),
+                            },
+                          ]),
                       { kind: 'separator', id: 'tab-sep-home' },
                       {
                         id: 'tab-go-home',
@@ -699,12 +743,15 @@ export const TitleBar = memo(function TitleBar({
                   type="button"
                   role="tab"
                   aria-selected={isActive}
-                  title={tab.title}
+                  title={tabTooltip}
                   tabIndex={isActive ? 0 : -1}
                   className="titlebar-tab-trigger"
                   onMouseDown={preventFocusSteal}
                   onClick={() => onSelectTab?.(tab.id)}
                 >
+                  {isEphemeral ? (
+                    <span className="titlebar-tab-badge">{t('common.tabs.ephemeralBadge')}</span>
+                  ) : null}
                   <span className="titlebar-tab-title">{tab.title}</span>
                 </button>
                 <button

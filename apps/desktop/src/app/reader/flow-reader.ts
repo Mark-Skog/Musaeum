@@ -128,10 +128,10 @@ export class FlowReader {
     container.append(this.frame);
   }
 
-  /** Opens a book of the library: normalized in the worker the first time, from the cache after. */
+  /** Opens a book of the library (or an ephemeral standalone flowing book): normalized in the worker the first time, from the cache after. */
   static async open(
     container: HTMLElement,
-    document: number,
+    document: number | { ephemeralId: string },
     defaults: { mode: FlowMode; animated: boolean; pageTurnStyle?: PageTurnStyle; style: ReadingStyle },
     events: FlowReaderEvents,
     options?: { restore?: FlowReaderRestore; signal?: AbortSignal },

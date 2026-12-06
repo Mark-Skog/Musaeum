@@ -7,9 +7,9 @@
 //! the newest revision first. A document whose files are all gone is not listed.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::error::Result;
@@ -184,6 +184,59 @@ impl Library {
                 .into_iter()
                 .filter(|file| file.state == "present" && file.blake3.is_some())
                 .collect())
+        })
+    }
+
+    /// Looks up a single listed `BookRow` by its `DocumentId`, if it still has a listed file.
+    pub fn book_row(&self, document: DocumentId) -> Result<Option<BookRow>> {
+        if document <= 0 {
+            return Ok(None);
+        }
+        self.database()
+            .read(move |connection| book_row_by_document(connection, document))
+    }
+
+    /// Finds an existing library `BookRow` whose present file matches `path` or `blake3` so
+    /// standalone file opens deduplicate cleanly into the existing library book tab.
+    pub fn find_book_by_path_or_hash(&self, path: &Path, blake3: &Hash) -> Result<Option<BookRow>> {
+        if let Some(opened) = self.opened_file(path)?
+            && let Some(row) = self.book_row(opened.document)?
+            && Path::new(&row.path).is_file()
+        {
+            return Ok(Some(row));
+        }
+        let hash = *blake3;
+        self.database().read(move |connection| {
+            let matched_doc: Option<DocumentId> = connection
+                .prepare_cached(&format!(
+                    "{CANDIDATES}
+                     SELECT k.document_id
+                     FROM candidates k
+                     JOIN file_instance i ON i.id = k.instance_id
+                     JOIN revision r ON r.id = i.revision_id
+                     WHERE k.choice = 1 AND i.state = 'present' AND r.blake3 = ?3
+                       AND ?2 IS NULL AND ?5 IS NULL
+                     ORDER BY k.document_id
+                     LIMIT 1"
+                ))?
+                .query_row(
+                    params![
+                        None::<FolderId>,
+                        None::<String>,
+                        hash.as_slice(),
+                        None::<i64>,
+                        None::<String>
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(doc_id) = matched_doc else {
+                return Ok(None);
+            };
+            let Some(row) = book_row_by_document(connection, doc_id)? else {
+                return Ok(None);
+            };
+            Ok(Path::new(&row.path).is_file().then_some(row))
         })
     }
 }
@@ -468,4 +521,62 @@ fn book_files(connection: &Connection, document: Option<DocumentId>) -> Result<V
         });
     }
     Ok(files)
+}
+
+fn book_row_by_document(connection: &Connection, document: DocumentId) -> Result<Option<BookRow>> {
+    let found: Option<(BookRow, std::ffi::OsString)> = connection
+        .prepare_cached(&format!(
+            "{CANDIDATES}
+             SELECT d.id, d.work_id, w.title, d.layout, d.format, i.id, r.id, i.folder_id, i.name,
+                    i.state, r.blake3, r.size, s.progress, s.updated_at,
+                    (SELECT group_concat(name, '; ') FROM (
+                        SELECT c.name FROM work_creator wc JOIN creator c ON c.id = wc.creator_id
+                        WHERE wc.work_id = w.id ORDER BY wc.position))
+             FROM candidates k
+             JOIN document d ON d.id = k.document_id
+             JOIN work w ON w.id = d.work_id
+             JOIN file_instance i ON i.id = k.instance_id
+             JOIN revision r ON r.id = i.revision_id
+             LEFT JOIN reading_state s ON s.document_id = d.id
+             WHERE k.choice = 1 AND d.id = ?3 AND ?2 IS NULL AND ?5 IS NULL
+             LIMIT 1"
+        ))?
+        .query_row(
+            params![
+                None::<FolderId>,
+                None::<String>,
+                document,
+                None::<i64>,
+                None::<String>
+            ],
+            |row| {
+                Ok((
+                    BookRow {
+                        document_id: row.get(0)?,
+                        work_id: row.get(1)?,
+                        title: row.get(2)?,
+                        layout: row.get(3)?,
+                        format: row.get(4)?,
+                        instance_id: row.get(5)?,
+                        revision_id: row.get(6)?,
+                        folder_id: row.get(7)?,
+                        path: String::new(),
+                        state: row.get(9)?,
+                        blake3: hex_of(row.get(10)?),
+                        size: row.get::<_, i64>(11)?.max(0) as u64,
+                        progress: row.get(12)?,
+                        last_read_at: row.get(13)?,
+                        creators: row.get(14)?,
+                    },
+                    row.get::<_, StoredName>(8)?.0,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((mut row, name)) = found else {
+        return Ok(None);
+    };
+    let folder = folder_path(connection, row.folder_id)?;
+    row.path = folder.join(name).to_string_lossy().into_owned();
+    Ok(Some(row))
 }

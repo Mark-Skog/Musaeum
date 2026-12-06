@@ -94,6 +94,8 @@ export const SHORTCUT_KEYS = [
   'contents',
   'fullscreen',
   'preferences',
+  'open-file',
+  'toggle-bookmark',
   'next-tab',
   'prev-tab',
   'close-tab',

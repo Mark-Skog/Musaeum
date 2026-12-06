@@ -116,6 +116,25 @@ describe('selecting on a fixed layout', () => {
     expect(last?.type === 'selection' && last.text).toBe('marcava tudo\n\nna');
   });
 
+  it('dehyphenates wrapped words across lines and page breaks while preserving compounds and enclitics', () => {
+    const posted: AnnotatorMessage[] = [];
+    const annotator = new Annotator(new Float32Array([500, 500]), new Float32Array([500, 500]), (message) =>
+      posted.push(message),
+    );
+    const placed = new PlacedPages(4);
+    placed.add(0, 0, 0, 2);
+    placed.add(1, 0, 1000, 2);
+    annotator.setChars(0, layer(['primi-', 'tivos e deixe-', 'a no guarda-']));
+    annotator.setChars(1, layer(['chuva azul']));
+    const start = at(0, 0, 0, 'left');
+    const end = at(1, 0, 9, 'right');
+    annotator.pointerDown(start.x, start.y, 12_000, placed);
+    annotator.pointerMove(end.x, end.y, placed);
+    annotator.pointerUp(placed);
+    const last = posted.at(-1);
+    expect(last?.type === 'selection' && last.text).toBe('primitivos e deixe-a no guarda-chuva azul');
+  });
+
   it('a click on a mark opens it, and marks and the selection are drawn where the text is', () => {
     const { annotator, placed, posted } = setup();
     annotator.setMarks([

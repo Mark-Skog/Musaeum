@@ -6,6 +6,8 @@ export const library: Record<keyof typeof pt, string> = {
   'library.welcome.text': 'Choose the folder your books are in. They stay where they are: the library only reads them.',
   'library.welcome.choose': 'Choose a folder of books…',
   'library.welcome.existing': 'Open an existing library…',
+  'library.welcome.openFile': 'Open file…',
+  'library.openFile': 'Open file…',
   'library.progress': 'Read {percent}%',
   'library.merged': 'The books were merged into one.',
   'library.title': 'Library',

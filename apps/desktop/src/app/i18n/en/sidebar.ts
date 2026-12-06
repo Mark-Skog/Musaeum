@@ -19,8 +19,6 @@ export const sidebar: Record<keyof typeof pt, string> = {
   'sidebar.organize.label': 'Organize library',
   'sidebar.all': 'All books',
   'sidebar.review': 'Review',
-  'sidebar.folders': 'Folders',
-  'sidebar.folders.filter': 'Filter by folder',
   'sidebar.folders.manage': 'Manage folders…',
   'sidebar.categories': 'Categories',
   'sidebar.categories.new': 'New category',

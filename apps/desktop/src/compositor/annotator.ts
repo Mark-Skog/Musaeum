@@ -13,6 +13,7 @@
  * drawn by hand. Each makes a region of one page, which the main page turns into an annotation.
  */
 
+import { dehyphenate } from '../dehyphenate';
 import {
   type CharPage,
   decodeChars,
@@ -706,12 +707,27 @@ export class Annotator {
       this.clear(true);
       return;
     }
-    const text = spans
+    const rawParts = spans.map((span) => {
+      const layer = this.pages.get(span.page);
+      return layer === undefined ? '' : textOf(layer, span.start, span.end);
+    });
+    let joinedRaw = '';
+    for (let i = 0; i < rawParts.length; i++) {
+      if (i === 0) {
+        joinedRaw = rawParts[0];
+      } else if (/[-\u2010\u2011\u00AD][ \t]*\r?\n?$/.test(joinedRaw)) {
+        joinedRaw = `${joinedRaw.replace(/\r?\n$/, '')}\n${rawParts[i]}`;
+      } else {
+        joinedRaw = `${joinedRaw}\n${rawParts[i]}`;
+      }
+    }
+    const oracleContext = spans
       .map((span) => {
         const layer = this.pages.get(span.page);
-        return layer === undefined ? '' : textOf(layer, span.start, span.end);
+        return layer === undefined ? '' : textOf(layer, 0, layer.count);
       })
       .join('\n');
+    const text = dehyphenate(joinedRaw, oracleContext);
     const first = spans[0];
     const layer = this.pages.get(first.page);
     const quads = layer === undefined ? [] : lineQuads(layer, first.start, first.end);

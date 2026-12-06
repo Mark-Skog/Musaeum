@@ -89,6 +89,8 @@ export interface FixedReaderConfig {
   document: string;
   /** Optional library document id so moved/deleted files report a clear missing-file error. */
   documentId?: number | null;
+  /** Optional host-minted ephemeral handle for standalone files opened outside watched folders. */
+  ephemeralId?: string | null;
   /** Optional in-memory tab snapshot restored immediately before the first frame draws. */
   initialState?: SavedReadingState | null;
   /** Effective page-turn style at open (`'none'` whenever reduced motion is active). */
@@ -193,15 +195,21 @@ async function gatherDeliveryEvidence(
 async function openOnPath(
   document: string,
   documentId: number | null | undefined,
+  ephemeralId: string | null | undefined,
   path: DeliveryPath,
   workers: number,
   received: SharedBufferInbox | null,
 ): Promise<OpenedSession> {
   let session: SessionInfo;
-  const openArgs: Record<string, unknown> = { document, delivery: path, workers };
-  if (documentId !== undefined && documentId !== null) {
-    openArgs.documentId = documentId;
-  }
+  const openArgs: Record<string, unknown> =
+    ephemeralId !== undefined && ephemeralId !== null
+      ? { document: '', ephemeralId, delivery: path, workers }
+      : {
+          document,
+          ...(documentId !== undefined && documentId !== null ? { documentId } : {}),
+          delivery: path,
+          workers,
+        };
   try {
     session = await invoke<SessionInfo>('open_session', {
       args: openArgs,
@@ -235,13 +243,14 @@ async function openOnPath(
 async function openFirstWorkingPath(
   document: string,
   documentId: number | null | undefined,
+  ephemeralId: string | null | undefined,
   plan: DeliveryPlan,
   workers: number,
   received: SharedBufferInbox | null,
 ): Promise<OpenedSession> {
   for (const path of plan.candidates) {
     try {
-      return await openOnPath(document, documentId, path, workers, received);
+      return await openOnPath(document, documentId, ephemeralId, path, workers, received);
     } catch (error) {
       if (!(error instanceof DeliveryPathFailure)) {
         throw error;
@@ -847,6 +856,7 @@ export class FixedReader {
       const opened = await openFirstWorkingPath(
         config.document,
         config.documentId,
+        config.ephemeralId,
         nextPlan,
         options.workers,
         received,

@@ -30,6 +30,53 @@ export interface CopyFilesResult {
   missing: number;
 }
 
+export type BookmarkLocationKind = 'page' | 'locator';
+
+export interface BookmarkView {
+  id: number;
+  uuid: string;
+  documentId: number;
+  revisionId: number | null;
+  locationKind: BookmarkLocationKind;
+  pageIndex: number | null;
+  locatorJson: string | null;
+  progression: number | null;
+  label: string;
+  createdAt: number;
+  updatedAt: number;
+  readerCfi: string | null;
+}
+
+export type BookmarkLocationArgs =
+  | { kind: 'page'; pageIndex: number; progression?: number | null }
+  | { kind: 'flow'; readerCfi: string }
+  | { kind: 'locator'; locatorJson: string };
+
+export type BookmarkToggleResult =
+  | { action: 'added'; bookmark: BookmarkView }
+  | { action: 'removed'; uuid: string };
+
+export interface EphemeralBookInfo {
+  ephemeralId: string;
+  documentId: number;
+  title: string;
+  creators: string | null;
+  fileName: string;
+  layout: 'fixed' | 'flow';
+  format: string;
+  size: number;
+  hasParentFolder: boolean;
+}
+
+export type StandaloneOpenOutcome =
+  | { kind: 'library_book'; book: BookRow }
+  | { kind: 'ephemeral'; book: EphemeralBookInfo };
+
+export interface StandaloneOpenBatch {
+  items: StandaloneOpenOutcome[];
+  errors: string[];
+}
+
 export interface LibraryInfo {
   open: boolean;
   location: string | null;
@@ -538,6 +585,35 @@ export const api = {
   reconcileLibrary: () => invoke<void>('library_reconcile'),
   revealBookInExplorer: (documentId: number) => invoke<void>('reveal_book_in_explorer', { documentId }),
   copyBooksToClipboard: (documentIds: number[]) => invoke<CopyFilesResult>('copy_books_to_clipboard', { documentIds }),
+  bookmarksList: (owner: { documentId: number } | { ephemeralId: string }) =>
+    invoke<BookmarkView[]>('bookmarks_list', owner),
+  bookmarkToggle: (
+    args: ({ documentId: number } | { ephemeralId: string }) & {
+      target: BookmarkLocationArgs;
+      label?: string;
+    },
+  ) => invoke<BookmarkToggleResult>('bookmark_toggle', { args: { ...args, label: args.label ?? '' } }),
+  bookmarkAdd: (
+    args: ({ documentId: number } | { ephemeralId: string }) & {
+      target: BookmarkLocationArgs;
+      label?: string;
+    },
+  ) => invoke<BookmarkView>('bookmark_add', { args: { ...args, label: args.label ?? '' } }),
+  bookmarkUpdateLabel: (uuid: string, label: string, ephemeralId?: string) =>
+    invoke<BookmarkView>('bookmark_update_label', { uuid, label, ephemeralId: ephemeralId ?? null }),
+  bookmarkRemove: (uuid: string, ephemeralId?: string) =>
+    invoke<void>('bookmark_remove', { uuid, ephemeralId: ephemeralId ?? null }),
+  openStandaloneFile: () => invoke<StandaloneOpenOutcome | null>('open_standalone_file'),
+  drainPendingStandaloneFiles: () => invoke<StandaloneOpenBatch>('drain_pending_standalone_files'),
+  closeEphemeral: (ephemeralId: string) => invoke<void>('close_ephemeral', { ephemeralId }),
+  revealEphemeralInExplorer: (ephemeralId: string) =>
+    invoke<void>('reveal_ephemeral_in_explorer', { ephemeralId }),
+  copyEphemeralToClipboard: (ephemeralId: string) =>
+    invoke<CopyFilesResult>('copy_ephemeral_to_clipboard', { ephemeralId }),
+  addEphemeralFolderToLibrary: (ephemeralId: string) =>
+    invoke<AddRootsResult>('add_ephemeral_folder_to_library', { ephemeralId }),
+  e2eOpenStandaloneFile: (path: string) =>
+    invoke<StandaloneOpenOutcome>('e2e_open_standalone_file', { path }),
   taxonomy: () => invoke<Taxonomy>('taxonomy'),
   createCategory: (parent: number | null, name: string, place: Place) => invoke<number>('category_create', { parent, name, place }),
   renameCategory: (id: number, name: string) => invoke<void>('category_rename', { id, name }),
@@ -587,8 +663,11 @@ export const api = {
   folders: () => invoke<FolderEntry[]>('library_folders'),
   setting: <T>(key: string) => invoke<T | null>('reader_setting', { key }),
   setSetting: (key: string, value: unknown) => invoke<void>('set_reader_setting', { key, value }),
-  openFlow: (document: number) =>
-    invoke<FlowInfo>('open_flow', { hostOrigin: location.origin, args: { document } }),
+  openFlow: (target: number | { ephemeralId: string }) =>
+    invoke<FlowInfo>('open_flow', {
+      hostOrigin: location.origin,
+      args: typeof target === 'number' ? { document: target } : { ephemeralId: target.ephemeralId },
+    }),
   saveFlowPosition: (
     document: number,
     position: { readerCfi: string; mode: FlowMode; pageTurnAnimation: boolean },

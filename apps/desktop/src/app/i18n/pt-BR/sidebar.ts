@@ -17,8 +17,6 @@ export const sidebar = {
   'sidebar.organize.label': 'Organizar biblioteca',
   'sidebar.all': 'Todos os livros',
   'sidebar.review': 'Revisar',
-  'sidebar.folders': 'Pastas',
-  'sidebar.folders.filter': 'Filtrar por pasta',
   'sidebar.folders.manage': 'Gerenciar pastas…',
   'sidebar.categories': 'Categorias',
   'sidebar.categories.new': 'Nova categoria',

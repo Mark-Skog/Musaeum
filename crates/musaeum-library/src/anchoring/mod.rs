@@ -4,6 +4,7 @@
 //! Each kind of layout has its cascade of selectors ([`fixed`], [`flow`]), and both end at the
 //! quote, which [`text`] finds again with what surrounds it, through spacing and light edits.
 
+pub mod dehyphenate;
 pub mod fixed;
 pub mod flow;
 pub mod region;

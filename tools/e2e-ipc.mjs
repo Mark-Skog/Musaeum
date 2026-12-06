@@ -185,6 +185,7 @@ async function run(work) {
       ['e2e_pdf_annotations', { path: secret }, /test/],
       ['e2e_opened_links', {}, /test/],
       ['e2e_resize_window', { width: 10, height: 10 }, /test/],
+      ['e2e_open_standalone_file', { path: secret }, /test/],
       ['bench_resize_window', { width: 10, height: 10 }, /benchmark/],
       ['bench_finish', { frontend: '{}' }, /benchmark/],
     ]) {
@@ -205,10 +206,62 @@ async function run(work) {
       ['copy_books_to_clipboard', { documentIds: [999999] }],
       ['copy_books_to_clipboard', { documentIds: [documentId, 999999] }],
       ['copy_books_to_clipboard', { paths: [secret] }],
+      ['open_standalone_file', { path: secret }],
+      ['open_standalone_file', { source: secret }],
+      ['open_standalone_file', { document: secret }],
+      ['drain_pending_standalone_files', { path: secret }],
+      ['open_session', { args: { document: '', ephemeralId: 'eph_00000000000000000000000000000000', delivery: 'a', workers: 2 } }],
+      ['open_session', { args: { document: secret, ephemeralId: 'eph_00000000000000000000000000000000', delivery: 'a', workers: 2 } }],
+      ['open_flow', { hostOrigin: 'http://tauri.localhost', args: { path: secret } }],
+      ['open_flow', { hostOrigin: 'http://tauri.localhost', args: { document: 0 } }],
+      ['open_flow', { hostOrigin: 'http://tauri.localhost', args: { ephemeralId: 'eph_00000000000000000000000000000000' } }],
+      ['reveal_ephemeral_in_explorer', { ephemeralId: 'eph_00000000000000000000000000000000' }],
+      ['reveal_ephemeral_in_explorer', { ephemeralId: 'eph_00000000000000000000000000000000', path: secret }],
+      ['copy_ephemeral_to_clipboard', { ephemeralId: 'eph_00000000000000000000000000000000' }],
+      ['copy_ephemeral_to_clipboard', { ephemeralId: 'eph_00000000000000000000000000000000', path: secret }],
+      ['add_ephemeral_folder_to_library', { ephemeralId: 'eph_00000000000000000000000000000000' }],
+      ['add_ephemeral_folder_to_library', { ephemeralId: 'eph_00000000000000000000000000000000', path: secret }],
+      ['close_ephemeral', { ephemeralId: 'eph_00000000000000000000000000000000' }],
+      ['close_ephemeral', { ephemeralId: 'eph_00000000000000000000000000000000', path: secret }],
+      ['bookmarks_list', {}],
+      ['bookmarks_list', { documentId: 0 }],
+      ['bookmarks_list', { documentId: -1 }],
+      ['bookmarks_list', { documentId: 999999 }],
+      ['bookmarks_list', { ephemeralId: 'eph_00000000000000000000000000000000' }],
+      ['bookmark_toggle', { args: { documentId: 0, target: { kind: 'page', pageIndex: 0 }, label: '' } }],
+      ['bookmark_toggle', { args: { documentId: 999999, target: { kind: 'page', pageIndex: 0 }, label: '' } }],
+      ['bookmark_toggle', { args: { ephemeralId: 'eph_00000000000000000000000000000000', target: { kind: 'page', pageIndex: 0 }, label: '' } }],
+      ['bookmark_update_label', { uuid: '019a6f0e-8c00-7000-8000-000000009999', label: 'x' }],
+      ['bookmark_remove', { uuid: '019a6f0e-8c00-7000-8000-000000009999' }],
     ]) {
       const answer = await ask(main, command, args);
-      step(`${command} refuses invalid document IDs and raw paths`, !answer.ok, { args, answer });
+      step(`${command} refuses invalid IDs, forged ephemeral handles, and raw paths`, !answer.ok, { args, answer });
     }
+    const bmAdded = await ask(main, 'bookmark_toggle', {
+      args: { documentId, target: { kind: 'page', pageIndex: 0, progression: 0 }, label: '' },
+    });
+    const bmListed = await ask(main, 'bookmarks_list', { documentId });
+    const bmUuid = bmAdded.ok ? bmAdded.value?.bookmark?.uuid : null;
+    const bmRenamed = bmUuid
+      ? await ask(main, 'bookmark_update_label', { uuid: bmUuid, label: 'Capítulo inicial' })
+      : { ok: false };
+    const bmRemoved = bmUuid
+      ? await ask(main, 'bookmark_toggle', {
+          args: { documentId, target: { kind: 'page', pageIndex: 0, progression: 0 }, label: '' },
+        })
+      : { ok: false };
+    step(
+      'bookmarks IPC toggles, lists, renames, and removes cleanly on an open library document',
+      bmAdded.ok &&
+        bmAdded.value?.action === 'added' &&
+        bmListed.ok &&
+        bmListed.value?.length === 1 &&
+        bmRenamed.ok &&
+        bmRenamed.value?.label === 'Capítulo inicial' &&
+        bmRemoved.ok &&
+        bmRemoved.value?.action === 'removed',
+      { bmAdded, bmListed, bmRenamed, bmRemoved },
+    );
     if (sessionId > 0) {
       await ask(main, 'close_session');
     }

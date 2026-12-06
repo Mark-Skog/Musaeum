@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { BookRow, ReaderTarget } from './api';
+import type { BookRow, EphemeralBookInfo, ReaderTarget } from './api';
 import {
   activateTab,
   activeBookTab,
@@ -8,6 +8,7 @@ import {
   clearTabTarget,
   closeActiveBookTab,
   closeAllBookTabs,
+  closedEphemeralIds,
   closeOtherTabs,
   closeTab,
   closeTabForDocument,
@@ -18,12 +19,16 @@ import {
   createInitialTabsState,
   deriveFixedFitMode,
   deriveTabPageTurn,
+  ephemeralTabId,
   HOME_TAB_ID,
+  isEphemeralTab,
   MAX_UNCONFIRMED_BULK_TABS,
   mergeWorksInTabs,
   nextTab,
   openBooksInTabs,
   openBookTab,
+  openEphemeralTab,
+  openStandaloneOutcomes,
   orderedTabIds,
   prevTab,
   type ReaderTabSnapshot,
@@ -410,5 +415,74 @@ describe('tabs-model pure state machine', () => {
       effectiveStyle: 'none',
       animationPreference: true,
     });
+  });
+
+  it('manages standalone ephemeral tabs cleanly: deduplication, library isolation, snapshots, and close tracking', () => {
+    const ephA: EphemeralBookInfo = {
+      ephemeralId: 'eph_0123456789abcdef0123456789abcdef',
+      documentId: -1,
+      title: 'Standalone Paper',
+      creators: null,
+      fileName: 'Standalone Paper.pdf',
+      layout: 'fixed',
+      format: 'pdf',
+      size: 12000,
+      hasParentFolder: true,
+    };
+    const ephB: EphemeralBookInfo = {
+      ephemeralId: 'eph_fedcba9876543210fedcba9876543210',
+      documentId: -2,
+      title: 'Ad-hoc Essay',
+      creators: 'M. Author',
+      fileName: 'Ad-hoc Essay.epub',
+      layout: 'flow',
+      format: 'epub',
+      size: 48000,
+      hasParentFolder: true,
+    };
+    const libBook = sampleBook(10, 'Library Classic', 'pdf', 100, 5);
+
+    // Multi-file standalone outcome batch activates ONLY the first item while appending all deduplicated tabs
+    let state = createInitialTabsState();
+    state = openStandaloneOutcomes(state, [
+      { kind: 'ephemeral', book: ephA },
+      { kind: 'library_book', book: libBook },
+      { kind: 'ephemeral', book: ephB },
+      { kind: 'ephemeral', book: ephA }, // duplicate in same batch
+    ]);
+    expect(orderedTabIds(state)).toEqual([
+      HOME_TAB_ID,
+      ephemeralTabId(ephA.ephemeralId),
+      bookTabId(10),
+      ephemeralTabId(ephB.ephemeralId),
+    ]);
+    expect(state.activeTabId).toBe(ephemeralTabId(ephA.ephemeralId));
+    expect(isEphemeralTab(state.bookTabs[0])).toBe(true);
+    expect(isEphemeralTab(state.bookTabs[1])).toBe(false);
+
+    // Save snapshot on ephemeral tab A, then re-open same ephemeralId -> focuses without losing snapshot
+    const snapA: ReaderTabSnapshot = { layout: 'fixed', page: 12, zoom: 1.25, bookmarksOpen: true };
+    state = setTabSnapshot(state, ephemeralTabId(ephA.ephemeralId), snapA);
+    state = activateTab(state, bookTabId(10));
+    state = openEphemeralTab(state, { ...ephA, title: 'Updated Paper Title' });
+    expect(state.activeTabId).toBe(ephemeralTabId(ephA.ephemeralId));
+    expect(state.bookTabs[0].title).toBe('Updated Paper Title');
+    expect(state.bookTabs[0].snapshot).toEqual(snapA);
+
+    // Library work/folder mutations ignore ephemeral tabs completely (even if workId === 0 or folderId === 0 passed)
+    expect(closeTabsForWork(state, 0)).toBe(state);
+    expect(closeTabsForWorks(state, new Set([0]))).toBe(state);
+    expect(closeTabsForFolders(state, new Set([0]))).toBe(state);
+    expect(updateWorkTitleInTabs(state, 0, 'Should Not Touch Ephemeral')).toBe(state);
+    expect(mergeWorksInTabs(state, 999999, [0], 'Merged')).toBe(state);
+
+    // Closing ephemeral tab A reports its exact ephemeralId in closedEphemeralIds and focuses right neighbor (`doc:10`)
+    const afterCloseA = closeActiveBookTab(state);
+    expect(closedEphemeralIds(state, afterCloseA)).toEqual([ephA.ephemeralId]);
+    expect(afterCloseA.activeTabId).toBe(bookTabId(10));
+
+    // Closing all tabs reports surviving ephemeralId B for cleanup
+    const afterCloseAll = closeAllBookTabs(afterCloseA);
+    expect(closedEphemeralIds(afterCloseA, afterCloseAll)).toEqual([ephB.ephemeralId]);
   });
 });

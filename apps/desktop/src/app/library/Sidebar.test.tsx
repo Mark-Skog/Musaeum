@@ -60,24 +60,35 @@ const renderSidebar = ({
   );
 
 describe('Sidebar component presentation', () => {
-  it('hides empty taxonomy sections by default and renders + Organize', () => {
+  it('presents unified Categories directly while hiding empty Tags, Collections, and Smart sections', () => {
     setLocale('en');
     const html = renderSidebar({});
-    expect(html).toContain('Folders');
+    expect(html).toContain('Categories');
+    expect(html).toContain('Manage folders…');
+    expect(html).toContain('New category');
+    expect(html).toContain('No categories.');
     expect(html).toContain('+ Organize');
-    expect(html).not.toContain('Categories');
+    expect(html).not.toContain('>Folders<');
     expect(html).not.toContain('Tags');
     expect(html).not.toContain('Collections');
     expect(html).not.toContain('Smart collections');
   });
 
-  it('shows a section automatically once it has at least one item', () => {
+  it('displays watched disk folders and custom SQLite categories together inside unified Categories', () => {
     setLocale('pt-BR');
     const tax = emptyTaxonomy();
     tax.categories.push({ id: 1, parentId: null, name: 'Ficção', depth: 0, works: 2, total: 2 });
-    const html = renderSidebar({ taxonomy: tax });
+    const folders: FolderEntry[] = [
+      { id: 10, parentId: null, rootId: 1, name: 'C:\\Livros', books: 1 },
+      { id: 11, parentId: 10, rootId: 1, name: 'Biologia', books: 3 },
+    ];
+    const html = renderSidebar({ folders, taxonomy: tax });
     expect(html).toContain('Categorias');
+    expect(html).not.toContain('>Pastas<');
+    expect(html).toContain('Biologia');
+    expect(html).toContain('folder-kind-icon');
     expect(html).toContain('Ficção');
+    expect(html).not.toContain('Nenhuma categoria.');
     expect(html).toContain('+ Organizar');
     expect(html).not.toContain('Etiquetas');
     expect(html).not.toContain('Coleções');

@@ -65,6 +65,10 @@ pub(crate) const LIBRARY_MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: include_str!("../../migrations/library/0008_beta.sql"),
     },
+    Migration {
+        version: 9,
+        sql: include_str!("../../migrations/library/0009_bookmarks.sql"),
+    },
 ];
 
 /// The migrations of `cache.db`, in order.

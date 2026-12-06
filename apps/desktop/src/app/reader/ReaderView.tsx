@@ -12,6 +12,7 @@ import {
   Dialog,
   DialogTrigger,
   Heading,
+  Input,
   Label,
   Modal,
   ModalOverlay,
@@ -25,6 +26,7 @@ import {
 
 import type { RegionSelection, Tool } from '../../compositor/annotator';
 import type { ReaderStatus } from '../../compositor/messages';
+import { dehyphenate, dehyphenateQuote } from '../../dehyphenate';
 import { FixedReader } from '../../fixed/fixed-reader';
 import { type SavedReadingState, type StartupOptions } from '../../protocol';
 import { enqueueReaderCloseTask, isAbortError } from '../../reader-session-lock';
@@ -46,7 +48,9 @@ import {
   isWebAddress,
   type Annotation,
   type AnnotationKind,
+  type BookmarkView,
   type BookRow,
+  type EphemeralBookInfo,
   type FixedAnnotationView,
   type FlowAnnotationView,
   type FlowPosition,
@@ -180,6 +184,8 @@ export interface ReaderProbe {
   flow: FlowReader | null;
   /** A fixed-layout document's table of contents, once read. */
   outline: OutlineItem[] | null;
+  /** Bookmarks of the open document (persisted in SQLite or session-scoped for standalone tabs). */
+  bookmarks: BookmarkView[];
   /** The annotations shown, and what is selected. */
   annotations: Entry[];
   selection: ReaderSelection | null;
@@ -365,8 +371,173 @@ function TypographyPanel({
   );
 }
 
+function sortBookmarkViews(list: BookmarkView[]): BookmarkView[] {
+  return [...list].sort((a, b) => {
+    const aPageNull = a.pageIndex === null ? 1 : 0;
+    const bPageNull = b.pageIndex === null ? 1 : 0;
+    if (aPageNull !== bPageNull) {
+      return aPageNull - bPageNull;
+    }
+    if (a.pageIndex !== null && b.pageIndex !== null && a.pageIndex !== b.pageIndex) {
+      return a.pageIndex - b.pageIndex;
+    }
+    const aProgNull = a.progression === null ? 1 : 0;
+    const bProgNull = b.progression === null ? 1 : 0;
+    if (aProgNull !== bProgNull) {
+      return aProgNull - bProgNull;
+    }
+    if (a.progression !== null && b.progression !== null && a.progression !== b.progression) {
+      return a.progression - b.progression;
+    }
+    if (a.createdAt !== b.createdAt) {
+      return a.createdAt - b.createdAt;
+    }
+    return a.id - b.id;
+  });
+}
+
+function bookmarkPlaceOf(bookmark: BookmarkView): string {
+  if (bookmark.pageIndex !== null) {
+    return t('annot.page', { page: bookmark.pageIndex + 1 });
+  }
+  if (bookmark.progression !== null) {
+    return `${Math.round(bookmark.progression * 100)}%`;
+  }
+  return '';
+}
+
+function BookmarksPanel({
+  bookmarks,
+  isCurrentBookmarked,
+  onToggleCurrent,
+  onJump,
+  onRename,
+  onRemove,
+  onClose,
+}: {
+  bookmarks: BookmarkView[];
+  isCurrentBookmarked: boolean;
+  onToggleCurrent(): void;
+  onJump(bookmark: BookmarkView): void;
+  onRename(uuid: string, label: string): Promise<void>;
+  onRemove(uuid: string): Promise<void>;
+  onClose(): void;
+}): React.JSX.Element {
+  const t = useT();
+  const [editingUuid, setEditingUuid] = useState<string | null>(null);
+  const [draftLabel, setDraftLabel] = useState('');
+
+  const commitRename = (uuid: string): void => {
+    const next = draftLabel;
+    setEditingUuid(null);
+    void onRename(uuid, next);
+  };
+
+  return (
+    <aside
+      className="annotation-panel bookmarks-panel"
+      aria-label={t('reader.bookmarks')}
+      onKeyDown={onEscape(onClose)}
+    >
+      <div className="panel-head">
+        <Heading level={2} className="toc-heading">
+          {t('reader.bookmarks')} <span className="count">{bookmarks.length}</span>
+        </Heading>
+        <Button className="button" aria-label={t('reader.bookmarks.close')} onPress={onClose}>
+          ✕
+        </Button>
+      </div>
+      <div className="bookmarks-panel-bar">
+        <Button
+          id="bookmarks-panel-toggle-current"
+          className={isCurrentBookmarked ? 'button active' : 'button primary'}
+          onPress={onToggleCurrent}
+        >
+          {isCurrentBookmarked ? t('reader.bookmark.removeCurrent') : t('reader.bookmark.addCurrent')}
+        </Button>
+      </div>
+      <ScrollFrame className="bookmarks-scroll" target=".bookmarks-list-wrap">
+        <div className="bookmarks-list-wrap">
+          {bookmarks.length === 0 ? (
+            <p className="toc-empty">{t('reader.bookmarks.empty')}</p>
+          ) : (
+            <ol className="bookmarks-list">
+              {bookmarks.map((bm) => {
+                const place = bookmarkPlaceOf(bm);
+                const isEditing = editingUuid === bm.uuid;
+                return (
+                  <li key={bm.uuid} className="bookmark-item">
+                    {isEditing ? (
+                      <form
+                        className="bookmark-edit-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          commitRename(bm.uuid);
+                        }}
+                      >
+                        <Input
+                          className="bookmark-edit-input"
+                          aria-label={t('reader.bookmark.labelField')}
+                          value={draftLabel}
+                          autoFocus
+                          onChange={(event) => setDraftLabel(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Escape') {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              setEditingUuid(null);
+                            }
+                          }}
+                        />
+                        <Button type="submit" className="button primary">
+                          {t('common.save')}
+                        </Button>
+                        <Button type="button" className="button" onPress={() => setEditingUuid(null)}>
+                          {t('common.cancel')}
+                        </Button>
+                      </form>
+                    ) : (
+                      <div className="bookmark-row">
+                        <Button className="bookmark-jump" onPress={() => onJump(bm)}>
+                          <span className="bookmark-label">{bm.label}</span>
+                          {place !== '' ? <span className="bookmark-place">{place}</span> : null}
+                        </Button>
+                        <div className="bookmark-actions">
+                          <Button
+                            className="button bookmark-icon-btn"
+                            aria-label={t('reader.bookmark.rename')}
+                            onPress={() => {
+                              setEditingUuid(bm.uuid);
+                              setDraftLabel(bm.label);
+                            }}
+                          >
+                            ✎
+                          </Button>
+                          <Button
+                            className="button bookmark-icon-btn danger"
+                            aria-label={t('reader.bookmark.remove')}
+                            onPress={() => void onRemove(bm.uuid)}
+                          >
+                            ✕
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </div>
+      </ScrollFrame>
+    </aside>
+  );
+}
+
 export interface ReaderViewProps {
   book: BookRow;
+  /** Present when this tab is an ephemeral standalone file opened outside watched library folders. */
+  ephemeral?: EphemeralBookInfo;
   options: StartupOptions;
   /** Switches focus to the Library (`'home'`) tab while keeping this book's tab open. */
   onBack(): void;
@@ -399,10 +570,15 @@ export interface ReaderViewProps {
   onToggleFullscreen?(): void;
   /** Forwards global tab/app shortcuts captured inside the flowing reader's isolated iframe. */
   onReaderShortcut?(key: Shortcut): void;
+  /** Reveals an ephemeral standalone file in File Explorer via its host-minted handle. */
+  onRevealEphemeral?(ephemeralId: string): void;
+  /** Adds an ephemeral standalone file's parent directory to the user's watched library. */
+  onAddEphemeralFolder?(ephemeralId: string): void;
 }
 
 export function ReaderView({
   book,
+  ephemeral,
   options,
   onBack,
   onCloseTab,
@@ -420,8 +596,12 @@ export function ReaderView({
   isFullscreen = false,
   onToggleFullscreen,
   onReaderShortcut,
+  onRevealEphemeral,
+  onAddEphemeralFolder,
 }: ReaderViewProps): React.JSX.Element {
   const t = useT();
+  const ephemeralId = ephemeral?.ephemeralId;
+  const isEphemeral = ephemeralId !== undefined;
   const { openContextMenu } = useContextMenu();
   const prefsView = usePreferences();
   const globalTurnStyle: PageTurnStyle = prefsView?.preferences.pageTurnStyle ?? 'curl';
@@ -555,9 +735,14 @@ export function ReaderView({
   const openReaderContextMenuRef = useRef<(x: number, y: number, hasFlowSelection?: boolean) => void>(() => {});
   const [activeMark, setActiveMark] = useState<{ uuid: string; rect: ScreenRect } | null>(null);
   const [editing, setEditing] = useState<Entry | null>(null);
-  const [panelOpen, setPanelOpen] = useState<boolean>(() => snapshot?.annotationsOpen ?? false);
+  const [bookmarks, setBookmarks] = useState<BookmarkView[]>([]);
+  const [bookmarksOpen, setBookmarksOpen] = useState<boolean>(() => snapshot?.bookmarksOpen ?? false);
+  const [panelOpen, setPanelOpen] = useState<boolean>(
+    () => !isEphemeral && !snapshot?.bookmarksOpen && (snapshot?.annotationsOpen ?? false),
+  );
   // A side panel that closes with the focus in it gives the focus back to its button.
   useFocusReturn(tocOpen, () => document.getElementById('toc-toggle')?.focus());
+  useFocusReturn(bookmarksOpen, () => document.getElementById('bookmarks-toggle')?.focus());
   useFocusReturn(panelOpen, () => document.getElementById('annotations-toggle')?.focus());
   const [undo, setUndo] = useState<Entry | null>(null);
   const lastColor = useRef('yellow');
@@ -590,8 +775,8 @@ export function ReaderView({
     annotFilterRef.current = next;
   }, []);
 
-  const liveUiRef = useRef({ tocOpen, panelOpen, tool, snap });
-  liveUiRef.current = { tocOpen, panelOpen, tool, snap };
+  const liveUiRef = useRef({ tocOpen, bookmarksOpen, panelOpen, tool, snap });
+  liveUiRef.current = { tocOpen, bookmarksOpen, panelOpen, tool, snap };
   const lastFixedReadingRef = useRef<SavedReadingState | null>(fixedStateFromSnapshot(snapshot));
   const lastPageCountRef = useRef<number | undefined>(
     snapshot?.layout === 'fixed' ? snapshot.pageCount : undefined,
@@ -674,6 +859,7 @@ export function ReaderView({
     const filter = annotFilterRef.current;
     const panelFields = {
       tocOpen: ui.tocOpen,
+      bookmarksOpen: ui.bookmarksOpen,
       annotationsOpen: ui.panelOpen,
       annotationSearch: filter.query,
       annotationFilterColors: [...filter.colors],
@@ -696,6 +882,7 @@ export function ReaderView({
       }
       const anyPanelChanged =
         ui.tocOpen ||
+        ui.bookmarksOpen ||
         ui.panelOpen ||
         turn.tabTurnOverride !== null ||
         filter.query !== '' ||
@@ -795,7 +982,7 @@ export function ReaderView({
 
   const [pdfBusy, setPdfBusy] = useState<PdfAction | null>(null);
   const [pdfReport, setPdfReport] = useState<{ text: string; failed: boolean } | null>(null);
-  const isPdf = kind === 'fixed' && book.format.toLowerCase() === 'pdf';
+  const isPdf = !isEphemeral && kind === 'fixed' && book.format.toLowerCase() === 'pdf';
 
   /** One of a PDF's actions: the dialog asks where, unless a test gave the path. */
   const pdfAction = useCallback(
@@ -883,6 +1070,7 @@ export function ReaderView({
         fixed: fixed.current,
         flow: flow.current,
         outline,
+        bookmarks,
         annotations: entries,
         selection,
         pdf: isPdf ? pdfAction : null,
@@ -891,7 +1079,7 @@ export function ReaderView({
         exchangeReport: exchange.report,
       };
     }
-  }, [probe, kind, book.documentId, ready, error, outline, entries, selection, isPdf, pdfAction, pdfReport, exchange.run, exchange.report]);
+  }, [probe, kind, book.documentId, ready, error, outline, bookmarks, entries, selection, isPdf, pdfAction, pdfReport, exchange.run, exchange.report]);
   useEffect(updateProbe, [updateProbe]);
 
   // The typography chosen before, for every flowing book (unless already restored from the tab snapshot).
@@ -984,8 +1172,9 @@ export function ReaderView({
       FixedReader.open({
         options,
         canvas,
-        document: book.path,
-        documentId: book.documentId,
+        document: isEphemeral ? '' : book.path,
+        documentId: isEphemeral ? null : book.documentId,
+        ephemeralId: ephemeralId ?? null,
         ...(initialFixed !== null ? { initialState: initialFixed } : {}),
         pageTurnStyle: openTurn.effectiveStyle,
         animationPreference: openTurn.animationPreference,
@@ -1085,18 +1274,30 @@ export function ReaderView({
             if (!wantedSnap) {
               reader.setSnap(wantedSnap);
             }
+            if (!isEphemeral) {
+              api
+                .fixedAnnotations(session.id)
+                .then((views) => {
+                  if (!cancelled) {
+                    store.load(views.map(fixedEntry));
+                  }
+                })
+                .catch((reason: unknown) => {
+                  if (!cancelled) {
+                    setNotice(t('reader.annotationsUnread', { reason: String(reason) }));
+                  }
+                });
+            }
             api
-              .fixedAnnotations(session.id)
-              .then((views) => {
-                if (!cancelled) {
-                  store.load(views.map(fixedEntry));
+              .bookmarksList(
+                ephemeralId !== undefined ? { ephemeralId } : { documentId: book.documentId },
+              )
+              .then((items) => {
+                if (!cancelled && Array.isArray(items)) {
+                  setBookmarks(sortBookmarkViews(items));
                 }
               })
-              .catch((reason: unknown) => {
-                if (!cancelled) {
-                  setNotice(t('reader.annotationsUnread', { reason: String(reason) }));
-                }
-              });
+              .catch(() => {});
             invoke<OutlineItem[]>('document_outline', { session: session.id })
               .then((items) => {
                 if (!cancelled) {
@@ -1147,7 +1348,7 @@ export function ReaderView({
 
     FlowReader.open(
       container,
-      book.documentId,
+      ephemeralId !== undefined ? { ephemeralId } : book.documentId,
       {
         mode: 'paginated',
         animated: openTurn.animationPreference,
@@ -1242,18 +1443,30 @@ export function ReaderView({
         setToc(reader.info.toc);
         setReady(true);
         reader.focus();
+        if (!isEphemeral) {
+          api
+            .flowAnnotations(book.documentId)
+            .then((views) => {
+              if (!cancelled) {
+                store.load(views.map(flowEntry));
+              }
+            })
+            .catch((reason: unknown) => {
+              if (!cancelled) {
+                setNotice(t('reader.annotationsUnread', { reason: String(reason) }));
+              }
+            });
+        }
         api
-          .flowAnnotations(book.documentId)
-          .then((views) => {
-            if (!cancelled) {
-              store.load(views.map(flowEntry));
+          .bookmarksList(
+            ephemeralId !== undefined ? { ephemeralId } : { documentId: book.documentId },
+          )
+          .then((items) => {
+            if (!cancelled && Array.isArray(items)) {
+              setBookmarks(sortBookmarkViews(items));
             }
           })
-          .catch((reason: unknown) => {
-            if (!cancelled) {
-              setNotice(t('reader.annotationsUnread', { reason: String(reason) }));
-            }
-          });
+          .catch(() => {});
       })
       .catch((reason: unknown) => {
         if (!cancelled && !isAbortError(reason)) {
@@ -1276,7 +1489,7 @@ export function ReaderView({
     };
     // The style only matters for opening: later changes go to the open reader.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [book.documentId, book.path, kind, options, style === null]);
+  }, [book.documentId, book.path, ephemeralId, kind, options, style === null]);
 
   useEffect(updateProbe, [ready, error, updateProbe]);
 
@@ -1351,7 +1564,7 @@ export function ReaderView({
   const annotate = useCallback(
     async (chosen: ReaderSelection, kind: AnnotationKind, color: string, note = ''): Promise<Entry | null> => {
       lastColor.current = color;
-      const quote = chosen.text.replace(/\s+/g, ' ').trim();
+      const quote = dehyphenateQuote(chosen.text);
       const mark = { kind, color, note };
       if (chosen.kind === 'region') {
         const session = fixed.current?.session;
@@ -1386,7 +1599,7 @@ export function ReaderView({
   );
 
   const copyText = useCallback((text: string) => {
-    void navigator.clipboard.writeText(text).catch(() => setNotice(t('reader.copyFailed')));
+    void navigator.clipboard.writeText(dehyphenate(text)).catch(() => setNotice(t('reader.copyFailed')));
   }, []);
 
   /** Copies a selection: its characters, or what the text layer or the OCR has under a region. */
@@ -1524,12 +1737,17 @@ export function ReaderView({
         case 'escape':
           if (tocOpen) {
             setTocOpen(false);
+          } else if (bookmarksOpen) {
+            setBookmarksOpen(false);
           } else if (isFullscreen) {
             onToggleFullscreen?.();
           }
           return;
         case 'contents':
           setTocOpen((open) => !open);
+          return;
+        case 'toggle-bookmark':
+          toggleBookmarkRef.current();
           return;
         case 'fullscreen':
           onToggleFullscreen?.();
@@ -1539,9 +1757,10 @@ export function ReaderView({
           return;
       }
     },
-    [mode, animated, tocOpen, isFullscreen, onToggleFullscreen, changeMode, changeAnimation],
+    [mode, animated, tocOpen, bookmarksOpen, isFullscreen, onToggleFullscreen, changeMode, changeAnimation],
   );
   onShortcut.current = shortcut;
+  const toggleBookmarkRef = useRef<() => void>(() => {});
 
   const openReaderContextMenu = useCallback(
     (x: number, y: number, hasFlowSelection?: boolean) => {
@@ -1563,51 +1782,60 @@ export function ReaderView({
           y,
           label: t('reader.menu.label'),
           restoreFocusTo: surface.current,
-          items: [
-            {
-              id: 'reader-copy',
-              label: t('common.edit.copy'),
-              shortcut: 'Ctrl+C',
-              onSelect: () => copySelection(currentSel),
-            },
-            {
-              kind: 'submenu',
-              id: 'reader-highlight',
-              label: t('annot.kind.highlight'),
-              items: highlightColors.map((swatch) => ({
-                id: `hl-${swatch.id}`,
-                label: t(swatch.key),
-                swatchColor: swatch.hex,
-                onSelect: () => {
-                  selectionRef.current = null;
-                  setSelection(null);
-                  void annotate(currentSel, 'highlight', swatch.id);
+          items: isEphemeral
+            ? [
+                {
+                  id: 'reader-copy',
+                  label: t('common.edit.copy'),
+                  shortcut: 'Ctrl+C',
+                  onSelect: () => copySelection(currentSel),
                 },
-              })),
-            },
-            {
-              id: 'reader-underline',
-              label: t('annot.bar.underline'),
-              onSelect: () => {
-                selectionRef.current = null;
-                setSelection(null);
-                void annotate(currentSel, 'underline', lastColor.current);
-              },
-            },
-            {
-              id: 'reader-note',
-              label: t('reader.menu.addNote'),
-              onSelect: () => {
-                selectionRef.current = null;
-                setSelection(null);
-                void annotate(currentSel, 'note', lastColor.current).then((written) => {
-                  if (written !== null) {
-                    setEditing(written);
-                  }
-                });
-              },
-            },
-          ],
+              ]
+            : [
+                {
+                  id: 'reader-copy',
+                  label: t('common.edit.copy'),
+                  shortcut: 'Ctrl+C',
+                  onSelect: () => copySelection(currentSel),
+                },
+                {
+                  kind: 'submenu',
+                  id: 'reader-highlight',
+                  label: t('annot.kind.highlight'),
+                  items: highlightColors.map((swatch) => ({
+                    id: `hl-${swatch.id}`,
+                    label: t(swatch.key),
+                    swatchColor: swatch.hex,
+                    onSelect: () => {
+                      selectionRef.current = null;
+                      setSelection(null);
+                      void annotate(currentSel, 'highlight', swatch.id);
+                    },
+                  })),
+                },
+                {
+                  id: 'reader-underline',
+                  label: t('annot.bar.underline'),
+                  onSelect: () => {
+                    selectionRef.current = null;
+                    setSelection(null);
+                    void annotate(currentSel, 'underline', lastColor.current);
+                  },
+                },
+                {
+                  id: 'reader-note',
+                  label: t('reader.menu.addNote'),
+                  onSelect: () => {
+                    selectionRef.current = null;
+                    setSelection(null);
+                    void annotate(currentSel, 'note', lastColor.current).then((written) => {
+                      if (written !== null) {
+                        setEditing(written);
+                      }
+                    });
+                  },
+                },
+              ],
         });
         return;
       }
@@ -1645,14 +1873,41 @@ export function ReaderView({
             onSelect: () => setTocOpen((open) => !open),
           },
           {
-            id: 'reader-annotations',
+            id: 'reader-bookmarks',
             label:
-              entries.length > 0
-                ? t('reader.annotations.count', { count: entries.length })
-                : t('reader.annotations'),
-            checked: panelOpen,
-            onSelect: () => setPanelOpen((open) => !open),
+              bookmarks.length > 0
+                ? t('reader.bookmarks.count', { count: bookmarks.length })
+                : t('reader.bookmarks'),
+            checked: bookmarksOpen,
+            onSelect: () =>
+              setBookmarksOpen((open) => {
+                const next = !open;
+                if (next) {
+                  setPanelOpen(false);
+                }
+                return next;
+              }),
           },
+          ...(!isEphemeral
+            ? [
+                {
+                  id: 'reader-annotations',
+                  label:
+                    entries.length > 0
+                      ? t('reader.annotations.count', { count: entries.length })
+                      : t('reader.annotations'),
+                  checked: panelOpen,
+                  onSelect: () =>
+                    setPanelOpen((open) => {
+                      const next = !open;
+                      if (next) {
+                        setBookmarksOpen(false);
+                      }
+                      return next;
+                    }),
+                },
+              ]
+            : []),
           ...(kind === 'fixed'
             ? [
                 { kind: 'separator' as const, id: 'reader-sep-fit' },
@@ -1677,37 +1932,67 @@ export function ReaderView({
             shortcut: 'F11',
             onSelect: () => onToggleFullscreen?.(),
           },
-          {
-            id: 'reader-book-details',
-            label: t('common.tabs.bookDetails'),
-            shortcut: 'Alt+Enter',
-            onSelect: () => {
-              fixed.current?.stopTurnHold();
-              onOpenBookDetails?.(book, surface.current);
-            },
-          },
-          {
-            id: 'reader-reveal',
-            label: t('common.file.reveal'),
-            onSelect: () => {
-              void api
-                .revealBookInExplorer(book.documentId)
-                .catch((reason: unknown) => setNotice(String(reason)));
-            },
-          },
+          ...(ephemeralId !== undefined
+            ? [
+                ...(ephemeral?.hasParentFolder && onAddEphemeralFolder !== undefined
+                  ? [
+                      {
+                        id: 'reader-add-ephemeral-folder',
+                        label: t('reader.ephemeral.addFolder'),
+                        onSelect: () => onAddEphemeralFolder(ephemeralId),
+                      },
+                    ]
+                  : []),
+                ...(onRevealEphemeral !== undefined
+                  ? [
+                      {
+                        id: 'reader-reveal',
+                        label: t('common.file.reveal'),
+                        onSelect: () => onRevealEphemeral(ephemeralId),
+                      },
+                    ]
+                  : []),
+              ]
+            : [
+                {
+                  id: 'reader-book-details',
+                  label: t('common.tabs.bookDetails'),
+                  shortcut: 'Alt+Enter',
+                  onSelect: () => {
+                    fixed.current?.stopTurnHold();
+                    onOpenBookDetails?.(book, surface.current);
+                  },
+                },
+                {
+                  id: 'reader-reveal',
+                  label: t('common.file.reveal'),
+                  onSelect: () => {
+                    void api
+                      .revealBookInExplorer(book.documentId)
+                      .catch((reason: unknown) => setNotice(String(reason)));
+                  },
+                },
+              ]),
         ],
       });
     },
     [
       annotate,
       book,
+      bookmarks.length,
+      bookmarksOpen,
       changeMode,
       copySelection,
       entries.length,
+      ephemeral?.hasParentFolder,
+      ephemeralId,
+      isEphemeral,
       isFullscreen,
       kind,
       mode,
+      onAddEphemeralFolder,
       onOpenBookDetails,
+      onRevealEphemeral,
       onToggleFullscreen,
       openContextMenu,
       panelOpen,
@@ -1719,10 +2004,10 @@ export function ReaderView({
   openReaderContextMenuRef.current = openReaderContextMenu;
 
   useEffect(() => {
-    if (tocOpen || panelOpen || editing !== null || link !== null || activeMark !== null) {
+    if (tocOpen || bookmarksOpen || panelOpen || editing !== null || link !== null || activeMark !== null) {
       fixed.current?.send({ type: 'turn-hold-stop' });
     }
-  }, [tocOpen, panelOpen, editing, link, activeMark]);
+  }, [tocOpen, bookmarksOpen, panelOpen, editing, link, activeMark]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -1739,6 +2024,7 @@ export function ReaderView({
         return;
       }
       if (
+        !isEphemeral &&
         event.altKey &&
         !event.ctrlKey &&
         !event.metaKey &&
@@ -1751,7 +2037,18 @@ export function ReaderView({
         onOpenBookDetails?.(book, surface.current);
         return;
       }
-      if (event.ctrlKey && (event.key === 'c' || event.key === 'C') && (selection?.kind === 'fixed' || selection?.kind === 'region')) {
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (event.key === 'd' || event.key === 'D') &&
+        document.querySelector('.modal-overlay') === null
+      ) {
+        event.preventDefault();
+        toggleBookmarkRef.current();
+        return;
+      }
+      if (event.ctrlKey && (event.key === 'c' || event.key === 'C') && selection !== null) {
         event.preventDefault();
         copySelection(selection);
         return;
@@ -1791,7 +2088,7 @@ export function ReaderView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [kind, shortcut, back, book, onOpenBookDetails, selection, activeMark, clearSelection, copySelection]);
+  }, [kind, isEphemeral, shortcut, back, book, onOpenBookDetails, selection, activeMark, clearSelection, copySelection]);
 
   const sectionOf = useMemo(() => {
     const info = flow.current?.info;
@@ -1810,6 +2107,111 @@ export function ReaderView({
         )
       : null;
   const progress = kind === 'flow' ? (saved?.progress ?? relocation?.progress ?? null) : null;
+
+  const isCurrentBookmarked = useMemo(() => {
+    if (kind === 'fixed') {
+      return status !== null && bookmarks.some((b) => b.pageIndex === status.page);
+    }
+    const cfi = relocation?.cfi ?? null;
+    return cfi !== null && bookmarks.some((b) => b.readerCfi === cfi);
+  }, [kind, status, relocation, bookmarks]);
+
+  const toggleCurrentBookmark = useCallback(() => {
+    const owner = ephemeralId !== undefined ? { ephemeralId } : { documentId: book.documentId };
+    if (kind === 'fixed') {
+      if (status === null) {
+        return;
+      }
+      const label = outlineEntry?.label ?? '';
+      void api
+        .bookmarkToggle({
+          ...owner,
+          target: { kind: 'page', pageIndex: status.page, progression: status.progress },
+          label,
+        })
+        .then((outcome) => {
+          if (outcome.action === 'added') {
+            setBookmarks((prev) =>
+              sortBookmarkViews([...prev.filter((b) => b.uuid !== outcome.bookmark.uuid), outcome.bookmark]),
+            );
+          } else {
+            setBookmarks((prev) => prev.filter((b) => b.uuid !== outcome.uuid));
+          }
+        })
+        .catch((reason: unknown) => setNotice(String(reason)));
+      return;
+    }
+    const cfi = flow.current?.relocation?.cfi ?? relocation?.cfi ?? null;
+    if (cfi === null) {
+      return;
+    }
+    void api
+      .bookmarkToggle({
+        ...owner,
+        target: { kind: 'flow', readerCfi: cfi },
+        label: entry?.label ?? '',
+      })
+      .then((outcome) => {
+        if (outcome.action === 'added') {
+          setBookmarks((prev) =>
+            sortBookmarkViews([...prev.filter((b) => b.uuid !== outcome.bookmark.uuid), outcome.bookmark]),
+          );
+        } else {
+          setBookmarks((prev) => prev.filter((b) => b.uuid !== outcome.uuid));
+        }
+      })
+      .catch((reason: unknown) => setNotice(String(reason)));
+  }, [ephemeralId, book.documentId, kind, status, outlineEntry, relocation, entry]);
+  toggleBookmarkRef.current = toggleCurrentBookmark;
+
+  const jumpToBookmark = useCallback((bm: BookmarkView) => {
+    if (bm.pageIndex !== null) {
+      fixed.current?.send({ type: 'go-to-page', page: bm.pageIndex });
+      return;
+    }
+    if (bm.readerCfi !== null) {
+      flow.current?.goTo({ cfi: bm.readerCfi });
+      flow.current?.focus();
+      return;
+    }
+    if (bm.locatorJson !== null) {
+      try {
+        const parsed = JSON.parse(bm.locatorJson) as { href?: unknown };
+        if (typeof parsed.href === 'string' && parsed.href !== '') {
+          flow.current?.goTo({ href: parsed.href });
+          flow.current?.focus();
+        }
+      } catch {
+        // Ignore malformed fallback.
+      }
+    }
+  }, []);
+
+  const handleRenameBookmark = useCallback(
+    async (uuid: string, label: string) => {
+      try {
+        const updated = await api.bookmarkUpdateLabel(uuid, label, ephemeralId);
+        setBookmarks((prev) =>
+          sortBookmarkViews(prev.map((b) => (b.uuid === uuid ? updated : b))),
+        );
+      } catch (reason: unknown) {
+        setNotice(String(reason));
+      }
+    },
+    [ephemeralId],
+  );
+
+  const handleRemoveBookmark = useCallback(
+    async (uuid: string) => {
+      try {
+        await api.bookmarkRemove(uuid, ephemeralId);
+        setBookmarks((prev) => prev.filter((b) => b.uuid !== uuid));
+      } catch (reason: unknown) {
+        setNotice(String(reason));
+      }
+    },
+    [ephemeralId],
+  );
 
   const position =
     kind === 'fixed'
@@ -1944,13 +2346,60 @@ export function ReaderView({
           </>
         ) : null}
         <Button
-          id="annotations-toggle"
-          className="button"
-          aria-expanded={panelOpen}
-          onPress={() => setPanelOpen((open) => !open)}
+          id="bookmark-toggle"
+          className={isCurrentBookmarked ? 'button bookmark-ribbon active' : 'button bookmark-ribbon'}
+          aria-label={isCurrentBookmarked ? t('reader.bookmark.removeCurrent') : t('reader.bookmark.addCurrent')}
+          aria-pressed={isCurrentBookmarked}
+          aria-keyshortcuts="Control+D"
+          isDisabled={!ready}
+          onPress={toggleCurrentBookmark}
         >
-          {entries.length > 0 ? t('reader.annotations.count', { count: entries.length }) : t('reader.annotations')}
+          <svg
+            className="icon"
+            viewBox="0 0 16 16"
+            width={14}
+            height={14}
+            fill={isCurrentBookmarked ? 'currentColor' : 'none'}
+            stroke="currentColor"
+            aria-hidden="true"
+          >
+            <path d="M4 2.5h8a.5.5 0 0 1 .5.5v10.5L8 10.5l-4.5 3V3a.5.5 0 0 1 .5-.5Z" />
+          </svg>
         </Button>
+        <Button
+          id="bookmarks-toggle"
+          className="button"
+          aria-expanded={bookmarksOpen}
+          onPress={() =>
+            setBookmarksOpen((open) => {
+              const next = !open;
+              if (next) {
+                setPanelOpen(false);
+              }
+              return next;
+            })
+          }
+        >
+          {bookmarks.length > 0 ? t('reader.bookmarks.count', { count: bookmarks.length }) : t('reader.bookmarks')}
+        </Button>
+        {!isEphemeral ? (
+          <Button
+            id="annotations-toggle"
+            className="button"
+            aria-expanded={panelOpen}
+            onPress={() =>
+              setPanelOpen((open) => {
+                const next = !open;
+                if (next) {
+                  setBookmarksOpen(false);
+                }
+                return next;
+              })
+            }
+          >
+            {entries.length > 0 ? t('reader.annotations.count', { count: entries.length }) : t('reader.annotations')}
+          </Button>
+        ) : null}
         <Button
           id="open-preferences"
           className="button"
@@ -1973,6 +2422,32 @@ export function ReaderView({
           </Button>
         </div>
       </header>
+      {isEphemeral && ephemeralId !== undefined ? (
+        <div className="ephemeral-bar" role="region" aria-label={t('common.tabs.ephemeralBadge')}>
+          <span className="ephemeral-bar-badge">{t('common.tabs.ephemeralBadge')}</span>
+          <span className="ephemeral-bar-text">{t('reader.ephemeral.banner')}</span>
+          <span className="ephemeral-bar-actions">
+            {ephemeral?.hasParentFolder && onAddEphemeralFolder !== undefined ? (
+              <Button
+                id="ephemeral-add-folder"
+                className="button primary"
+                onPress={() => onAddEphemeralFolder(ephemeralId)}
+              >
+                {t('reader.ephemeral.addFolder')}
+              </Button>
+            ) : null}
+            {onRevealEphemeral !== undefined ? (
+              <Button
+                id="ephemeral-reveal-file"
+                className="button"
+                onPress={() => onRevealEphemeral(ephemeralId)}
+              >
+                {t('common.file.reveal')}
+              </Button>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
       <div className="reader-body">
         {tocOpen ? (
           <ScrollFrame className="toc-wrap" target=".toc-panel">
@@ -2044,7 +2519,18 @@ export function ReaderView({
                 openReaderContextMenu(event.clientX, event.clientY);
               }}
             />
-        {panelOpen ? (
+        {bookmarksOpen ? (
+          <BookmarksPanel
+            bookmarks={bookmarks}
+            isCurrentBookmarked={isCurrentBookmarked}
+            onToggleCurrent={toggleCurrentBookmark}
+            onJump={jumpToBookmark}
+            onRename={handleRenameBookmark}
+            onRemove={handleRemoveBookmark}
+            onClose={() => setBookmarksOpen(false)}
+          />
+        ) : null}
+        {!isEphemeral && panelOpen ? (
           <Inspector
             documentId={book.documentId}
             entries={entries}
@@ -2157,6 +2643,7 @@ export function ReaderView({
         <SelectionToolbar
           rect={selection.rect}
           current={null}
+          copyOnly={isEphemeral}
           onColor={(color) => {
             const chosen = selection;
             setSelection(null);

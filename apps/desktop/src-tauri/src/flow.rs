@@ -15,10 +15,10 @@ use std::time::Instant;
 use musaeum_flow::NORMALIZER_VERSION;
 use musaeum_flow::cfi;
 use musaeum_flow::locator::{self, Found, Locator, LogicalDocument};
-use musaeum_flow::package::{Manifest, NavPoint};
+use musaeum_flow::package::{MANIFEST_PATH, Manifest, NavPoint};
 use musaeum_flow::xml;
 use musaeum_i18n::tr;
-use musaeum_ingest::protocol::Format;
+use musaeum_ingest::protocol::{Format, is_safe_path};
 use musaeum_library::{
     FlowReadingState, Hash, IngestClient, IngestConfig, Library, NormalizeOutcome, ReadingMode,
 };
@@ -217,6 +217,71 @@ pub fn normalized(
     Ok((dir, normalized.manifest, false))
 }
 
+/// Normalizes a standalone ephemeral flowing book into the host's ephemeral cache folder without
+/// touching watched folders or requiring an open `library.db`.
+fn normalized_ephemeral(
+    ephemeral: &crate::ephemeral::EphemeralRegistry,
+    client: &Mutex<Option<IngestClient>>,
+    snapshot: &crate::ephemeral::EphemeralSnapshot,
+    format: Format,
+) -> Result<(PathBuf, Manifest, bool), String> {
+    if let Some(existing_dir) = &snapshot.flow_cache_dir
+        && let Ok(bytes) = std::fs::read(existing_dir.join(MANIFEST_PATH))
+        && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+        && manifest.normalizer == NORMALIZER_VERSION
+    {
+        return Ok((existing_dir.clone(), manifest, true));
+    }
+    let target_dir = ephemeral.cache_dir_for(&snapshot.ephemeral_id)?;
+    let file = File::open(&snapshot.path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            tr!(BookFileGone)
+        } else {
+            tr!(BookNotRead, error = error)
+        }
+    })?;
+    let outcome = client
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(|| IngestClient::new(IngestConfig::for_normalizing()))
+        .normalize(&file, format);
+    let normalized = match outcome {
+        NormalizeOutcome::Normalized(normalized) => normalized,
+        NormalizeOutcome::Nothing(reason) | NormalizeOutcome::Unavailable(reason) => {
+            return Err(tr!(BookNotPrepared, reason = reason));
+        }
+    };
+    let _ = std::fs::remove_dir_all(&target_dir);
+    for (rel_path, data) in &normalized.files {
+        if !is_safe_path(rel_path) {
+            let _ = std::fs::remove_dir_all(&target_dir);
+            return Err(format!("unsafe package path {rel_path:?}"));
+        }
+        let dest = target_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&dest, data).map_err(|error| error.to_string())?;
+    }
+    let creators = (!normalized.manifest.metadata.creators.is_empty()).then(|| {
+        normalized
+            .manifest
+            .metadata
+            .creators
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    });
+    ephemeral.set_flow_normalized(
+        &snapshot.ephemeral_id,
+        target_dir.clone(),
+        normalized.manifest.metadata.title(),
+        creators,
+    );
+    Ok((target_dir, normalized.manifest, false))
+}
+
 /// One part of the reading order, as the reader lays it out.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,7 +337,12 @@ pub struct FlowInfo {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenFlowArgs {
-    document: i64,
+    #[serde(default)]
+    document: Option<i64>,
+    #[serde(default)]
+    ephemeral_id: Option<String>,
+    #[serde(default)]
+    path: Option<serde_json::Value>,
 }
 
 fn found_name(found: Found) -> &'static str {
@@ -284,7 +354,7 @@ fn found_name(found: Found) -> &'static str {
     }
 }
 
-/// Opens a flowing book of the library in the reader.
+/// Opens a flowing book of the library (or an ephemeral standalone flowing book) in the reader.
 #[tauri::command(async)]
 pub fn open_flow(
     window: WebviewWindow,
@@ -294,6 +364,35 @@ pub fn open_flow(
     host_origin: String,
     args: OpenFlowArgs,
 ) -> Result<FlowInfo, String> {
+    if args.path.is_some() {
+        return Err("open_flow takes no path from the page".to_owned());
+    }
+    enum FlowTarget {
+        Library(i64),
+        Ephemeral(crate::ephemeral::EphemeralSnapshot),
+    }
+    let target = match (args.document, args.ephemeral_id.as_deref()) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err("specify either document or ephemeralId".to_owned());
+        }
+        (Some(doc_id), None) => {
+            if doc_id <= 0 {
+                return Err(tr!(NoDocument, id = doc_id));
+            }
+            FlowTarget::Library(doc_id)
+        }
+        (None, Some(eph_id)) => {
+            let entry = state
+                .ephemeral
+                .get(eph_id)
+                .ok_or_else(|| tr!(NoEphemeralBook))?;
+            if !entry.path.is_file() {
+                return Err(tr!(BookFileGone));
+            }
+            FlowTarget::Ephemeral(entry)
+        }
+    };
+
     let started = Instant::now();
     state.stop_fixed_for_flow(&window, &cache);
     // A book opens with only the reader's own book shown; ticket guards against stale concurrent opens.
@@ -309,61 +408,87 @@ pub fn open_flow(
     };
 
     let result = (|| -> Result<FlowInfo, String> {
-        let library = state.shelf.library().ok_or("there is no library open")?;
-        let file = library
-            .book_file(args.document)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| tr!(BookFileGone))?;
-        if std::fs::metadata(&file.path).is_err() {
-            return Err(tr!(BookFileGone));
-        }
-        let format = Format::from_extension(&file.format)
-            .filter(|format| format.flow().is_some())
-            .ok_or_else(|| format!("{} is not a flowing format", file.format))?;
-        let hash = match file.blake3 {
-            Some(hash) => hash,
-            None => hash_of(&file.path)?,
-        };
-        let (dir, manifest, cached) = {
-            let outcome = normalized(&library, &state.flow_client, &file.path, format, &hash);
-            // Release any spawned ingest worker once normalization finishes so 0 idle worker
-            // processes accumulate across open book tabs.
-            state.release_flow_client();
-            outcome?
-        };
-
-        let saved_state = library
-            .flow_reading_state(args.document)
-            .map_err(|error| error.to_string())?;
-        let flow = Arc::new(FlowBook {
-            document_id: args.document,
-            revision_id: Some(file.revision_id),
-            dir,
-            manifest,
-            documents: Mutex::new(Vec::new()),
-        });
-        let saved = match saved_state {
-            Some(state) => {
-                let flow = Arc::clone(&flow);
-                on_large_stack(move || {
-                    let locator: Locator =
-                        serde_json::from_str(&state.locator).map_err(|error| error.to_string())?;
-                    let (reader_cfi, found) = flow.resolve(&locator)?;
-                    Ok(Some(SavedFlow {
-                        reader_cfi,
-                        found: found_name(found),
-                        locator: serde_json::to_value(&locator)
-                            .map_err(|error| error.to_string())?,
-                        mode: state.mode,
-                        page_turn_animation: state.page_turn_animation,
-                    }))
-                })
-                .unwrap_or_else(|error| {
-                    eprintln!("the saved position could not be found again: {error}");
-                    None
-                })
+        let (flow, fallback_title, saved, cached) = match target {
+            FlowTarget::Library(document_id) => {
+                let library = state.shelf.library().ok_or("there is no library open")?;
+                let file = library
+                    .book_file(document_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| tr!(BookFileGone))?;
+                if std::fs::metadata(&file.path).is_err() {
+                    return Err(tr!(BookFileGone));
+                }
+                let format = Format::from_extension(&file.format)
+                    .filter(|format| format.flow().is_some())
+                    .ok_or_else(|| format!("{} is not a flowing format", file.format))?;
+                let hash = match file.blake3 {
+                    Some(hash) => hash,
+                    None => hash_of(&file.path)?,
+                };
+                let (dir, manifest, cached) = {
+                    let outcome =
+                        normalized(&library, &state.flow_client, &file.path, format, &hash);
+                    state.release_flow_client();
+                    outcome?
+                };
+                let saved_state = library
+                    .flow_reading_state(document_id)
+                    .map_err(|error| error.to_string())?;
+                let flow = Arc::new(FlowBook {
+                    document_id,
+                    revision_id: Some(file.revision_id),
+                    dir,
+                    manifest,
+                    documents: Mutex::new(Vec::new()),
+                });
+                let saved = match saved_state {
+                    Some(state) => {
+                        let flow = Arc::clone(&flow);
+                        on_large_stack(move || {
+                            let locator: Locator = serde_json::from_str(&state.locator)
+                                .map_err(|error| error.to_string())?;
+                            let (reader_cfi, found) = flow.resolve(&locator)?;
+                            Ok(Some(SavedFlow {
+                                reader_cfi,
+                                found: found_name(found),
+                                locator: serde_json::to_value(&locator)
+                                    .map_err(|error| error.to_string())?,
+                                mode: state.mode,
+                                page_turn_animation: state.page_turn_animation,
+                            }))
+                        })
+                        .unwrap_or_else(|error| {
+                            eprintln!("the saved position could not be found again: {error}");
+                            None
+                        })
+                    }
+                    None => None,
+                };
+                (flow, file.title, saved, cached)
             }
-            None => None,
+            FlowTarget::Ephemeral(snapshot) => {
+                let format = Format::from_extension(&snapshot.format)
+                    .filter(|format| format.flow().is_some())
+                    .ok_or_else(|| format!("{} is not a flowing format", snapshot.format))?;
+                let (dir, manifest, cached) = {
+                    let outcome = normalized_ephemeral(
+                        &state.ephemeral,
+                        &state.flow_client,
+                        &snapshot,
+                        format,
+                    );
+                    state.release_flow_client();
+                    outcome?
+                };
+                let flow = Arc::new(FlowBook {
+                    document_id: snapshot.synthetic_doc_id,
+                    revision_id: None,
+                    dir,
+                    manifest,
+                    documents: Mutex::new(Vec::new()),
+                });
+                (flow, snapshot.title, None, cached)
+            }
         };
 
         let manifest = &flow.manifest;
@@ -388,10 +513,10 @@ pub fn open_flow(
         let info = FlowInfo {
             origin: String::new(),
             reader_url: String::new(),
-            document_id: args.document,
+            document_id: flow.document_id,
             title: metadata
                 .title()
-                .map_or_else(|| file.title.clone(), str::to_owned),
+                .map_or_else(|| fallback_title.clone(), str::to_owned),
             creators: metadata
                 .creators
                 .iter()
@@ -464,7 +589,10 @@ pub fn save_flow_position(
     };
     let progress = located.locations.total_progression.clamp(0.0, 1.0);
     let json = serde_json::to_string(&located).map_err(|error| error.to_string())?;
-    let saved = match state.shelf.library() {
+    let saved = match (document > 0 && flow.revision_id.is_some())
+        .then(|| state.shelf.library())
+        .flatten()
+    {
         Some(library) => library
             .save_flow_reading_state(
                 document,

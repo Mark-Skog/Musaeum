@@ -59,7 +59,7 @@ function FolderItems({
   return (
     <>
       {nodes.map((node) => (
-        <TreeItem key={node.entry.id} id={`folder:${node.entry.id}`} textValue={node.entry.name} className="folder-item">
+        <TreeItem key={node.entry.id} id={`folder:${node.entry.id}`} textValue={node.entry.name} className="folder-item" data-folder={node.entry.id}>
           <TreeItemContent>
             {({ hasChildItems, isExpanded }) => (
               <div
@@ -67,6 +67,9 @@ function FolderItems({
                 onContextMenu={(event) => onFolderContextMenu(node.entry, event)}
               >
                 <Chevron hasChildItems={hasChildItems} isExpanded={isExpanded} />
+                <svg className="folder-kind-icon" viewBox="0 0 16 16" width={12} height={12} fill="none" stroke="currentColor" strokeWidth={1.35} aria-hidden="true">
+                  <path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
+                </svg>
                 <span className="folder-name" title={node.entry.name}>
                   {node.entry.parentId === null ? shortName(node.entry.name) : node.entry.name}
                 </span>
@@ -421,30 +424,44 @@ export const Sidebar = memo(function Sidebar({
       </Tree>
 
       <Section
-        title={t('sidebar.folders')}
+        title={t('sidebar.categories')}
         action={
-          <Button className="row-menu side-manage-folders" aria-label={t('sidebar.folders.manage')} onPress={onManageFolders}>
-            <span className="icon-box" title={t('sidebar.folders.manage')}>
-              <svg className="icon" viewBox="0 0 16 16" width={14} height={14} fill="none" stroke="currentColor" aria-hidden="true">
-                <path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
-              </svg>
-            </span>
-          </Button>
+          <div className="side-heading-actions">
+            <Button className="row-menu side-manage-folders" aria-label={t('sidebar.folders.manage')} onPress={onManageFolders}>
+              <span className="icon-box" title={t('sidebar.folders.manage')}>
+                <svg className="icon" viewBox="0 0 16 16" width={14} height={14} fill="none" stroke="currentColor" aria-hidden="true">
+                  <path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
+                </svg>
+              </span>
+            </Button>
+            <Button
+              className="row-menu"
+              aria-label={t('sidebar.categories.new')}
+              onPress={() => setOpened({ kind: 'new-category', parent: null })}
+            >
+              +
+            </Button>
+          </div>
         }
       >
-        <Tree aria-label={t('sidebar.folders.filter')} className="folders" selectionMode="single" selectedKeys={selectedIn('folder')} expandedKeys={expanded} onExpandedChange={setExpanded} onSelectionChange={choose}>
+        {tree.length === 0 && categories.length === 0 ? <p className="side-empty">{t('sidebar.categories.none')}</p> : null}
+        <Tree
+          aria-label={t('sidebar.categories.filter')}
+          className="folders"
+          selectionMode="single"
+          selectedKeys={
+            filter.kind === 'folder' || filter.kind === 'category'
+              ? new Set([`${filter.kind}:${filter.id}`])
+              : new Set()
+          }
+          expandedKeys={expanded}
+          onExpandedChange={setExpanded}
+          onSelectionChange={choose}
+        >
           <FolderItems nodes={tree} showCounts={showCounts} onFolderContextMenu={handleFolderContextMenu} />
+          {categoryItems(categories)}
         </Tree>
       </Section>
-
-      {visibility.categories ? (
-        <Section title={t('sidebar.categories')} addLabel={t('sidebar.categories.new')} onAdd={() => setOpened({ kind: 'new-category', parent: null })}>
-          {categories.length === 0 ? <p className="side-empty">{t('sidebar.categories.none')}</p> : null}
-          <Tree aria-label={t('sidebar.categories.filter')} className="folders" selectionMode="single" selectedKeys={selectedIn('category')} expandedKeys={expanded} onExpandedChange={setExpanded} onSelectionChange={choose}>
-            {categoryItems(categories)}
-          </Tree>
-        </Section>
-      ) : null}
 
       {visibility.tags ? (
         <Section title={t('sidebar.tags')} addLabel={t('sidebar.tags.new')} onAdd={() => setOpened({ kind: 'tag', tag: null })}>
@@ -568,11 +585,6 @@ export const Sidebar = memo(function Sidebar({
             <Button className="button small side-organize-button">{t('sidebar.organize')}</Button>
             <Popover className="popover menu-popover" placement="top start">
               <Menu className="menu" aria-label={t('sidebar.organize.label')} onAction={runOrganize}>
-                {!visibility.categories ? (
-                  <MenuItem id="category" className="menu-item">
-                    {t('sidebar.categories.new')}
-                  </MenuItem>
-                ) : null}
                 {!visibility.tags ? (
                   <MenuItem id="tag" className="menu-item">
                     {t('sidebar.tags.new')}

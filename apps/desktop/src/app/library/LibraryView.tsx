@@ -262,7 +262,17 @@ const BookShelf = memo(function BookShelf({
   );
 });
 
-function Welcome({ info, onChanged, onPreferences }: { info: LibraryInfo | null; onChanged(): void; onPreferences?(): void }): React.JSX.Element {
+function Welcome({
+  info,
+  onChanged,
+  onPreferences,
+  onOpenStandaloneFile,
+}: {
+  info: LibraryInfo | null;
+  onChanged(): void;
+  onPreferences?(): void;
+  onOpenStandaloneFile?(): void;
+}): React.JSX.Element {
   const t = useT();
   const [error, setError] = useState<string | null>(info?.error ?? null);
   const chooseFolders = (): void => {
@@ -300,6 +310,16 @@ function Welcome({ info, onChanged, onPreferences }: { info: LibraryInfo | null;
         <Button className="button" onPress={openExisting}>
           {t('library.welcome.existing')}
         </Button>
+        {onOpenStandaloneFile !== undefined ? (
+          <Button
+            id="welcome-open-file"
+            className="button"
+            onPress={onOpenStandaloneFile}
+            aria-keyshortcuts="Control+O"
+          >
+            {t('library.welcome.openFile')}
+          </Button>
+        ) : null}
         <Button id="open-preferences" className="button" onPress={onPreferences} aria-keyshortcuts="Control+Comma">
           {t('prefs.open')}
         </Button>
@@ -354,6 +374,8 @@ export interface LibraryViewProps {
   calibreRequest?: { folder: string; at: number } | null;
   /** Opens the Preferences. */
   onPreferences?(): void;
+  /** Opens a standalone book file via the native OS file picker (`Ctrl+O`). */
+  onOpenStandaloneFile?(): void;
   /** Exposes library menu actions to the unified top-left gear menu in `TitleBar`. */
   actionsRef?: React.MutableRefObject<((action: LibraryMenuAction) => void) | null>;
   /** Exposes opening the centered `Details` modal for an arbitrary book (e.g. from `TitleBar` or `ReaderView`). */
@@ -392,6 +414,7 @@ export function LibraryView({
   onSelection,
   calibreRequest = null,
   onPreferences,
+  onOpenStandaloneFile,
   actionsRef,
   openBookDetailsRef,
   onExchangeBusyChange,
@@ -1507,6 +1530,16 @@ export function LibraryView({
                 .catch((reason: unknown) => notifyToast(reasonOf(reason), true));
             },
           },
+          ...(onOpenStandaloneFile !== undefined
+            ? [
+                {
+                  id: 'shelf-open-file',
+                  label: t('library.openFile'),
+                  shortcut: 'Ctrl+O',
+                  onSelect: () => onOpenStandaloneFile(),
+                },
+              ]
+            : []),
           { kind: 'separator', id: 'shelf-sep-prefs' },
           {
             id: 'shelf-preferences',
@@ -1531,6 +1564,7 @@ export function LibraryView({
       onCopyFiles,
       onOpen,
       onOpenMany,
+      onOpenStandaloneFile,
       onPreferences,
       onRevealFile,
       openContextMenu,
@@ -1562,7 +1596,14 @@ export function LibraryView({
     return <div className="loading">{t('library.loading')}</div>;
   }
   if (!info.open) {
-    return <Welcome info={info} onChanged={onChanged} onPreferences={onPreferences} />;
+    return (
+      <Welcome
+        info={info}
+        onChanged={onChanged}
+        onPreferences={onPreferences}
+        onOpenStandaloneFile={onOpenStandaloneFile}
+      />
+    );
   }
 
   const last = given.current;

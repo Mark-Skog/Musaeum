@@ -60,6 +60,8 @@ export interface ToolbarProps {
   rect: ScreenRect;
   /** The mark this bar is for, or null for a new selection. */
   current: { color: string; kind: AnnotationKind } | null;
+  /** When true (standalone ephemeral files), offers Copy without persistent library mark actions. */
+  copyOnly?: boolean;
   onColor(color: string): void;
   onUnderline(): void;
   onNote(): void;
@@ -74,10 +76,11 @@ const BAR_HEIGHT = 44;
 /** The bar over a selection or a mark: colors, underline, a note, copy, and remove for a mark. */
 export function SelectionToolbar(props: ToolbarProps): React.JSX.Element {
   const t = useT();
-  const { rect, current } = props;
+  const { rect, current, copyOnly = false } = props;
+  const width = copyOnly ? 56 : BAR_WIDTH;
   const above = rect.y - BAR_HEIGHT - 8;
   const top = above >= 56 ? above : rect.y + rect.height + 8;
-  const left = Math.min(Math.max(8, rect.x + rect.width / 2 - BAR_WIDTH / 2), window.innerWidth - BAR_WIDTH - 8);
+  const left = Math.min(Math.max(8, rect.x + rect.width / 2 - width / 2), window.innerWidth - width - 8);
   const bar = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -96,31 +99,35 @@ export function SelectionToolbar(props: ToolbarProps): React.JSX.Element {
       aria-label={current === null ? t('annot.bar.new') : t('annot.bar.edit')}
       style={{ top, left }}
     >
-      {COLORS.map((color) => (
-        <Button
-          key={color.id}
-          id={`mark-color-${color.id}`}
-          className={`swatch${current?.color === color.id ? ' current' : ''}`}
-          aria-label={t(current === null ? 'annot.bar.highlightIn' : 'annot.bar.changeTo', { color: t(color.label).toLocaleLowerCase(getLocale()) })}
-          aria-pressed={current?.color === color.id}
-          style={{ background: color.swatch }}
-          onPress={() => props.onColor(color.id)}
-        />
-      ))}
-      <span className="toolbar-gap" />
-      <Button
-        id="mark-underline"
-        className={`button tool${current?.kind === 'underline' ? ' current' : ''}`}
-        aria-label={current?.kind === 'underline' ? t('annot.bar.unhighlight') : t('annot.bar.underline')}
-        onPress={props.onUnderline}
-      >
-        <span style={{ textDecoration: 'underline' }} aria-hidden="true">
-          {t('annot.bar.underlineGlyph')}
-        </span>
-      </Button>
-      <Button id="mark-note" className="button tool" aria-label={t('annot.note')} onPress={props.onNote}>
-        ✎
-      </Button>
+      {!copyOnly ? (
+        <>
+          {COLORS.map((color) => (
+            <Button
+              key={color.id}
+              id={`mark-color-${color.id}`}
+              className={`swatch${current?.color === color.id ? ' current' : ''}`}
+              aria-label={t(current === null ? 'annot.bar.highlightIn' : 'annot.bar.changeTo', { color: t(color.label).toLocaleLowerCase(getLocale()) })}
+              aria-pressed={current?.color === color.id}
+              style={{ background: color.swatch }}
+              onPress={() => props.onColor(color.id)}
+            />
+          ))}
+          <span className="toolbar-gap" />
+          <Button
+            id="mark-underline"
+            className={`button tool${current?.kind === 'underline' ? ' current' : ''}`}
+            aria-label={current?.kind === 'underline' ? t('annot.bar.unhighlight') : t('annot.bar.underline')}
+            onPress={props.onUnderline}
+          >
+            <span style={{ textDecoration: 'underline' }} aria-hidden="true">
+              {t('annot.bar.underlineGlyph')}
+            </span>
+          </Button>
+          <Button id="mark-note" className="button tool" aria-label={t('annot.note')} onPress={props.onNote}>
+            ✎
+          </Button>
+        </>
+      ) : null}
       <Button id="mark-copy" className="button tool" aria-label={t('annot.bar.copy')} onPress={props.onCopy}>
         ⧉
       </Button>

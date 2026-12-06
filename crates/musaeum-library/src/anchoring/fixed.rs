@@ -54,7 +54,7 @@ fn char_bytes(text: &str) -> Vec<usize> {
 }
 
 /// The characters `start..end` of a layer as text.
-fn text_of(layer: &CharLayer, start: usize, end: usize) -> String {
+pub fn text_of(layer: &CharLayer, start: usize, end: usize) -> String {
     layer.chars[start.min(layer.chars.len())..end.min(layer.chars.len())]
         .iter()
         .map(|glyph| glyph.ch)

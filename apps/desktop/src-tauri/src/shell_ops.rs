@@ -192,17 +192,24 @@ pub fn copy_books_to_clipboard(
 ) -> Result<CopyFilesResult, String> {
     let library = state.library().ok_or_else(|| tr!(NoLibraryOpen))?;
     let (paths, missing) = resolve_clipboard_paths(&library, &document_ids)?;
-    let payload = build_hdrop_payload(&paths);
     let owner_hwnd = window.hwnd().ok().map(|hwnd| hwnd.0 as isize);
-    write_clipboard_hdrop(owner_hwnd, &payload)?;
+    copy_paths_to_clipboard(owner_hwnd, &paths)?;
     Ok(CopyFilesResult {
         copied: paths.len(),
         missing,
     })
 }
 
+pub(crate) fn copy_paths_to_clipboard(
+    owner_hwnd: Option<isize>,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    let payload = build_hdrop_payload(paths);
+    write_clipboard_hdrop(owner_hwnd, &payload)
+}
+
 #[cfg(windows)]
-fn reveal_path_in_explorer(clean_path: &str) -> Result<(), String> {
+pub(crate) fn reveal_path_in_explorer(clean_path: &str) -> Result<(), String> {
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
@@ -262,7 +269,7 @@ fn clean_path_error(detail: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn reveal_path_in_explorer(_clean_path: &str) -> Result<(), String> {
+pub(crate) fn reveal_path_in_explorer(_clean_path: &str) -> Result<(), String> {
     Err(tr!(ExplorerDidNotOpen, error = "Windows only"))
 }
 

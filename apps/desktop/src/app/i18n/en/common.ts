@@ -25,6 +25,8 @@ export const common: Record<keyof typeof pt, string> = {
   'common.tabs.confirmBulkTitle': 'Open {count} books in tabs?',
   'common.tabs.confirmBulkMessage': 'Only the first book will load right now; the remaining tabs stay suspended until you switch to them.',
   'common.tabs.confirmBulkSubmit': 'Open tabs',
+  'common.tabs.ephemeralBadge': 'Standalone',
+  'common.tabs.ephemeralTooltip': '{title} (opened outside the library)',
   'common.file.copy': 'Copy file',
   'common.file.copyMany.one': 'Copy {count} file',
   'common.file.copyMany.other': 'Copy {count} files',

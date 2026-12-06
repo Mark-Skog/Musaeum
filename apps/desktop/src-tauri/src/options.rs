@@ -144,6 +144,10 @@ pub struct StartupOptions {
     pub height: u32,
     /// Present when running as a benchmark.
     pub bench: Option<BenchOptions>,
+    /// Standalone book files passed positionally on the command line (e.g. "Open with Musaeum").
+    /// Kept solely on the host (`#[serde(skip)]`) so raw paths never cross `startup_options`.
+    #[serde(skip)]
+    pub open_files: Vec<PathBuf>,
 }
 
 /// Half the logical cores, so rendering does not compete with the compositor, the WebView's own
@@ -173,17 +177,26 @@ impl StartupOptions {
             width: 1600,
             height: 900,
             bench: None,
+            open_files: Vec::new(),
         };
         let mut out = None;
         let mut scenario = "full".to_owned();
         let mut main_stress_ms = 0;
         let mut uncapped = false;
         let mut zoom = 2.0f32;
+        let mut positional_only = false;
 
         let mut args = args;
         while let Some(flag) = args.next() {
+            if positional_only {
+                if !flag.trim().is_empty() {
+                    options.open_files.push(PathBuf::from(flag));
+                }
+                continue;
+            }
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
+                "--" => positional_only = true,
                 "--document" | "--pdf" => options.document = Some(PathBuf::from(value()?)),
                 "--e2e" => options.e2e = true,
                 "--epub" => options.epub = Some(PathBuf::from(value()?)),
@@ -228,8 +241,24 @@ impl StartupOptions {
                 "--main-stress-ms" => main_stress_ms = parse_number(&flag, &value()?)?,
                 "--uncapped" => uncapped = true,
                 "--zoom" => zoom = parse_number(&flag, &value()?)?,
-                other => return Err(format!("unknown argument: {other}")),
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown argument: {other}"));
+                }
+                positional => {
+                    if !positional.trim().is_empty() {
+                        options.open_files.push(PathBuf::from(positional));
+                    }
+                }
             }
+        }
+
+        if !options.open_files.is_empty()
+            && (options.document.is_some() || options.epub.is_some() || out.is_some())
+        {
+            return Err(
+                "positional book files cannot be combined with --document, --epub or --bench"
+                    .to_owned(),
+            );
         }
 
         if options.document.is_some() && options.epub.is_some() {
@@ -384,5 +413,32 @@ mod tests {
             parse(&["--bench", "out.json"]).is_err(),
             "a benchmark needs a PDF"
         );
+    }
+
+    #[test]
+    fn positional_book_paths_open_in_app_mode_without_leaking_via_serde() {
+        let options = parse(&[
+            "--library",
+            "C:\\Lib",
+            "D:\\Readings\\Paper One.pdf",
+            "D:\\Readings\\Novel.epub",
+        ])
+        .unwrap();
+        assert!(options.document.is_none());
+        assert!(options.epub.is_none());
+        assert!(options.bench.is_none());
+        assert_eq!(
+            options.open_files,
+            vec![
+                PathBuf::from("D:\\Readings\\Paper One.pdf"),
+                PathBuf::from("D:\\Readings\\Novel.epub"),
+            ]
+        );
+        let serialized = serde_json::to_value(&options).unwrap();
+        assert!(serialized.get("openFiles").is_none());
+
+        assert!(parse(&["--pdf", "a.pdf", "b.pdf"]).is_err());
+        assert!(parse(&["--epub", "a.epub", "b.epub"]).is_err());
+        assert!(parse(&["--bench", "out.json", "b.pdf"]).is_err());
     }
 }

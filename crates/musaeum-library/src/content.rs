@@ -687,6 +687,9 @@ fn separate_replacement(
     transaction
         .prepare_cached("UPDATE reading_state SET document_id = ?2 WHERE revision_id = ?1")?
         .execute(params![revision, document])?;
+    transaction
+        .prepare_cached("UPDATE OR IGNORE bookmark SET document_id = ?2 WHERE revision_id = ?1")?
+        .execute(params![revision, document])?;
     if suggest(
         transaction,
         SuggestionKind::SamePath,
@@ -977,6 +980,14 @@ fn merge_into_existing(
         .execute(params![from, into])?;
     transaction
         .prepare_cached(
+            "UPDATE OR IGNORE bookmark SET revision_id = ?2, document_id = ?3 WHERE revision_id = ?1",
+        )?
+        .execute(params![from, into, into_document])?;
+    transaction
+        .prepare_cached("DELETE FROM bookmark WHERE revision_id = ?1")?
+        .execute([from])?;
+    transaction
+        .prepare_cached(
             "UPDATE revision SET previous_revision_id = ?2 WHERE previous_revision_id = ?1",
         )?
         .execute(params![from, previous])?;
@@ -1091,6 +1102,12 @@ pub(crate) fn merge_empty_document(
     transaction
         .prepare_cached("UPDATE annotation SET document_id = ?2 WHERE document_id = ?1")?
         .execute(params![from, into])?;
+    transaction
+        .prepare_cached("UPDATE OR IGNORE bookmark SET document_id = ?2 WHERE document_id = ?1")?
+        .execute(params![from, into])?;
+    transaction
+        .prepare_cached("DELETE FROM bookmark WHERE document_id = ?1")?
+        .execute([from])?;
     // Where the reader was goes along, unless the other one has a more recent position of its own.
     transaction
         .prepare_cached(

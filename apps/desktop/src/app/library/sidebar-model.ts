@@ -127,9 +127,9 @@ export interface SidebarSectionVisibility {
   hasHidden: boolean;
 }
 
-/** Determines which taxonomy sections appear in the sidebar. */
+/** Determines which taxonomy sections appear in the sidebar (`Categories` is always shown as the unified folder + category tree). */
 export function visibleSidebarSections(taxonomy: Taxonomy, showEmpty: boolean): SidebarSectionVisibility {
-  const categories = showEmpty || taxonomy.categories.length > 0;
+  const categories = true;
   const tags = showEmpty || taxonomy.tags.length > 0;
   const collections = showEmpty || taxonomy.collections.length > 0;
   const smart = showEmpty || taxonomy.smart.length > 0;
@@ -138,7 +138,7 @@ export function visibleSidebarSections(taxonomy: Taxonomy, showEmpty: boolean): 
     tags,
     collections,
     smart,
-    hasHidden: !(categories && tags && collections && smart),
+    hasHidden: !(tags && collections && smart),
   };
 }
 

@@ -642,4 +642,46 @@ describe('TitleBar unified Acrobat-style tab bar & Win32 chrome', () => {
       root.unmount();
     });
   });
+
+  it('exposes Open file… (Ctrl+O) even when no library is open and renders standalone badges/actions on ephemeral tabs', () => {
+    setLocale('en');
+    const ephemeralTab: BookTab = {
+      id: 'eph:eph_0123456789abcdef0123456789abcdef',
+      documentId: -1,
+      workId: 0,
+      title: 'Draft Paper',
+      format: 'pdf',
+      ephemeralId: 'eph_0123456789abcdef0123456789abcdef',
+      ephemeral: {
+        ephemeralId: 'eph_0123456789abcdef0123456789abcdef',
+        documentId: -1,
+        title: 'Draft Paper',
+        creators: null,
+        fileName: 'Draft Paper.pdf',
+        layout: 'fixed',
+        format: 'pdf',
+        size: 1024,
+        hasParentFolder: true,
+      },
+      target: null,
+      targetSeq: 0,
+    };
+
+    const html = renderToStaticMarkup(
+      <TitleBar
+        tabs={[ephemeralTab]}
+        activeTabId={ephemeralTab.id}
+        libraryOpen={false}
+        maximized={false}
+        onMinimize={() => {}}
+        onToggleMaximize={() => {}}
+        onClose={() => {}}
+      />,
+    );
+
+    expect(html).toContain('Open file…');
+    expect(html).toContain('Ctrl+O');
+    expect(html).toContain('Standalone');
+    expect(html).toContain('Draft Paper (opened outside the library)');
+  });
 });

@@ -14,6 +14,7 @@
  * frame in its slot. Nothing is added to the book's documents.
  */
 
+import { dehyphenate } from '../dehyphenate';
 import { cfiOf, rangeOf } from './anchor';
 import type { FromReader, ReaderRect } from './messages';
 
@@ -313,6 +314,13 @@ export class FlowAnnotations {
         schedule();
       }
     });
+    doc.addEventListener('copy', (event) => {
+      const text = this.selectedText();
+      if (text !== '' && event.clipboardData !== null) {
+        event.preventDefault();
+        event.clipboardData.setData('text/plain', text);
+      }
+    });
   }
 
   /** The documents loaded, with their frames' boxes in the reader's page, top to bottom. */
@@ -396,8 +404,7 @@ export class FlowAnnotations {
     return false;
   }
 
-  /** Tells the main page what is selected now, or that nothing is. */
-  report(): void {
+  private collectSelectedParts(): { doc: Document; index: number; range: Range; text: string }[] {
     const parts: { doc: Document; index: number; range: Range; text: string }[] = [];
     for (const [doc, index] of this.docs) {
       if (doc.defaultView === null) {
@@ -410,7 +417,24 @@ export class FlowAnnotations {
       }
       parts.push({ doc, index, range: selection.getRangeAt(0), text: selection.toString() });
     }
-    parts.sort((a, b) => a.index - b.index);
+    return parts.sort((a, b) => a.index - b.index);
+  }
+
+  /** Dehyphenated text of the active selection across all wired section documents. */
+  selectedText(
+    parts: readonly { doc: Document; index: number; range: Range; text: string }[] = this.collectSelectedParts(),
+  ): string {
+    if (parts.length === 0 || parts.every((part) => part.text.trim() === '')) {
+      return '';
+    }
+    const raw = parts.map((part) => part.text).join('\n');
+    const context = parts.map((part) => part.doc.body?.textContent ?? '').join('\n');
+    return dehyphenate(raw, context).slice(0, MAX_TEXT);
+  }
+
+  /** Tells the main page what is selected now, or that nothing is. */
+  report(): void {
+    const parts = this.collectSelectedParts();
     if (parts.length === 0 || parts.every((part) => part.text.trim() === '')) {
       if (this.hadSelection) {
         this.hadSelection = false;
@@ -429,10 +453,7 @@ export class FlowAnnotations {
       type: 'selection',
       start: cfiOf(this.hooks.sectionCfi(first.index), first.range),
       end: cfiOf(this.hooks.sectionCfi(last.index), end),
-      text: parts
-        .map((part) => part.text)
-        .join('\n')
-        .slice(0, MAX_TEXT),
+      text: this.selectedText(parts),
       rect: rectOf(line, frame?.left ?? 0, frame?.top ?? 0),
     });
   }

@@ -10,13 +10,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { StartupOptions } from '../protocol';
 import type { Shortcut } from '../reader/messages';
-import { api, type BookRow, type ReaderTarget, type SelectedBook } from './api';
+import {
+  api,
+  type BookRow,
+  type ReaderTarget,
+  type SelectedBook,
+  type StandaloneOpenOutcome,
+} from './api';
 import { ContextMenuProvider } from './ContextMenu';
 import { exchangeHooks } from './ExchangeSection';
 import type { ExchangeAction } from './exchange';
 import { tn, useT } from './i18n';
 import { ConfirmDialog, reasonOf } from './library/dialogs';
 import { FRESH_LIBRARY, type LibraryMemory, type LibraryMenuAction, LibraryView } from './library/LibraryView';
+import { formatAddRootsNotice } from './library/sidebar-model';
 import { useLibrary } from './library/use-books';
 import { PreferencesDialog } from './preferences/PreferencesDialog';
 import { currentPreferences, updatePreferences } from './preferences/store';
@@ -27,6 +34,7 @@ import {
   activeBookTab,
   closeActiveBookTab,
   closeAllBookTabs,
+  closedEphemeralIds,
   closeOtherTabs,
   closeTab,
   closeTabForDocument,
@@ -41,6 +49,7 @@ import {
   nextTab,
   openBooksInTabs,
   openBookTab,
+  openStandaloneOutcomes,
   prevTab,
   type BookTab,
   type ReaderTabSnapshot,
@@ -94,6 +103,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
   const [exchangeBusy, setExchangeBusy] = useState(false);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [pendingBulkOpen, setPendingBulkOpen] = useState<BookRow[] | null>(null);
+  const [dragOverStandalone, setDragOverStandalone] = useState(false);
   const [toast, setToast] = useState<{ text: string; failed: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const openPreferences = useCallback(() => setPreferencesOpen(true), []);
@@ -137,6 +147,10 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
         const next = updater(base);
         if (next === prev) {
           return prev;
+        }
+        const closedEph = closedEphemeralIds(prev, next);
+        for (const ephId of closedEph) {
+          void api.closeEphemeral(ephId).catch(() => {});
         }
         if (next.activeTabId !== prev.activeTabId) {
           probe.current = null;
@@ -207,6 +221,9 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
   }, []);
 
   const handleOpenTabDetails = useCallback((tab: BookTab, triggerEl: HTMLElement | null) => {
+    if (tab.ephemeralId !== undefined) {
+      return;
+    }
     const row = tab.book ?? rows.current.rows.find((candidate) => candidate.documentId === tab.documentId);
     if (row !== undefined) {
       openBookDetailsRef.current?.(row, triggerEl);
@@ -250,6 +267,100 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
     [showToast],
   );
 
+  const applyStandaloneOutcome = useCallback(
+    (outcome: StandaloneOpenOutcome) => {
+      opened.current++;
+      transitionTabs((prev) => openStandaloneOutcomes(prev, [outcome]));
+    },
+    [transitionTabs],
+  );
+
+  const handleOpenStandaloneDialog = useCallback(() => {
+    void api
+      .openStandaloneFile()
+      .then((outcome) => {
+        if (outcome !== null) {
+          applyStandaloneOutcome(outcome);
+        }
+      })
+      .catch((reason: unknown) => showToast(reasonOf(reason), true));
+  }, [applyStandaloneOutcome, showToast]);
+
+  const copyEphemeralFile = useCallback(
+    (ephemeralId: string) => {
+      void api
+        .copyEphemeralToClipboard(ephemeralId)
+        .then((result) => showToast(tn('common.file.copied', result.copied)))
+        .catch((reason: unknown) => showToast(reasonOf(reason), true));
+    },
+    [showToast],
+  );
+
+  const revealEphemeralFile = useCallback(
+    (ephemeralId: string) => {
+      void api
+        .revealEphemeralInExplorer(ephemeralId)
+        .catch((reason: unknown) => showToast(reasonOf(reason), true));
+    },
+    [showToast],
+  );
+
+  const addEphemeralFolder = useCallback(
+    (ephemeralId: string) => {
+      void api
+        .addEphemeralFolderToLibrary(ephemeralId)
+        .then((result) => {
+          if (result.added.length > 0) {
+            library.refresh();
+            showToast(t('reader.ephemeral.folderAdded'));
+          }
+          const problem = formatAddRootsNotice(result);
+          if (problem !== null) {
+            showToast(problem, result.added.length === 0);
+          }
+        })
+        .catch((reason: unknown) => showToast(reasonOf(reason), true));
+    },
+    [library, showToast, t],
+  );
+
+  const drainPendingStandalone = useCallback(() => {
+    void api
+      .drainPendingStandaloneFiles()
+      .then((batch) => {
+        if (batch !== null && typeof batch === 'object') {
+          if (Array.isArray(batch.items) && batch.items.length > 0) {
+            opened.current += batch.items.length;
+            transitionTabs((prev) => openStandaloneOutcomes(prev, batch.items));
+          }
+          if (Array.isArray(batch.errors) && batch.errors.length > 0) {
+            showToast(batch.errors[0], true);
+          }
+        }
+      })
+      .catch(() => {});
+  }, [transitionTabs, showToast]);
+
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !('__TAURI_INTERNALS__' in (window as unknown as Record<string, unknown>))
+    ) {
+      return;
+    }
+    drainPendingStandalone();
+    const stopReady = listen('standalone-files-ready', () => {
+      drainPendingStandalone();
+    });
+    const stopDrag = listen<boolean>('standalone-drag-state', (event) => {
+      setDragOverStandalone(Boolean(event.payload));
+    });
+    return () => {
+      void stopReady.then((unlisten) => unlisten());
+      void stopDrag.then((unlisten) => unlisten());
+    };
+  }, [drainPendingStandalone]);
+
   /** Switches back to the Library (`'home'`) tab while keeping the open book's tab in the strip. */
   const goHome = useCallback(() => {
     transitionTabs((prev) => activateTab(prev, HOME_TAB_ID));
@@ -257,6 +368,10 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
 
   const handleTitleBarMenuAction = useCallback(
     (action: TitleBarMenuAction) => {
+      if (action === 'open-file') {
+        handleOpenStandaloneDialog();
+        return;
+      }
       if (action === 'preferences') {
         setPreferencesOpen(true);
         return;
@@ -266,7 +381,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
       }
       libraryActionsRef.current?.(action);
     },
-    [transitionTabs],
+    [handleOpenStandaloneDialog, transitionTabs],
   );
 
   const open = useCallback(
@@ -293,7 +408,12 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
   );
 
   const openDocumentIds = useMemo(
-    () => new Set(tabs.bookTabs.map((tab) => tab.documentId)),
+    () =>
+      new Set(
+        tabs.bookTabs
+          .filter((tab) => tab.ephemeralId === undefined && tab.documentId > 0)
+          .map((tab) => tab.documentId),
+      ),
     [tabs.bookTabs],
   );
 
@@ -353,7 +473,15 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
   // If any open tab's work was deleted in the library database while open in the background,
   // close its tab cleanly (note: files moved/deleted on disk keep their `work` row and instead
   // display the localized missing-file error inside the tab when reactivated).
-  const openWorkIdsKey = [...new Set(tabs.bookTabs.map((tab) => tab.workId))].sort((a, b) => a - b).join(',');
+  const openWorkIdsKey = [
+    ...new Set(
+      tabs.bookTabs
+        .filter((tab) => tab.ephemeralId === undefined && tab.workId > 0)
+        .map((tab) => tab.workId),
+    ),
+  ]
+    .sort((a, b) => a - b)
+    .join(',');
   useEffect(() => {
     if (library.info?.open !== true || openWorkIdsKey === '') {
       return;
@@ -425,6 +553,8 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
       }
       if (key === 'preferences') {
         setPreferencesOpen(true);
+      } else if (key === 'open-file') {
+        handleOpenStandaloneDialog();
       } else if (key === 'next-tab') {
         transitionTabs(nextTab);
       } else if (key === 'prev-tab') {
@@ -441,7 +571,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
         transitionTabs((prev) => selectTabByIndex(prev, digit));
       }
     },
-    [preferencesOpen, transitionTabs],
+    [preferencesOpen, handleOpenStandaloneDialog, transitionTabs],
   );
 
   // Global shortcuts: Ctrl+, (Preferences), F11 (reader fullscreen), Ctrl+Tab / Ctrl+Shift+Tab,
@@ -459,6 +589,16 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
         return;
       }
       if (preferencesOpen || document.querySelector('.modal-overlay') !== null) {
+        return;
+      }
+      if (
+        (event.key === 'o' || event.key === 'O') &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        event.preventDefault();
+        handleOpenStandaloneDialog();
         return;
       }
       if (event.ctrlKey && !event.altKey && !event.metaKey) {
@@ -488,7 +628,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [isHomeActive, chrome, preferencesOpen, transitionTabs]);
+  }, [isHomeActive, chrome, preferencesOpen, handleOpenStandaloneDialog, transitionTabs]);
 
   const onRows = useCallback(
     (list: BookRow[], total: number, shown: { text: string; folder: number | null; filter: unknown }) => {
@@ -530,6 +670,8 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
           status: current.fixed?.status() ?? null,
           outline: current.outline,
           saved: current.fixed?.saved() ?? null,
+          bookmarks: current.bookmarks,
+          ephemeralId: activeTab?.ephemeralId ?? null,
           exchangeReport: current.exchangeReport,
           selection: current.selection,
           annotations: current.annotations.map((entry) => ({
@@ -639,10 +781,13 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
           id: tab.id,
           documentId: tab.documentId,
           workId: tab.workId,
+          ephemeralId: tab.ephemeralId ?? null,
           title: tab.title,
           snapshot: tab.snapshot ?? null,
         })),
       }),
+      openStandalone: (path: string) =>
+        api.e2eOpenStandaloneFile(path).then((out) => (applyStandaloneOutcome(out), out)),
       removeWorkTabs: (workId: number) => handleWorkRemoved(workId),
       rects: () => ({
         canvas: document.querySelector('.reader-canvas')?.getBoundingClientRect().toJSON() ?? null,
@@ -650,7 +795,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
         dpr: devicePixelRatio,
       }),
     };
-  }, [options.e2e, activeBook, library, currentTarget, tabs, handleWorkRemoved]);
+  }, [options.e2e, activeBook, activeTab, library, currentTarget, tabs, applyStandaloneOutcome, handleWorkRemoved]);
 
   const unconsumedTarget =
     activeTab !== null &&
@@ -678,6 +823,9 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
           onTabDetails={handleOpenTabDetails}
           onCopyTabFile={(docId) => copyBookFiles([docId])}
           onRevealTabFile={revealBookFile}
+          onCopyEphemeralFile={copyEphemeralFile}
+          onRevealEphemeralFile={revealEphemeralFile}
+          onAddEphemeralFolder={addEphemeralFolder}
           onMenuAction={handleTitleBarMenuAction}
           onOpenPreferences={openPreferences}
           onMinimize={chrome.minimize}
@@ -703,6 +851,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
               onSelection={onSelection}
               calibreRequest={calibreRequest}
               onPreferences={openPreferences}
+              onOpenStandaloneFile={handleOpenStandaloneDialog}
               actionsRef={libraryActionsRef}
               openBookDetailsRef={openBookDetailsRef}
               onExchangeBusyChange={setExchangeBusy}
@@ -721,6 +870,7 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
             <ReaderView
               key={activeTab.id}
               book={activeBook}
+              ephemeral={activeTab.ephemeral}
               options={options}
               onBack={goHome}
               onCloseTab={() => closeTabById(activeTab.id)}
@@ -743,6 +893,8 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
               isFullscreen={chrome.fullscreen}
               onToggleFullscreen={() => void chrome.toggleFullscreen()}
               onReaderShortcut={handleReaderShortcut}
+              onRevealEphemeral={revealEphemeralFile}
+              onAddEphemeralFolder={addEphemeralFolder}
             />
           ) : null}
         </div>
@@ -761,6 +913,11 @@ export function App({ options }: { options: StartupOptions }): React.JSX.Element
           />
         ) : null}
         {preferencesOpen ? <PreferencesDialog onClose={() => setPreferencesOpen(false)} /> : null}
+        {dragOverStandalone ? (
+          <div className="standalone-drop-overlay" aria-hidden="true">
+            <div className="standalone-drop-card">{t('reader.dropOverlay')}</div>
+          </div>
+        ) : null}
         {toast !== null ? (
           <div
             className={toast.failed ? 'app-toast failed' : 'app-toast'}

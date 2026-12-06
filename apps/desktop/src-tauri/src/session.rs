@@ -84,6 +84,8 @@ pub struct AppState {
     pub ocr: Ocr,
     /// The person's preferences.
     pub preferences: PreferencesState,
+    /// Standalone ("Open with Musaeum") ephemeral book registry.
+    pub ephemeral: crate::ephemeral::EphemeralRegistry,
 }
 
 /// Takes `current` out of `slot` only when `expected` is `None` or matches the active id.
@@ -110,6 +112,10 @@ impl AppState {
         let preferences = PreferencesState::open(options.library.as_deref());
         let ocr = Ocr::default();
         ocr.choose_languages(&preferences.current().ocr_languages);
+        let ephemeral = crate::ephemeral::EphemeralRegistry::new(
+            options.library.as_deref(),
+            options.open_files.clone(),
+        );
         Self {
             memory: options
                 .bench
@@ -121,6 +127,7 @@ impl AppState {
             flow_client: Mutex::new(None),
             ocr,
             preferences,
+            ephemeral,
             options,
             lifecycle: Mutex::new(()),
             probe_lock: Mutex::new(()),
@@ -199,6 +206,28 @@ impl AppState {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         drop(client);
+    }
+
+    /// Stops a specific fixed-layout session if still active and releases its buffers.
+    pub fn stop_session_by_id(
+        &self,
+        window: &WebviewWindow,
+        cache: &crate::annotations::CharCache,
+        books: &crate::book::BookState,
+        session_id: u32,
+    ) {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(stopped_id) = self.stop_session_matching(Some(session_id)) {
+            cache.remove_session(stopped_id);
+            webview2::release_session_buffers(window, stopped_id);
+            webview2::release_probe_buffers(window);
+            if !crate::book::has_open(books) {
+                self.shelf.set_reading(false);
+            }
+        }
     }
 
     /// Tears down any active fixed-layout session and its WebView2 buffers before a flowing book
@@ -285,9 +314,12 @@ impl CloseGuard {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSessionArgs {
+    #[serde(default)]
     document: PathBuf,
     #[serde(default)]
     document_id: Option<i64>,
+    #[serde(default)]
+    ephemeral_id: Option<String>,
     delivery: DeliveryPath,
     workers: usize,
 }
@@ -381,31 +413,49 @@ pub fn open_session(
         .unwrap_or_else(PoisonError::into_inner);
 
     // A page can name any path, so the host opens only what it shows anyway: a book of the
-    // library, or the document named on the command line. A test or a benchmark opens what it
-    // likes. Checked before anything is read, and before the open book is closed.
-    // A benchmark measures opening a document from scratch, so it does not use the library.
-    let known = match state.library() {
-        Some(library) if state.options.bench.is_none() => {
-            reading::look_up(&library, &args.document)
+    // library, an opaque host-minted ephemeral standalone handle, or the document named on the
+    // command line. A test or a benchmark opens what it likes. Checked before anything is read,
+    // and before the open book is closed.
+    let (target_path, known) = if let Some(ephemeral_id) = args.ephemeral_id.as_deref() {
+        if !args.document.as_os_str().is_empty() {
+            return Err(OpenSessionError::other(
+                "ephemeral sessions take no path from the page".to_owned(),
+            ));
         }
-        _ => reading::Known::default(),
-    };
-    let named = state.options.document.as_deref() == Some(args.document.as_path());
-    if known.file.is_none() && !named && !state.is_e2e() && state.options.bench.is_none() {
-        if let (Some(doc_id), Some(library)) = (args.document_id, state.library()) {
-            match library.book_file(doc_id) {
-                Ok(None) => return Err(OpenSessionError::other(tr!(BookFileGone))),
-                Ok(Some(file)) if file.path == args.document && !file.path.exists() => {
-                    return Err(OpenSessionError::other(tr!(BookFileGone)));
-                }
-                _ => {}
+        let entry = state
+            .ephemeral
+            .get(ephemeral_id)
+            .ok_or_else(|| OpenSessionError::other(tr!(NoEphemeralBook)))?;
+        if !entry.path.is_file() {
+            return Err(OpenSessionError::other(tr!(BookFileGone)));
+        }
+        (entry.path, reading::Known::default())
+    } else {
+        // A benchmark measures opening a document from scratch, so it does not use the library.
+        let known = match state.library() {
+            Some(library) if state.options.bench.is_none() => {
+                reading::look_up(&library, &args.document)
             }
+            _ => reading::Known::default(),
+        };
+        let named = state.options.document.as_deref() == Some(args.document.as_path());
+        if known.file.is_none() && !named && !state.is_e2e() && state.options.bench.is_none() {
+            if let (Some(doc_id), Some(library)) = (args.document_id, state.library()) {
+                match library.book_file(doc_id) {
+                    Ok(None) => return Err(OpenSessionError::other(tr!(BookFileGone))),
+                    Ok(Some(file)) if file.path == args.document && !file.path.exists() => {
+                        return Err(OpenSessionError::other(tr!(BookFileGone)));
+                    }
+                    _ => {}
+                }
+            }
+            return Err(OpenSessionError::other(format!(
+                "{} is neither a book of the library nor the document the app was started with",
+                args.document.display()
+            )));
         }
-        return Err(OpenSessionError::other(format!(
-            "{} is neither a book of the library nor the document the app was started with",
-            args.document.display()
-        )));
-    }
+        (args.document.clone(), known)
+    };
 
     if let Some(previous_id) = state.stop_session_matching(None) {
         cache.remove_session(previous_id);
@@ -424,7 +474,7 @@ pub fn open_session(
     };
 
     // Only the first bytes are read here, to choose the worker; nothing in them is interpreted.
-    let format = FixedFormat::of_file(&args.document)
+    let format = FixedFormat::of_file(&target_path)
         .map_err(|error| {
             reset_reading_on_err(&state, &books);
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -445,7 +495,7 @@ pub fn open_session(
         .with_file_name(format.worker_exe());
     let config = PoolConfig {
         worker_exe,
-        document: args.document.clone(),
+        document: target_path.clone(),
         worker_count: args.workers.clamp(1, MAX_WORKERS),
         process_memory_limit: Some(WORKER_MEMORY_LIMIT),
         policy: if state.options.no_sandbox {
@@ -536,7 +586,7 @@ pub fn open_session(
         document: known.file.map(|file| (file.document, file.revision)),
         blake3: known.file.and_then(|file| file.blake3),
         format,
-        path: args.document.clone(),
+        path: target_path,
         pool,
     });
     let info = SessionInfo {
@@ -674,6 +724,7 @@ pub fn confirm_window_close(
     cache.clear();
     crate::book::close(&books);
     state.release_flow_client();
+    state.ephemeral.clear_all();
     state.shelf.set_reading(false);
     let _ = window.close();
 }

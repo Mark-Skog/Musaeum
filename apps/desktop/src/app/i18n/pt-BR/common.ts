@@ -23,6 +23,8 @@ export const common = {
   'common.tabs.confirmBulkTitle': 'Abrir {count} livros em abas?',
   'common.tabs.confirmBulkMessage': 'Apenas o primeiro livro será carregado agora; as demais abas ficarão suspensas até serem selecionadas.',
   'common.tabs.confirmBulkSubmit': 'Abrir abas',
+  'common.tabs.ephemeralBadge': 'Avulso',
+  'common.tabs.ephemeralTooltip': '{title} (aberto fora da biblioteca)',
   'common.file.copy': 'Copiar arquivo',
   'common.file.copyMany.one': 'Copiar {count} arquivo',
   'common.file.copyMany.other': 'Copiar {count} arquivos',

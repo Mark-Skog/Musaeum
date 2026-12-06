@@ -127,6 +127,8 @@ catalog! {
     PickCalibreFolder { pt: "Biblioteca do Calibre", en: "Calibre library" }
     PickBooksFolder { pt: "Pastas de livros", en: "Folders of books" }
     PickLibraryFolder { pt: "Pasta da biblioteca (com library.db)", en: "Library folder (with library.db)" }
+    FileKindBook { pt: "Livros e documentos suportados", en: "Supported books and documents" }
+    PickStandaloneBook { pt: "Abrir arquivo", en: "Open file" }
 
     // --- The names a save dialog suggests ---
     NameDocumentJsonLd { pt: "{title} — anotações.jsonld", en: "{title} — annotations.jsonld" }
@@ -754,5 +756,33 @@ catalog! {
     ClipboardFailed {
         pt: "não foi possível copiar para a área de transferência: {error}",
         en: "could not copy to the clipboard: {error}",
+    }
+
+    // --- Bookmarks ---
+    BookmarkDefaultPage {
+        pt: "Página {page}",
+        en: "Page {page}",
+    }
+    BookmarkDefaultLocation {
+        pt: "Marcador",
+        en: "Bookmark",
+    }
+    NoBookmark {
+        pt: "esse marcador não existe",
+        en: "there is no such bookmark",
+    }
+    BookmarkLabelTooLong {
+        pt: "o rótulo desse marcador é longo demais",
+        en: "that bookmark label is too long",
+    }
+
+    // --- Standalone / ephemeral files ---
+    UnsupportedBookFormat {
+        pt: "{name} não está em um formato de livro suportado",
+        en: "{name} is not a supported book format",
+    }
+    NoEphemeralBook {
+        pt: "esse arquivo avulso não está aberto",
+        en: "that standalone file is not open",
     }
 }

@@ -4,6 +4,8 @@ export const library = {
   'library.welcome.text': 'Escolha a pasta onde estão os seus livros. Eles ficam onde estão: a biblioteca só os lê.',
   'library.welcome.choose': 'Escolher pasta de livros…',
   'library.welcome.existing': 'Abrir biblioteca existente…',
+  'library.welcome.openFile': 'Abrir arquivo…',
+  'library.openFile': 'Abrir arquivo…',
   'library.progress': 'Lido {percent}%',
   'library.merged': 'Os livros foram fundidos em um.',
   'library.title': 'Biblioteca',

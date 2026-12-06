@@ -10,8 +10,10 @@
 mod annotations;
 mod background;
 mod book;
+mod bookmarks;
 mod calibre;
 mod covers;
+mod ephemeral;
 mod exchange;
 mod flow;
 mod fulltext;
@@ -29,13 +31,14 @@ mod review;
 mod session;
 mod shelf;
 mod shell_ops;
+mod single_instance;
 mod taxonomy;
 #[cfg(windows)]
 mod titlebar;
 mod webview2;
 
 use std::time::Duration;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{DragDropEvent, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use options::StartupOptions;
 use session::{AppState, CloseGuard};
@@ -77,6 +80,14 @@ fn main() {
     let (width, height) = options.window_size();
     let is_bench = options.bench.is_some();
     let is_app_mode = !is_bench && options.document.is_none() && options.epub.is_none();
+    let enable_single_instance = is_app_mode && !options.e2e;
+    let instance_tag = single_instance::instance_tag(options.library.as_deref());
+    if enable_single_instance && !options.open_files.is_empty() {
+        let resolved = single_instance::resolve_cli_paths(&options.open_files);
+        if single_instance::try_forward(&instance_tag, &resolved) {
+            std::process::exit(0);
+        }
+    }
 
     let result = tauri::Builder::default()
         .manage(AppState::new(options))
@@ -135,6 +146,18 @@ fn main() {
             shelf::library_reconcile,
             shell_ops::reveal_book_in_explorer,
             shell_ops::copy_books_to_clipboard,
+            bookmarks::bookmarks_list,
+            bookmarks::bookmark_toggle,
+            bookmarks::bookmark_add,
+            bookmarks::bookmark_update_label,
+            bookmarks::bookmark_remove,
+            ephemeral::open_standalone_file,
+            ephemeral::drain_pending_standalone_files,
+            ephemeral::close_ephemeral,
+            ephemeral::reveal_ephemeral_in_explorer,
+            ephemeral::copy_ephemeral_to_clipboard,
+            ephemeral::add_ephemeral_folder_to_library,
+            ephemeral::e2e_open_standalone_file,
             taxonomy::taxonomy,
             taxonomy::category_create,
             taxonomy::category_rename,
@@ -222,11 +245,32 @@ fn main() {
             if is_app_mode && let Err(error) = titlebar::install(&window) {
                 eprintln!("custom titlebar setup failed: {error}");
             }
+            if enable_single_instance {
+                single_instance::start_listener(app.handle().clone(), instance_tag);
+            }
             if is_app_mode {
                 let close_window = window.clone();
                 let app_handle = app.handle().clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                window.on_window_event(move |event| match event {
+                    WindowEvent::DragDrop(drag) => match drag {
+                        DragDropEvent::Enter { paths, .. } => {
+                            let supported = paths
+                                .iter()
+                                .any(|p| ephemeral::is_supported_book_extension(p));
+                            if supported {
+                                let _ = close_window.emit(ephemeral::STANDALONE_DRAG_STATE, true);
+                            }
+                        }
+                        DragDropEvent::Drop { paths, .. } => {
+                            let _ = close_window.emit(ephemeral::STANDALONE_DRAG_STATE, false);
+                            ephemeral::open_paths_from_host(&app_handle, paths);
+                        }
+                        DragDropEvent::Leave => {
+                            let _ = close_window.emit(ephemeral::STANDALONE_DRAG_STATE, false);
+                        }
+                        _ => {}
+                    },
+                    WindowEvent::CloseRequested { api, .. } => {
                         let guard = app_handle.state::<CloseGuard>();
                         if guard.intercept_once() {
                             api.prevent_close();
@@ -242,12 +286,14 @@ fn main() {
                                     fallback_handle.state::<annotations::CharCache>().clear();
                                     book::close(&fallback_handle.state::<book::BookState>());
                                     state.release_flow_client();
+                                    state.ephemeral.clear_all();
                                     state.shelf.set_reading(false);
                                     let _ = fallback_window.close();
                                 }
                             });
                         }
                     }
+                    _ => {}
                 });
             }
             Ok(())
@@ -263,6 +309,7 @@ fn main() {
                 state.release_flow_client();
                 book::close(&handle.state::<book::BookState>());
                 handle.state::<annotations::CharCache>().clear();
+                state.ephemeral.clear_all();
                 // And the OCR's, with the quotes it was reading.
                 state.ocr.shutdown();
                 // And the indexer and the covers, finishing what they are writing.

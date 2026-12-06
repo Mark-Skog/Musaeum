@@ -12,6 +12,7 @@
 pub mod anchoring;
 pub mod annotations;
 mod batch;
+pub mod bookmarks;
 mod cache_report;
 pub mod calibre;
 pub mod catalog;
@@ -50,6 +51,11 @@ pub use annotations::{
     SelectorKind,
 };
 pub use batch::{BatchEdit, BatchSummary, MAX_BATCH, Shared};
+pub use bookmarks::{
+    Bookmark, BookmarkId, BookmarkLocationKind, BookmarkTarget, BookmarkToggleOutcome,
+    MAX_BOOKMARK_LABEL_BYTES, MAX_BOOKMARK_LOCATOR_BYTES, NewBookmark, ValidatedBookmarkTarget,
+    default_bookmark_label, validate_bookmark_target,
+};
 pub use cache_report::CacheReport;
 pub use calibre::{
     CalibreBook, CalibreColumn, CalibreFile, CalibreLibrary, CalibreReport, read_calibre,

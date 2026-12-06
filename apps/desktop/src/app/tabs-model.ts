@@ -8,7 +8,13 @@ import type { Tool } from '../compositor/annotator';
 import type { PageTurnStyle } from '../protocol';
 import type { FlowMode } from '../reader/messages';
 import type { ReadingStyle } from '../reader/typography';
-import type { AnnotationKind, BookRow, ReaderTarget } from './api';
+import type {
+  AnnotationKind,
+  BookRow,
+  EphemeralBookInfo,
+  ReaderTarget,
+  StandaloneOpenOutcome,
+} from './api';
 
 export const HOME_TAB_ID = 'home' as const;
 export type HomeTabId = typeof HOME_TAB_ID;
@@ -61,6 +67,7 @@ export interface ReaderTabSnapshot {
   readonly style?: ReadingStyle;
   // Auxiliary reader panels & search/filter state
   readonly tocOpen?: boolean;
+  readonly bookmarksOpen?: boolean;
   readonly annotationsOpen?: boolean;
   readonly annotationSearch?: string;
   readonly annotationFilterColors?: readonly string[];
@@ -135,15 +142,19 @@ export function resolveFixedSnapshotZoom(snapshot: ReaderTabSnapshot | undefined
 }
 
 export interface BookTab {
-  /** Stable unique tab identifier (`doc:<documentId>`). */
+  /** Stable unique tab identifier (`doc:<documentId>` or `eph:<ephemeralId>`). */
   readonly id: string;
-  /** Canonical open-book identifier (`BookRow.documentId`). */
+  /** Canonical open-book identifier (`BookRow.documentId`, negative for ephemeral tabs). */
   readonly documentId: number;
-  /** Canonical library work identifier (`BookRow.workId`). */
+  /** Canonical library work identifier (`BookRow.workId`, `0` for ephemeral tabs). */
   readonly workId: number;
   readonly title: string;
   readonly format?: string;
-  /** Full `BookRow` descriptor when opened from the library. */
+  /** Opaque host-minted handle when opened as a standalone ephemeral file outside the library. */
+  readonly ephemeralId?: string;
+  /** Standalone descriptor when `ephemeralId` is present. */
+  readonly ephemeral?: EphemeralBookInfo;
+  /** Full `BookRow` descriptor when opened from the library (or synthetic row for ephemeral). */
   readonly book?: BookRow;
   /** Optional deep-link destination (e.g. full-text search match) for the current open request. */
   readonly target: ReaderTarget | null;
@@ -170,6 +181,37 @@ export interface TabsState {
 /** Deterministic tab identifier for a library document. */
 export function bookTabId(documentId: number): string {
   return `doc:${documentId}`;
+}
+
+/** Deterministic tab identifier for a standalone ephemeral file. */
+export function ephemeralTabId(ephemeralId: string): string {
+  return `eph:${ephemeralId}`;
+}
+
+/** Whether `tab` represents a standalone ephemeral file rather than a watched library book. */
+export function isEphemeralTab(tab: BookTab): boolean {
+  return tab.ephemeralId !== undefined;
+}
+
+/** Builds a synthetic `BookRow` so `ReaderView` can render an ephemeral standalone file cleanly. */
+export function ephemeralToBookRow(info: EphemeralBookInfo): BookRow {
+  return {
+    documentId: info.documentId,
+    workId: 0,
+    title: info.title,
+    creators: info.creators,
+    layout: info.layout,
+    format: info.format,
+    instanceId: 0,
+    revisionId: 0,
+    folderId: 0,
+    path: info.fileName,
+    state: 'present',
+    blake3: null,
+    size: info.size,
+    progress: null,
+    lastReadAt: null,
+  };
 }
 
 /** Creates the initial tab state with only the immutable Home tab active. */
@@ -218,7 +260,9 @@ export function openBookTab(
     row !== undefined && (row.title !== input.title || row.workId !== input.workId)
       ? { ...row, title: input.title, workId: input.workId }
       : row;
-  const existingIndex = state.bookTabs.findIndex((tab) => tab.documentId === input.documentId);
+  const existingIndex = state.bookTabs.findIndex(
+    (tab) => tab.ephemeralId === undefined && tab.documentId === input.documentId,
+  );
 
   if (existingIndex >= 0) {
     const current = state.bookTabs[existingIndex];
@@ -283,6 +327,114 @@ export function openBookTab(
     bookTabs: [...state.bookTabs, created],
     activeTabId: id,
   };
+}
+
+/**
+ * Opens or focuses an ephemeral standalone book tab keyed by its host-minted `ephemeralId`.
+ */
+export function openEphemeralTab(state: TabsState, info: EphemeralBookInfo): TabsState {
+  const existingIndex = state.bookTabs.findIndex((tab) => tab.ephemeralId === info.ephemeralId);
+  if (existingIndex >= 0) {
+    const current = state.bookTabs[existingIndex];
+    const nextProgress = current.book?.progress ?? null;
+    const nextBook: BookRow = {
+      ...ephemeralToBookRow(info),
+      progress: nextProgress,
+    };
+    const changed =
+      current.title !== info.title ||
+      current.format !== info.format ||
+      current.ephemeral !== info;
+    const nextTabs = changed
+      ? state.bookTabs.map((tab, idx) =>
+          idx === existingIndex
+            ? {
+                ...tab,
+                title: info.title,
+                format: info.format,
+                ephemeral: info,
+                book: nextBook,
+              }
+            : tab,
+        )
+      : state.bookTabs;
+    if (!changed && state.activeTabId === current.id) {
+      return state;
+    }
+    return {
+      ...state,
+      bookTabs: nextTabs,
+      activeTabId: current.id,
+    };
+  }
+
+  const id = ephemeralTabId(info.ephemeralId);
+  const created: BookTab = {
+    id,
+    documentId: info.documentId,
+    workId: 0,
+    title: info.title,
+    format: info.format,
+    ephemeralId: info.ephemeralId,
+    ephemeral: info,
+    book: ephemeralToBookRow(info),
+    target: null,
+    targetSeq: 0,
+  };
+  return {
+    ...state,
+    bookTabs: [...state.bookTabs, created],
+    activeTabId: id,
+  };
+}
+
+/**
+ * Opens one or more standalone outcomes (library deduplications and/or ephemeral tabs) while
+ * activating only the first item so at most 1 reader session starts.
+ */
+export function openStandaloneOutcomes(
+  state: TabsState,
+  outcomes: readonly StandaloneOpenOutcome[],
+): TabsState {
+  if (outcomes.length === 0) {
+    return state;
+  }
+  let next = state;
+  let firstTabId: TabId | null = null;
+  for (const outcome of outcomes) {
+    if (outcome.kind === 'library_book') {
+      next = openBookTab(next, outcome.book, null);
+      if (firstTabId === null) {
+        firstTabId = bookTabId(outcome.book.documentId);
+      }
+    } else {
+      next = openEphemeralTab(next, outcome.book);
+      if (firstTabId === null) {
+        firstTabId = ephemeralTabId(outcome.book.ephemeralId);
+      }
+    }
+  }
+  return firstTabId !== null ? activateTab(next, firstTabId) : next;
+}
+
+/** Returns any `ephemeralId`s that were open in `before` and closed in `after`. */
+export function closedEphemeralIds(before: TabsState, after: TabsState): string[] {
+  if (before.bookTabs.length === 0) {
+    return [];
+  }
+  const surviving = new Set<string>();
+  for (const tab of after.bookTabs) {
+    if (tab.ephemeralId !== undefined) {
+      surviving.add(tab.ephemeralId);
+    }
+  }
+  const closed: string[] = [];
+  for (const tab of before.bookTabs) {
+    if (tab.ephemeralId !== undefined && !surviving.has(tab.ephemeralId)) {
+      closed.push(tab.ephemeralId);
+    }
+  }
+  return closed;
 }
 
 /**
@@ -511,7 +663,7 @@ export function selectTabByIndex(state: TabsState, shortcutDigit: number): TabsS
 
 /** Closes any open tabs belonging to a deleted/removed `workId`. */
 export function closeTabsForWork(state: TabsState, workId: number): TabsState {
-  return closeTabsWhere(state, (tab) => tab.workId === workId);
+  return closeTabsWhere(state, (tab) => tab.ephemeralId === undefined && tab.workId === workId);
 }
 
 /** Closes any open tabs belonging to any `workId` in `workIds`. */
@@ -519,12 +671,15 @@ export function closeTabsForWorks(state: TabsState, workIds: ReadonlySet<number>
   if (workIds.size === 0) {
     return state;
   }
-  return closeTabsWhere(state, (tab) => workIds.has(tab.workId));
+  return closeTabsWhere(state, (tab) => tab.ephemeralId === undefined && workIds.has(tab.workId));
 }
 
 /** Closes an open tab for a specific `documentId`. */
 export function closeTabForDocument(state: TabsState, documentId: number): TabsState {
-  return closeTabsWhere(state, (tab) => tab.documentId === documentId);
+  return closeTabsWhere(
+    state,
+    (tab) => tab.ephemeralId === undefined && tab.documentId === documentId,
+  );
 }
 
 /** Closes all open book tabs and returns focus to the permanent Home tab (e.g. when switching libraries). */
@@ -574,7 +729,11 @@ export function closeTabsForFolders(state: TabsState, folderIds: ReadonlySet<num
   if (folderIds.size === 0) {
     return state;
   }
-  return closeTabsWhere(state, (tab) => tab.book !== undefined && folderIds.has(tab.book.folderId));
+  return closeTabsWhere(
+    state,
+    (tab) =>
+      tab.ephemeralId === undefined && tab.book !== undefined && folderIds.has(tab.book.folderId),
+  );
 }
 
 /** Synchronizes open tab titles when a work's title is edited in the Library Inspector. */
@@ -585,7 +744,7 @@ export function updateWorkTitleInTabs(state: TabsState, workId: number, nextTitl
   }
   let changed = false;
   const nextBookTabs = state.bookTabs.map((tab) => {
-    if (tab.workId !== workId) {
+    if (tab.ephemeralId !== undefined || tab.workId !== workId) {
       return tab;
     }
     const nextBook = tab.book !== undefined && tab.book.title !== trimmed ? { ...tab.book, title: trimmed } : tab.book;
@@ -616,6 +775,9 @@ export function mergeWorksInTabs(
   const title = keptTitle?.trim();
   let changed = false;
   const nextBookTabs = state.bookTabs.map((tab) => {
+    if (tab.ephemeralId !== undefined) {
+      return tab;
+    }
     const affected = tab.workId === keepWorkId || merged.has(tab.workId);
     if (!affected) {
       return tab;
