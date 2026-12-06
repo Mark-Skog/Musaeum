@@ -175,18 +175,22 @@ pub fn preferences_set(
             return Err(tr!(PreferenceOcrUnknown, code = unknown));
         }
     }
+    let before = state.preferences.current();
     let updated = state.preferences.update(&patch)?;
-    if patch.ocr_languages.is_some() {
+    if patch.ocr_languages.is_some() && updated.ocr_languages != before.ocr_languages {
         state.ocr.choose_languages(&updated.ocr_languages);
     }
     if patch.theme.is_some()
+        && updated.theme != before.theme
         && let Some(window) = app.get_webview_window("main")
     {
         // The title bar follows the page's colors at once.
         let _ = window.set_theme(window_theme(updated.theme));
     }
     let answer = view(&state);
-    let _ = app.emit(PREFERENCES_CHANGED, &answer);
+    if updated != before {
+        let _ = app.emit(PREFERENCES_CHANGED, &answer);
+    }
     Ok(answer)
 }
 

@@ -18,6 +18,7 @@ import {
   closeTabsToRight,
   createInitialTabsState,
   deriveFixedFitMode,
+  deriveTabColorSettings,
   deriveTabPageTurn,
   ephemeralTabId,
   HOME_TAB_ID,
@@ -36,6 +37,7 @@ import {
   resolveFixedSnapshotZoom,
   resolveRestoredTurnStyle,
   selectTabByIndex,
+  setTabColorOverrides,
   setTabSnapshot,
   updateWorkTitleInTabs,
 } from './tabs-model';
@@ -484,5 +486,88 @@ describe('tabs-model pure state machine', () => {
     // Closing all tabs reports surviving ephemeralId B for cleanup
     const afterCloseAll = closeAllBookTabs(afterCloseA);
     expect(closedEphemeralIds(afterCloseA, afterCloseAll)).toEqual([ephB.ephemeralId]);
+  });
+
+  it('resolves and preserves per-tab pageColorFilter, pageContrast, and scanGamma overrides in ReaderTabSnapshot', () => {
+    // Pure resolution layering overrides over global preferences with clamping
+    const defaults = deriveTabColorSettings({});
+    expect(defaults).toEqual({
+      pageColorFilter: 'none',
+      pageContrast: 1.0,
+      scanGamma: 1.0,
+      overrides: {},
+    });
+
+    const layered = deriveTabColorSettings({
+      globalFilter: 'sepia',
+      globalContrast: 1.15,
+      globalGamma: 1.1,
+      filterOverride: 'dark',
+      contrastOverride: 2.5, // clamped to 1.8
+      gammaOverride: null, // inherits global 1.1
+    });
+    expect(layered).toEqual({
+      pageColorFilter: 'dark',
+      pageContrast: 1.8,
+      scanGamma: 1.1,
+      overrides: {
+        pageColorFilter: 'dark',
+        pageContrast: 1.8,
+      },
+    });
+
+    let state = createInitialTabsState();
+    state = openBookTab(state, sampleBook(7, 'Principia', 'pdf', 70));
+    state = setTabSnapshot(state, bookTabId(7), {
+      layout: 'fixed',
+      page: 88,
+      zoom: 1.5,
+      fitMode: 'manual',
+    });
+
+    // Apply per-tab color overrides without losing page / zoom / fitMode
+    state = setTabColorOverrides(
+      state,
+      bookTabId(7),
+      { pageColorFilter: 'dark', pageContrast: 1.35, scanGamma: 0.85 },
+      { pageColorFilter: 'none', pageContrast: 1.0, scanGamma: 1.0 },
+    );
+    expect(state.bookTabs[0].snapshot).toMatchObject({
+      layout: 'fixed',
+      page: 88,
+      zoom: 1.5,
+      fitMode: 'manual',
+      pageColorFilter: 'dark',
+      pageContrast: 1.35,
+      scanGamma: 0.85,
+      pageColorFilterOverride: 'dark',
+      pageContrastOverride: 1.35,
+      scanGammaOverride: 0.85,
+    });
+
+    // Work title updates and tab reordering keep color overrides intact
+    state = openBookTab(state, sampleBook(8, 'Opticks', 'epub', 80));
+    state = updateWorkTitleInTabs(state, 70, 'Principia Mathematica');
+    state = reorderBookTab(state, 0, 1);
+    expect(state.bookTabs[1].snapshot?.pageColorFilterOverride).toBe('dark');
+    expect(state.bookTabs[1].snapshot?.pageContrastOverride).toBe(1.35);
+    expect(state.bookTabs[1].snapshot?.scanGammaOverride).toBe(0.85);
+
+    // Clearing overrides falls back cleanly to global preferences while retaining reading position
+    state = setTabColorOverrides(state, bookTabId(7), null, {
+      pageColorFilter: 'sepia',
+      pageContrast: 1.2,
+      scanGamma: 1.1,
+    });
+    expect(state.bookTabs[1].snapshot).toMatchObject({
+      page: 88,
+      zoom: 1.5,
+      pageColorFilter: 'sepia',
+      pageContrast: 1.2,
+      scanGamma: 1.1,
+    });
+    expect(state.bookTabs[1].snapshot?.pageColorFilterOverride).toBeUndefined();
+    expect(state.bookTabs[1].snapshot?.pageContrastOverride).toBeUndefined();
+    expect(state.bookTabs[1].snapshot?.scanGammaOverride).toBeUndefined();
   });
 });

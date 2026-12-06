@@ -445,6 +445,24 @@ export class PageFboPool {
     }
   }
 
+  /**
+   * Invalidates all cached page FBO contents (e.g. when `pageColorFilter`, `pageContrast`, or
+   * `scanGamma` changes) without leaking or reallocating GPU textures, forcing the next curl frame
+   * to re-render filtered surfaces while preserving the 2-second idle VRAM release schedule.
+   */
+  invalidateAll(): void {
+    if (this.destroyed) {
+      return;
+    }
+    for (let i = 0; i < MAX_PAGE_FBO_SLOTS; i++) {
+      const entry = this.slots[i];
+      if (entry !== null) {
+        entry.pageIndex = -1;
+        entry.revisionKey = '';
+      }
+    }
+  }
+
   /** Explicitly deletes 100% of allocated `WebGLTexture` and `WebGLFramebuffer` objects. */
   destroy(): void {
     if (this.destroyed) {
@@ -680,7 +698,7 @@ export function captureSpreadFbos(
       width: vpW / dpr,
       height: vpH / dpr,
     };
-    const revisionKey = `${pageIndex}:t${cache.pageRevision(pageIndex)}:a${annotator.pageOverlayRevision(pageIndex)}`;
+    const revisionKey = `${pageIndex}:t${cache.pageRevision(pageIndex)}:a${annotator.pageOverlayRevision(pageIndex)}:c${renderer.colorFilterKey}`;
 
     if (overlayMode) {
       const resident = renderer.pageFboPool.findResidentSlot(

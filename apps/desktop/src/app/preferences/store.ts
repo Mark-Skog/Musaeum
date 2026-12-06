@@ -10,7 +10,16 @@
 import { listen } from '@tauri-apps/api/event';
 import { useSyncExternalStore } from 'react';
 
-import { api, type PreferencesPatch, type PreferencesView } from '../api';
+import {
+  api,
+  clampPageContrast,
+  clampScanGamma,
+  DEFAULT_PAGE_COLOR_SETTINGS,
+  isPageColorFilter,
+  type PageColorSettings,
+  type PreferencesPatch,
+  type PreferencesView,
+} from '../api';
 import { isLocale, setLocale } from '../i18n';
 
 let view: PreferencesView | null = null;
@@ -88,6 +97,19 @@ export async function updatePreferences(patch: PreferencesPatch): Promise<Prefer
 /** Every preference as it is now, or null before they are read. */
 export function currentPreferences(): PreferencesView | null {
   return view;
+}
+
+/** Global reading-surface color filter settings as currently kept in `Preferences`. */
+export function currentPageColorSettings(): PageColorSettings {
+  const prefs = view?.preferences;
+  if (prefs === undefined) {
+    return DEFAULT_PAGE_COLOR_SETTINGS;
+  }
+  return {
+    pageColorFilter: isPageColorFilter(prefs.pageColorFilter) ? prefs.pageColorFilter : 'none',
+    pageContrast: clampPageContrast(prefs.pageContrast),
+    scanGamma: clampScanGamma(prefs.scanGamma),
+  };
 }
 
 function subscribe(listener: () => void): () => void {

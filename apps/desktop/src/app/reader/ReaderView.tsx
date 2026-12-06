@@ -25,14 +25,24 @@ import {
 } from 'react-aria-components';
 
 import type { RegionSelection, Tool } from '../../compositor/annotator';
+import { deriveBackdropCssColor } from '../../compositor/color-filter';
 import type { ReaderStatus } from '../../compositor/messages';
 import { dehyphenate, dehyphenateQuote } from '../../dehyphenate';
 import { FixedReader } from '../../fixed/fixed-reader';
-import { type SavedReadingState, type StartupOptions } from '../../protocol';
+import {
+  PAGE_CONTRAST_DEFAULT,
+  type PageColorFilter,
+  type PageColorSettings,
+  type SavedReadingState,
+  SCAN_GAMMA_DEFAULT,
+  type StartupOptions,
+} from '../../protocol';
 import { enqueueReaderCloseTask, isAbortError } from '../../reader-session-lock';
 import type { FlowMode, Shortcut } from '../../reader/messages';
 import {
+  colorFilterForFlowTheme,
   DEFAULT_STYLE,
+  flowThemeForColorFilter,
   isReadingStyle,
   LINE_HEIGHTS,
   MAX_SIZE,
@@ -83,7 +93,9 @@ import { isMotionReduced, onMotionChange, usePreferences } from '../preferences/
 import type { ExchangeAction, ExchangeOutcome } from '../exchange';
 import {
   deriveFixedFitMode,
+  deriveTabColorSettings,
   deriveTabPageTurn,
+  type PageColorOverrides,
   type ReaderTabSnapshot,
   resolveFixedSnapshotZoom,
 } from '../tabs-model';
@@ -604,13 +616,60 @@ export function ReaderView({
   const isEphemeral = ephemeralId !== undefined;
   const { openContextMenu } = useContextMenu();
   const prefsView = usePreferences();
+  const hasGlobalPrefs = prefsView !== null;
   const globalTurnStyle: PageTurnStyle = prefsView?.preferences.pageTurnStyle ?? 'curl';
+  const globalColorFilter: PageColorFilter =
+    prefsView?.preferences.pageColorFilter ??
+    (snapshot?.pageColorFilter !== undefined ? snapshot.pageColorFilter : 'none');
+  const globalPageContrast: number =
+    prefsView?.preferences.pageContrast ?? snapshot?.pageContrast ?? PAGE_CONTRAST_DEFAULT;
+  const globalScanGamma: number =
+    prefsView?.preferences.scanGamma ?? snapshot?.scanGamma ?? SCAN_GAMMA_DEFAULT;
   const [, setMotionTick] = useState(0);
   const [tabTurnOverride, setTabTurnOverride] = useState<boolean | null>(
     () => snapshot?.pageTurnOverride ?? null,
   );
+  const [tabColorOverrides, setTabColorOverridesState] = useState<PageColorOverrides>(() => ({
+    ...(snapshot?.pageColorFilterOverride !== undefined
+      ? { pageColorFilter: snapshot.pageColorFilterOverride }
+      : {}),
+    ...(snapshot?.pageContrastOverride !== undefined
+      ? { pageContrast: snapshot.pageContrastOverride }
+      : {}),
+    ...(snapshot?.scanGammaOverride !== undefined
+      ? { scanGamma: snapshot.scanGammaOverride }
+      : {}),
+  }));
+  const effectiveColor = useMemo(
+    () =>
+      deriveTabColorSettings({
+        globalFilter: globalColorFilter,
+        globalContrast: globalPageContrast,
+        globalGamma: globalScanGamma,
+        filterOverride: tabColorOverrides.pageColorFilter ?? null,
+        contrastOverride: tabColorOverrides.pageContrast ?? null,
+        gammaOverride: tabColorOverrides.scanGamma ?? null,
+      }),
+    [globalColorFilter, globalPageContrast, globalScanGamma, tabColorOverrides],
+  );
   const liveTurnRef = useRef({ globalTurnStyle, tabTurnOverride });
   liveTurnRef.current = { globalTurnStyle, tabTurnOverride };
+  const liveColorRef = useRef({
+    hasGlobalPrefs,
+    globalColorFilter,
+    globalPageContrast,
+    globalScanGamma,
+    tabColorOverrides,
+    effectiveColor,
+  });
+  liveColorRef.current = {
+    hasGlobalPrefs,
+    globalColorFilter,
+    globalPageContrast,
+    globalScanGamma,
+    tabColorOverrides,
+    effectiveColor,
+  };
   const kind = book.layout;
   const initialSnapshotRef = useRef<ReaderTabSnapshot | undefined>(snapshot);
   const hasOpenedLiveRef = useRef(false);
@@ -657,9 +716,18 @@ export function ReaderView({
         }
       : null,
   );
-  const [style, setStyle] = useState<ReadingStyle | null>(() =>
-    kind === 'flow' && snapshot?.layout === 'flow' && snapshot.style !== undefined ? snapshot.style : null,
-  );
+  const [style, setStyle] = useState<ReadingStyle | null>(() => {
+    if (kind !== 'flow' || snapshot?.layout !== 'flow' || snapshot.style === undefined) {
+      return null;
+    }
+    if (snapshot.pageColorFilterOverride !== undefined) {
+      return { ...snapshot.style, theme: flowThemeForColorFilter(snapshot.pageColorFilterOverride) };
+    }
+    if (hasGlobalPrefs) {
+      return { ...snapshot.style, theme: flowThemeForColorFilter(globalColorFilter) };
+    }
+    return snapshot.style;
+  });
   const [toc, setToc] = useState<NavPoint[]>([]);
   /** A fixed-layout document's table of contents, from its outline, once it was read. */
   const [outline, setOutline] = useState<OutlineItem[] | null>(null);
@@ -853,11 +921,96 @@ export function ReaderView({
     }
   }, [globalTurnStyle, kind]);
 
+  // Changing `pageColorFilter`, `pageContrast`, or `scanGamma` in Preferences updates open fixed
+  // and flowing tabs live (clearing only the modified per-tab override dimension).
+  const prevGlobalColorRef = useRef({
+    hasGlobalPrefs,
+    filter: globalColorFilter,
+    contrast: globalPageContrast,
+    gamma: globalScanGamma,
+  });
+  useEffect(() => {
+    const prev = prevGlobalColorRef.current;
+    const filterChanged = prev.filter !== globalColorFilter;
+    const contrastChanged = Math.abs(prev.contrast - globalPageContrast) > 1e-6;
+    const gammaChanged = Math.abs(prev.gamma - globalScanGamma) > 1e-6;
+    const prefsJustLoaded = !prev.hasGlobalPrefs && hasGlobalPrefs;
+    if (!filterChanged && !contrastChanged && !gammaChanged && !prefsJustLoaded) {
+      return;
+    }
+    prevGlobalColorRef.current = {
+      hasGlobalPrefs,
+      filter: globalColorFilter,
+      contrast: globalPageContrast,
+      gamma: globalScanGamma,
+    };
+
+    const currentOverrides = liveColorRef.current.tabColorOverrides;
+    const nextOverrides: PageColorOverrides = prev.hasGlobalPrefs
+      ? {
+          ...(filterChanged || currentOverrides.pageColorFilter === undefined
+            ? {}
+            : { pageColorFilter: currentOverrides.pageColorFilter }),
+          ...(contrastChanged || currentOverrides.pageContrast === undefined
+            ? {}
+            : { pageContrast: currentOverrides.pageContrast }),
+          ...(gammaChanged || currentOverrides.scanGamma === undefined
+            ? {}
+            : { scanGamma: currentOverrides.scanGamma }),
+        }
+      : currentOverrides;
+    if (prev.hasGlobalPrefs) {
+      setTabColorOverridesState(nextOverrides);
+    }
+
+    const nextRes = deriveTabColorSettings({
+      globalFilter: globalColorFilter,
+      globalContrast: globalPageContrast,
+      globalGamma: globalScanGamma,
+      filterOverride: nextOverrides.pageColorFilter ?? null,
+      contrastOverride: nextOverrides.pageContrast ?? null,
+      gammaOverride: nextOverrides.scanGamma ?? null,
+    });
+    fixed.current?.setColorSettings(nextRes);
+
+    if (kind === 'flow') {
+      const wantedTheme = flowThemeForColorFilter(nextRes.pageColorFilter);
+      setStyle((curr) => {
+        if (curr === null || curr.theme === wantedTheme) {
+          return curr;
+        }
+        const updatedStyle: ReadingStyle = { ...curr, theme: wantedTheme };
+        flow.current?.setStyle(updatedStyle);
+        return updatedStyle;
+      });
+    }
+  }, [hasGlobalPrefs, globalColorFilter, globalPageContrast, globalScanGamma, kind]);
+
   const buildCurrentSnapshot = useCallback((): ReaderTabSnapshot | undefined => {
     const ui = liveUiRef.current;
     const turn = liveTurnRef.current;
+    const color = liveColorRef.current.effectiveColor;
+    const hasColorOverride =
+      color.overrides.pageColorFilter !== undefined ||
+      color.overrides.pageContrast !== undefined ||
+      color.overrides.scanGamma !== undefined;
+    const colorFields = {
+      pageColorFilter: color.pageColorFilter,
+      pageContrast: color.pageContrast,
+      scanGamma: color.scanGamma,
+      ...(color.overrides.pageColorFilter !== undefined
+        ? { pageColorFilterOverride: color.overrides.pageColorFilter }
+        : {}),
+      ...(color.overrides.pageContrast !== undefined
+        ? { pageContrastOverride: color.overrides.pageContrast }
+        : {}),
+      ...(color.overrides.scanGamma !== undefined
+        ? { scanGammaOverride: color.overrides.scanGamma }
+        : {}),
+    };
     const filter = annotFilterRef.current;
     const panelFields = {
+      ...colorFields,
       tocOpen: ui.tocOpen,
       bookmarksOpen: ui.bookmarksOpen,
       annotationsOpen: ui.panelOpen,
@@ -873,8 +1026,14 @@ export function ReaderView({
       // switches away while the reader is still opening asynchronously.
       const prior = initialSnapshotRef.current;
       if (prior !== undefined) {
+        const {
+          pageColorFilterOverride: _pf,
+          pageContrastOverride: _pc,
+          scanGammaOverride: _pg,
+          ...restPrior
+        } = prior;
         return {
-          ...prior,
+          ...restPrior,
           ...(turn.tabTurnOverride !== null ? { pageTurnOverride: turn.tabTurnOverride } : {}),
           ...(kind === 'fixed' ? { tool: ui.tool, snap: ui.snap } : {}),
           ...panelFields,
@@ -885,6 +1044,7 @@ export function ReaderView({
         ui.bookmarksOpen ||
         ui.panelOpen ||
         turn.tabTurnOverride !== null ||
+        hasColorOverride ||
         filter.query !== '' ||
         filter.colors.length > 0 ||
         filter.kind !== 'all' ||
@@ -1092,12 +1252,27 @@ export function ReaderView({
       .setting<unknown>(STYLE_SETTING)
       .then((value) => {
         if (active) {
-          setStyle(isReadingStyle(value) ? value : DEFAULT_STYLE);
+          const base = isReadingStyle(value) ? value : DEFAULT_STYLE;
+          const colorNow = liveColorRef.current;
+          const syncedTheme =
+            colorNow.tabColorOverrides.pageColorFilter !== undefined
+              ? flowThemeForColorFilter(colorNow.tabColorOverrides.pageColorFilter)
+              : colorNow.hasGlobalPrefs
+                ? flowThemeForColorFilter(colorNow.globalColorFilter)
+                : base.theme;
+          setStyle({ ...base, theme: syncedTheme });
         }
       })
       .catch(() => {
         if (active) {
-          setStyle(DEFAULT_STYLE);
+          const colorNow = liveColorRef.current;
+          const syncedTheme =
+            colorNow.tabColorOverrides.pageColorFilter !== undefined
+              ? flowThemeForColorFilter(colorNow.tabColorOverrides.pageColorFilter)
+              : colorNow.hasGlobalPrefs
+                ? flowThemeForColorFilter(colorNow.globalColorFilter)
+                : DEFAULT_STYLE.theme;
+          setStyle({ ...DEFAULT_STYLE, theme: syncedTheme });
         }
       });
     return () => {
@@ -1169,6 +1344,7 @@ export function ReaderView({
       canvas.className = 'reader-canvas';
       container.append(canvas);
       const initialFixed = fixedStateFromSnapshot(snapAtOpen);
+      const initialColors: PageColorSettings = liveColorRef.current.effectiveColor;
       FixedReader.open({
         options,
         canvas,
@@ -1178,6 +1354,7 @@ export function ReaderView({
         ...(initialFixed !== null ? { initialState: initialFixed } : {}),
         pageTurnStyle: openTurn.effectiveStyle,
         animationPreference: openTurn.animationPreference,
+        colorSettings: initialColors,
         shortcuts: false,
         bench: null,
         signal: abort.signal,
@@ -1274,6 +1451,14 @@ export function ReaderView({
             if (!wantedSnap) {
               reader.setSnap(wantedSnap);
             }
+            const latestColors = liveColorRef.current.effectiveColor;
+            if (
+              latestColors.pageColorFilter !== initialColors.pageColorFilter ||
+              Math.abs(latestColors.pageContrast - initialColors.pageContrast) > 1e-6 ||
+              Math.abs(latestColors.scanGamma - initialColors.scanGamma) > 1e-6
+            ) {
+              reader.setColorSettings(latestColors);
+            }
             if (!isEphemeral) {
               api
                 .fixedAnnotations(session.id)
@@ -1334,6 +1519,7 @@ export function ReaderView({
       };
     }
 
+    const resolvedFlowStyle = style ?? DEFAULT_STYLE;
     const flowRestore =
       snapAtOpen?.layout === 'flow'
         ? {
@@ -1342,7 +1528,7 @@ export function ReaderView({
             mode: snapAtOpen.mode,
             animated: openTurn.animationPreference,
             pageTurnStyle: openTurn.effectiveStyle,
-            style: snapAtOpen.style ?? style ?? DEFAULT_STYLE,
+            style: resolvedFlowStyle,
           }
         : undefined;
 
@@ -1430,6 +1616,15 @@ export function ReaderView({
           return;
         }
         flow.current = reader;
+        const latestColor = liveColorRef.current;
+        if (latestColor.hasGlobalPrefs || latestColor.tabColorOverrides.pageColorFilter !== undefined) {
+          const wantedTheme = flowThemeForColorFilter(latestColor.effectiveColor.pageColorFilter);
+          if (reader.currentStyle.theme !== wantedTheme) {
+            const synced = { ...reader.currentStyle, theme: wantedTheme };
+            reader.setStyle(synced);
+            setStyle(synced);
+          }
+        }
         hasOpenedLiveRef.current = true;
         lastFlowStateRef.current = {
           ...lastFlowStateRef.current,
@@ -1692,11 +1887,18 @@ export function ReaderView({
     [kind],
   );
 
-  const changeStyle = useCallback((next: ReadingStyle) => {
-    setStyle(next);
-    flow.current?.setStyle(next);
-    void api.setSetting(STYLE_SETTING, next).catch(() => {});
-  }, []);
+  const changeStyle = useCallback(
+    (next: ReadingStyle) => {
+      if (style !== null && next.theme !== style.theme) {
+        const nextFilter = colorFilterForFlowTheme(next.theme);
+        setTabColorOverridesState((prev) => ({ ...prev, pageColorFilter: nextFilter }));
+      }
+      setStyle(next);
+      flow.current?.setStyle(next);
+      void api.setSetting(STYLE_SETTING, next).catch(() => {});
+    },
+    [style],
+  );
 
   const back = useCallback(async () => {
     await flushAndClose();
@@ -2509,7 +2711,13 @@ export function ReaderView({
               ref={surface}
               tabIndex={-1}
               className={ready ? 'reader-surface is-ready' : 'reader-surface'}
-              style={kind === 'flow' && style !== null ? { background: THEMES[style.theme].background } : undefined}
+              style={
+                kind === 'flow'
+                  ? style !== null
+                    ? { background: THEMES[style.theme].background }
+                    : undefined
+                  : { background: deriveBackdropCssColor(effectiveColor.pageColorFilter) }
+              }
               onContextMenu={(event) => {
                 if (findEditableTarget(event.target) !== null) {
                   return;
@@ -2551,7 +2759,13 @@ export function ReaderView({
             className="reader-loading"
             role="status"
             aria-busy="true"
-            style={kind === 'flow' && style !== null ? { background: THEMES[style.theme].background } : undefined}
+            style={
+              kind === 'flow'
+                ? style !== null
+                  ? { background: THEMES[style.theme].background }
+                  : undefined
+                : { background: deriveBackdropCssColor(effectiveColor.pageColorFilter) }
+            }
           >
             {showLoading ? t('reader.opening') : null}
           </div>

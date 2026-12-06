@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { Annotator } from './annotator';
+import { deriveBackdropColor, deriveFilteredPaperColor } from './color-filter';
 import { evaluateProgrammaticCurl } from './curl-math';
 import { resolveCurlSheets } from './curl-shader';
 import { FramePlanner } from './frame-planner';
@@ -678,6 +679,121 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
     expect(renderer.releaseIdlePageFbos(lastPageFboUse + DEFAULT_PAGE_FBO_IDLE_MS)).toBeGreaterThan(0);
     expect(renderer.pageFboPool.activeSlotCount).toBe(0);
     expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+    renderer.destroy();
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
+
+  it('invalidates cached page FBOs on pageColorFilter / pageContrast / scanGamma changes, syncs filtered paperColor & backdropColor, and preserves 0-byte idle VRAM', () => {
+    const audit = createAuditedMockGl({ canvasWidth: 1400, canvasHeight: 900 });
+    // Let `readPixels` leave pre-filled fallback bytes intact so `sampleBorderPaperColor` reflects `renderer.currentPaperColor`.
+    (audit.gl as unknown as { readPixels: () => void }).readPixels = () => {};
+
+    const widths = new Float32Array([600, 600, 600, 600]);
+    const heights = new Float32Array([800, 800, 800, 800]);
+    const reader = new Reader(
+      { widths, heights, pageLayout: 'TwoPageRight', direction: 'L2R' },
+      { devicePixelRatio: 1, comfortableScale: 1.5, prefersReducedMotion: false, pageTurnStyle: 'curl' },
+      null,
+    );
+    reader.resize(1400, 900);
+    reader.goToPage(1); // Spread 1 ([1, 2])
+
+    const renderer = new TileRenderer(audit.canvas, 64 * 1024 * 1024, () => {}, () => {});
+    const cache = new TileCache(renderer.layers);
+    const planner = new FramePlanner(widths, heights, cache);
+    const annotator = new Annotator(widths, heights, () => {});
+
+    // 1. Initial capture in default `'none'` mode -> white paper `[1, 1, 1]`
+    const initial = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 1, nowMs: 100 },
+      1,
+      2,
+    );
+    expect(initial.currLeft?.rerendered).toBe(true);
+    expect(initial.currRight?.rerendered).toBe(true);
+    expect(initial.currLeft?.slot.paperColor[0]).toBeCloseTo(1, 2);
+    const allocatedTexturesAfterFirst = audit.createdTextures.length;
+
+    // Cache hit when nothing changed
+    const hit = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 2, nowMs: 116 },
+      1,
+      2,
+    );
+    expect(hit.currLeft?.rerendered).toBe(false);
+    expect(hit.currRight?.rerendered).toBe(false);
+
+    // No-op `setColorSettings` returns false and preserves FBO cache
+    expect(
+      renderer.setColorSettings({ pageColorFilter: 'none', pageContrast: 1.0, scanGamma: 1.0 }),
+    ).toBe(false);
+    const stillHit = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 3, nowMs: 132 },
+      1,
+      2,
+    );
+    expect(stillHit.currLeft?.rerendered).toBe(false);
+
+    // 2. Switch to `'dark'` mode -> invalidates cached FBOs in-place (0 leaked/new textures), updates paperColor to ~#161719 charcoal
+    expect(
+      renderer.setColorSettings({ pageColorFilter: 'dark', pageContrast: 1.0, scanGamma: 1.0 }),
+    ).toBe(true);
+    expect(renderer.currentBackdropColor).toEqual(deriveBackdropColor('dark'));
+    const darkExpectedPaper = deriveFilteredPaperColor({
+      pageColorFilter: 'dark',
+      pageContrast: 1.0,
+      scanGamma: 1.0,
+    });
+
+    const darkCapture = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 4, nowMs: 148 },
+      1,
+      2,
+    );
+    expect(darkCapture.currLeft?.rerendered).toBe(true);
+    expect(darkCapture.currRight?.rerendered).toBe(true);
+    expect(audit.createdTextures.length).toBe(allocatedTexturesAfterFirst);
+    expect(darkCapture.currLeft?.slot.paperColor[0]).toBeCloseTo(darkExpectedPaper[0], 2);
+    expect(darkCapture.currLeft?.slot.paperColor[2]).toBeCloseTo(darkExpectedPaper[2], 2);
+
+    // 3. Switch to `'sepia'` mode, then adjust `pageContrast` and `scanGamma` -> each invalidates & re-renders cleanly
+    expect(
+      renderer.setColorSettings({ pageColorFilter: 'sepia', pageContrast: 1.0, scanGamma: 1.0 }),
+    ).toBe(true);
+    const sepiaExpectedPaper = deriveFilteredPaperColor({
+      pageColorFilter: 'sepia',
+      pageContrast: 1.0,
+      scanGamma: 1.0,
+    });
+    const sepiaCapture = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 5, nowMs: 164 },
+      1,
+      2,
+    );
+    expect(sepiaCapture.currLeft?.rerendered).toBe(true);
+    expect(sepiaCapture.currLeft?.slot.paperColor[0]).toBeCloseTo(sepiaExpectedPaper[0], 2);
+    expect(sepiaCapture.currLeft?.slot.paperColor[2]).toBeCloseTo(sepiaExpectedPaper[2], 2);
+
+    expect(
+      renderer.setColorSettings({ pageColorFilter: 'sepia', pageContrast: 1.35, scanGamma: 1.2 }),
+    ).toBe(true);
+    const tonedCapture = renderer.captureSpreadFbos(
+      { reader, widths, heights, cache, planner, annotator, frameNumber: 6, nowMs: 180 },
+      1,
+      2,
+    );
+    expect(tonedCapture.currLeft?.rerendered).toBe(true);
+    expect(audit.createdTextures.length).toBe(allocatedTexturesAfterFirst);
+
+    const geom = evaluateProgrammaticCurl(0.45, 0.75, true, 'forward', false);
+    renderer.renderCurlFrame(tonedCapture, geom);
+
+    // 4. Idle timeout releases all FBO slots down to 0 bytes VRAM, and destroy() leaks 0 GL objects
+    expect(renderer.releaseIdlePageFbos(180 + DEFAULT_PAGE_FBO_IDLE_MS)).toBeGreaterThan(0);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+
     renderer.destroy();
     expect(audit.liveTextureIds()).toEqual([]);
     expect(audit.liveFboIds()).toEqual([]);

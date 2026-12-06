@@ -1568,12 +1568,12 @@ body.app-mode {
 
 .themes .theme-sepia {
   background: #f4ecd8;
-  color: #4a3b28;
+  color: #2b241b;
 }
 
 .themes .theme-dark {
-  background: #1b1c1e;
-  color: #d8d6d1;
+  background: #161719;
+  color: #e4e0d8;
 }
 
 .themes .theme-light {
@@ -3206,6 +3206,12 @@ textarea.text-input {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   text-align: right;
+}
+
+.prefs-tone-actions {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: 2px;
 }
 
 /* Unified context menu (all app surfaces) and non-intrusive clipboard feedback toast. */

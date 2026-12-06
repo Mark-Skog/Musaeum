@@ -3,9 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   BASE_FONT_PX,
   changesLayout,
+  colorFilterForFlowTheme,
   contentCss,
   DEFAULT_STYLE,
+  flowThemeForColorFilter,
   isReadingStyle,
+  THEMES,
   typographyCss,
 } from './typography';
 
@@ -54,5 +57,31 @@ describe('the reading style', () => {
     expect(isReadingStyle({ ...DEFAULT_STYLE, lineHeight: 0.5 })).toBe(false);
     expect(isReadingStyle({ ...DEFAULT_STYLE, family: 'Comic Sans' })).toBe(false);
     expect(isReadingStyle(null)).toBe(false);
+  });
+
+  it('maps pageColorFilter <-> flow Theme cleanly and keeps WCAG AA >= 4.5:1 contrast across all themes', () => {
+    expect(flowThemeForColorFilter('none')).toBe('light');
+    expect(flowThemeForColorFilter('dark')).toBe('dark');
+    expect(flowThemeForColorFilter('sepia')).toBe('sepia');
+    expect(colorFilterForFlowTheme('light')).toBe('none');
+    expect(colorFilterForFlowTheme('dark')).toBe('dark');
+    expect(colorFilterForFlowTheme('sepia')).toBe('sepia');
+
+    const lum = (hex: string): number => {
+      const ch = (at: number): number => {
+        const v = parseInt(hex.slice(at, at + 2), 16) / 255;
+        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * ch(1) + 0.7152 * ch(3) + 0.0722 * ch(5);
+    };
+    const ratio = (a: string, b: string): number => {
+      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+
+    for (const [name, palette] of Object.entries(THEMES)) {
+      expect(ratio(palette.color, palette.background), `${name} text contrast`).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(palette.link, palette.background), `${name} link contrast`).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });

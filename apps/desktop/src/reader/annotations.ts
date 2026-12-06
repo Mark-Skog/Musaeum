@@ -237,16 +237,17 @@ export class FlowAnnotations {
           shape.setAttribute('y', String(rect.bottom - thickness));
           shape.setAttribute('width', String(rect.width));
           shape.setAttribute('height', String(thickness));
-          shape.setAttribute('fill', ink);
+          shape.setAttribute('fill', dark ? fill : ink);
         } else {
           shape.setAttribute('x', String(rect.left));
           shape.setAttribute('y', String(rect.top));
           shape.setAttribute('width', String(rect.width));
           shape.setAttribute('height', String(rect.height));
           shape.setAttribute('fill', fill);
-          // Over light paper, a highlighter: the paper takes the color and the ink stays dark.
-          shape.style.mixBlendMode = dark ? 'normal' : 'multiply';
-          shape.setAttribute('fill-opacity', dark ? '0.35' : '1');
+          // Over light paper, `multiply` tints the paper while keeping dark ink sharp; over dark
+          // charcoal, `screen` tints the background vibrantly without dimming light off-white text.
+          shape.style.mixBlendMode = dark ? 'screen' : 'multiply';
+          shape.setAttribute('fill-opacity', dark ? '0.28' : '1');
         }
         group.append(shape);
       }
@@ -259,7 +260,7 @@ export class FlowAnnotations {
         tab.setAttribute('width', String(size));
         tab.setAttribute('height', String(size));
         tab.setAttribute('rx', String(size * 0.2));
-        tab.setAttribute('fill', ink);
+        tab.setAttribute('fill', dark ? fill : ink);
         group.append(tab);
       }
       element.append(group);

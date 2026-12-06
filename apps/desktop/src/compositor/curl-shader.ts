@@ -615,13 +615,19 @@ export class CurlShaderPipeline {
     geometry: CurlGeometry,
     backdropColor: readonly [number, number, number],
     overlayOnly = false,
+    fallbackPaperColor: readonly [number, number, number] = [1, 1, 1],
   ): void {
     if (this.program === null || this.vao === null || this.dummyTexture === null) {
       return;
     }
     const { gl } = this;
     const sheets = resolveCurlSheets(fbos, geometry, width, height);
-    const paperColor = sheets.front?.slot.paperColor ?? [1, 1, 1];
+    const paperColor =
+      sheets.front?.slot.paperColor ??
+      sheets.back?.slot.paperColor ??
+      sheets.under?.slot.paperColor ??
+      sheets.staticOpposite?.slot.paperColor ??
+      fallbackPaperColor;
     const underRect = rectTuple(sheets.under);
     const oppRect = rectTuple(sheets.staticOpposite);
     const activeA =

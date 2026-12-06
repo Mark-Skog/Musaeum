@@ -4,7 +4,20 @@
  * Windows and macOS both have on an `OffscreenCanvas`; nothing here needs compute.
  */
 
-import { TILE_SIZE } from '../protocol';
+import {
+  DEFAULT_PAGE_COLOR_SETTINGS,
+  normalizePageColorSettings,
+  type PageColorSettings,
+  pageColorSettingsEqual,
+  TILE_SIZE,
+} from '../protocol';
+import {
+  deriveBackdropColor,
+  deriveFilteredPaperColor,
+  formatColorSettingsKey,
+  PAGE_COLOR_FILTER_GLSL,
+  pageColorFilterToUniform,
+} from './color-filter';
 import type { CurlGeometry } from './curl-math';
 import { CurlShaderPipeline } from './curl-shader';
 import type { QuadSink } from './frame-planner';
@@ -44,12 +57,19 @@ in vec2 v_uv;
 flat in float v_layer;
 uniform sampler2DArray u_tiles;
 uniform vec3 u_paper;
+uniform int u_colorFilter;
+uniform float u_pageContrast;
+uniform float u_scanGamma;
 out vec4 o_color;
+${PAGE_COLOR_FILTER_GLSL}
 void main() {
-  // A negative layer marks a plate. Tiles are opaque, so alpha never matters here.
-  o_color = v_layer < 0.0
-    ? vec4(u_paper, 1.0)
-    : vec4(texture(u_tiles, vec3(v_uv, v_layer)).rgb, 1.0);
+  // A negative layer marks a plate (u_paper is already pre-filtered on the CPU).
+  if (v_layer < 0.0) {
+    o_color = vec4(u_paper, 1.0);
+    return;
+  }
+  vec3 raw = texture(u_tiles, vec3(v_uv, v_layer)).rgb;
+  o_color = vec4(applyPageColorFilter(raw, u_colorFilter, u_pageContrast, u_scanGamma), 1.0);
 }`;
 
 const FLOATS_PER_QUAD = 9;
@@ -96,13 +116,36 @@ flat in vec3 v_dark;
 uniform sampler2D u_frame;
 uniform vec2 u_viewport;
 uniform float u_paperLevel;
+uniform int u_colorFilter;
 out vec4 o_color;
 void main() {
   vec3 under = texelFetch(u_frame, ivec2(gl_FragCoord.xy), 0).rgb;
   vec3 paper = textureLod(u_frame, gl_FragCoord.xy / vec2(textureSize(u_frame, 0)), u_paperLevel).rgb;
   float luminance = dot(paper, vec3(0.299, 0.587, 0.114));
   float light = smoothstep(0.30, 0.60, luminance);
-  o_color = vec4(mix(max(under, v_dark), min(under, v_light), light), 1.0);
+  float peakDark = max(v_dark.r, max(v_dark.g, v_dark.b));
+  float peakLight = max(v_light.r, max(v_light.g, v_light.b));
+  vec3 darkMark;
+  if (peakDark <= 1e-5) {
+    darkMark = under;
+  } else if (u_colorFilter == 1) {
+    if (peakDark > peakLight + 1e-4) {
+      darkMark = clamp(under + v_dark * (1.0 - under) * 0.88, 0.0, 1.0);
+    } else {
+      float floorCh = min(v_light.r, min(v_light.g, v_light.b));
+      vec3 chroma = max(v_light - 0.75 * floorCh, vec3(0.0));
+      float peakChroma = max(chroma.r, max(chroma.g, chroma.b));
+      vec3 vivid = peakChroma > 1e-4 ? chroma * (0.36 / peakChroma) : v_dark * 0.45;
+      float vLum = dot(vivid, vec3(0.299, 0.587, 0.114));
+      if (vLum > 0.30) {
+        vivid *= 0.30 / vLum;
+      }
+      darkMark = clamp(under + vivid * (1.0 - under), 0.0, 1.0);
+    }
+  } else {
+    darkMark = max(under, v_dark);
+  }
+  o_color = vec4(mix(darkMark, min(under, v_light), light), 1.0);
 }`;
 
 const FLOATS_PER_MARK = 14;
@@ -113,15 +156,15 @@ const COPY_DARK: readonly [number, number, number] = [0, 0, 0];
 /** The mipmap level whose texels are the paper a mark decides by: 16 by 16 pixels. */
 const PAPER_LEVEL = 4;
 
-/** Matches the white the render worker fills tiles with, so plates never flash. */
-const PAPER_COLOR: readonly [number, number, number] = [1, 1, 1];
-const BACKDROP_COLOR: readonly [number, number, number] = [0.165, 0.165, 0.173];
-
 export class TileRenderer implements QuadSink {
   private readonly gl: WebGL2RenderingContext;
   private readonly quads = new Float32Array(MAX_QUADS * FLOATS_PER_QUAD);
   private quadCount = 0;
   private viewportUniform: WebGLUniformLocation | null = null;
+  private paperUniform: WebGLUniformLocation | null = null;
+  private colorFilterUniform: WebGLUniformLocation | null = null;
+  private pageContrastUniform: WebGLUniformLocation | null = null;
+  private scanGammaUniform: WebGLUniformLocation | null = null;
   private readonly marks = new Float32Array(MAX_MARKS * FLOATS_PER_MARK);
   /** The first mark of every frame is the copy of the tiles, so real marks start at 1. */
   private markCount = 1;
@@ -129,6 +172,7 @@ export class TileRenderer implements QuadSink {
   private frame: WebGLFramebuffer | null = null;
   private frameTexture: WebGLTexture | null = null;
   private markPaperLevelUniform: WebGLUniformLocation | null = null;
+  private markColorFilterUniform: WebGLUniformLocation | null = null;
   /** The paper level the frame texture has, smaller on a canvas too small for the full one. */
   private paperLevel = 0;
   private frameWidth = 0;
@@ -142,6 +186,11 @@ export class TileRenderer implements QuadSink {
   private markBuffer: WebGLBuffer | null = null;
   private markViewportUniform: WebGLUniformLocation | null = null;
   private curlShader: CurlShaderPipeline | null = null;
+  private colorSettings: PageColorSettings = DEFAULT_PAGE_COLOR_SETTINGS;
+  private paperColor: [number, number, number] = deriveFilteredPaperColor(DEFAULT_PAGE_COLOR_SETTINGS);
+  private backdropColor: [number, number, number] = deriveBackdropColor('none');
+  private colorRevision = 0;
+  private colorKey = formatColorSettingsKey(DEFAULT_PAGE_COLOR_SETTINGS);
   private readonly contextListeners = new AbortController();
   private destroyed = false;
   /** Marks dropped because a frame had more than `MAX_MARKS`. Should stay at zero. */
@@ -216,8 +265,11 @@ export class TileRenderer implements QuadSink {
     this.tileProgram = program;
     gl.useProgram(program);
     this.viewportUniform = gl.getUniformLocation(program, 'u_viewport');
+    this.paperUniform = gl.getUniformLocation(program, 'u_paper');
+    this.colorFilterUniform = gl.getUniformLocation(program, 'u_colorFilter');
+    this.pageContrastUniform = gl.getUniformLocation(program, 'u_pageContrast');
+    this.scanGammaUniform = gl.getUniformLocation(program, 'u_scanGamma');
     gl.uniform1i(gl.getUniformLocation(program, 'u_tiles'), 0);
-    gl.uniform3fv(gl.getUniformLocation(program, 'u_paper'), PAPER_COLOR);
 
     const texture = gl.createTexture();
     this.tileTexture = texture;
@@ -253,6 +305,7 @@ export class TileRenderer implements QuadSink {
     gl.useProgram(markProgram);
     gl.uniform1i(gl.getUniformLocation(markProgram, 'u_frame'), 1);
     this.markPaperLevelUniform = gl.getUniformLocation(markProgram, 'u_paperLevel');
+    this.markColorFilterUniform = gl.getUniformLocation(markProgram, 'u_colorFilter');
     gl.useProgram(program);
     // The frame texture, on unit 1, made in `fitFrame`; the tiles stay on unit 0, which `upload`
     // relies on.
@@ -293,7 +346,64 @@ export class TileRenderer implements QuadSink {
 
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
-    gl.clearColor(BACKDROP_COLOR[0], BACKDROP_COLOR[1], BACKDROP_COLOR[2], 1);
+    this.uploadColorUniforms();
+  }
+
+  private uploadColorUniforms(): void {
+    const { gl } = this;
+    const filterCode = pageColorFilterToUniform(this.colorSettings.pageColorFilter);
+    if (this.markProgram !== null) {
+      gl.useProgram(this.markProgram);
+      gl.uniform1i(this.markColorFilterUniform, filterCode);
+    }
+    if (this.tileProgram !== null) {
+      gl.useProgram(this.tileProgram);
+      gl.uniform3fv(this.paperUniform, this.paperColor);
+      gl.uniform1i(this.colorFilterUniform, filterCode);
+      gl.uniform1f(this.pageContrastUniform, this.colorSettings.pageContrast);
+      gl.uniform1f(this.scanGammaUniform, this.colorSettings.scanGamma);
+    }
+    gl.clearColor(this.backdropColor[0], this.backdropColor[1], this.backdropColor[2], 1);
+  }
+
+  get currentColorSettings(): PageColorSettings {
+    return this.colorSettings;
+  }
+
+  get currentPaperColor(): readonly [number, number, number] {
+    return this.paperColor;
+  }
+
+  get currentBackdropColor(): readonly [number, number, number] {
+    return this.backdropColor;
+  }
+
+  /** Monotonic key segment invalidating `PageFboPool` caches whenever color filter settings change. */
+  get colorFilterKey(): string {
+    return `${this.colorRevision}:${this.colorKey}`;
+  }
+
+  /**
+   * Updates the active perceptual color filter, scan contrast, and gamma, synchronizing `u_paper`,
+   * canvas `clearColor` / `uBackdropColor`, and invalidating cached `PageFboPool` textures cleanly.
+   * Returns `true` when settings changed.
+   */
+  setColorSettings(next: Partial<PageColorSettings> | null | undefined): boolean {
+    if (this.destroyed) {
+      return false;
+    }
+    const normalized = normalizePageColorSettings(next);
+    if (pageColorSettingsEqual(this.colorSettings, normalized)) {
+      return false;
+    }
+    this.colorSettings = normalized;
+    this.paperColor = deriveFilteredPaperColor(normalized);
+    this.backdropColor = deriveBackdropColor(normalized.pageColorFilter);
+    this.colorRevision++;
+    this.colorKey = formatColorSettingsKey(normalized);
+    this.pageFboPool.invalidateAll();
+    this.uploadColorUniforms();
+    return true;
   }
 
   resize(width: number, height: number): void {
@@ -563,9 +673,9 @@ export class TileRenderer implements QuadSink {
           this.quadCount = 0;
           this.markCount = 1;
           if (hasTilePixels === false) {
-            return [PAPER_COLOR[0], PAPER_COLOR[1], PAPER_COLOR[2]];
+            return [this.paperColor[0], this.paperColor[1], this.paperColor[2]];
           }
-          return sampleBorderPaperColor(gl, ctx.width, ctx.height, PAPER_COLOR);
+          return sampleBorderPaperColor(gl, ctx.width, ctx.height, this.paperColor);
         }
 
         // Two-pass composition when the page has annotations: tiles into `this.frame`, mipmap for
@@ -573,7 +683,7 @@ export class TileRenderer implements QuadSink {
         this.ensureFrameCapacity(ctx.width, ctx.height);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.frame);
         gl.viewport(0, 0, ctx.width, ctx.height);
-        gl.clearColor(PAPER_COLOR[0], PAPER_COLOR[1], PAPER_COLOR[2], 1);
+        gl.clearColor(this.paperColor[0], this.paperColor[1], this.paperColor[2], 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
         if (this.quadCount > 0) {
           gl.uniform2f(this.viewportUniform, ctx.width, ctx.height);
@@ -583,7 +693,7 @@ export class TileRenderer implements QuadSink {
         this.quadCount = 0;
 
         // Extract paper color from the raw tiles before marks near margins are blended over them.
-        const paperColor = sampleBorderPaperColor(gl, ctx.width, ctx.height, PAPER_COLOR);
+        const paperColor = sampleBorderPaperColor(gl, ctx.width, ctx.height, this.paperColor);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.frameTexture);
@@ -618,8 +728,14 @@ export class TileRenderer implements QuadSink {
         nowMs: options?.nowMs,
         skipIfCurrent: options?.skipIfCurrent,
         preservePages: options?.preservePages,
+        initialPaperColor: this.paperColor,
         mainViewport: [0, 0, mainWidth, mainHeight],
-        restoreClearColor: [BACKDROP_COLOR[0], BACKDROP_COLOR[1], BACKDROP_COLOR[2], 1],
+        restoreClearColor: [
+          this.backdropColor[0],
+          this.backdropColor[1],
+          this.backdropColor[2],
+          1,
+        ],
       },
     );
   }
@@ -671,7 +787,15 @@ export class TileRenderer implements QuadSink {
     this.markCount = 1;
     const width = Math.max(1, this.canvas.width);
     const height = Math.max(1, this.canvas.height);
-    this.curlShader.draw(width, height, fbos, geometry, BACKDROP_COLOR, overlayOnly);
+    this.curlShader.draw(
+      width,
+      height,
+      fbos,
+      geometry,
+      this.backdropColor,
+      overlayOnly,
+      this.paperColor,
+    );
 
     const { gl } = this;
     gl.activeTexture(gl.TEXTURE0);
@@ -746,8 +870,13 @@ export class TileRenderer implements QuadSink {
       this.markProgram = null;
     }
     this.viewportUniform = null;
+    this.paperUniform = null;
+    this.colorFilterUniform = null;
+    this.pageContrastUniform = null;
+    this.scanGammaUniform = null;
     this.markViewportUniform = null;
     this.markPaperLevelUniform = null;
+    this.markColorFilterUniform = null;
     this.frameWidth = 0;
     this.frameHeight = 0;
 

@@ -1,12 +1,18 @@
 /** Messages between the main thread and the compositor worker. Control only, never pixels. */
 
-import type { BenchOptions, PageTurnStyle, SavedReadingState, SessionInfo } from '../protocol';
+import type {
+  BenchOptions,
+  PageColorSettings,
+  PageTurnStyle,
+  SavedReadingState,
+  SessionInfo,
+} from '../protocol';
 import type { AnnotatorMessage, FixedMark, PageSpan, RegionSelection, Tool } from './annotator';
 import type { SabRingBuffers } from '../sab-ring';
 import type { ModeKind, ReadingSnapshot } from './reader';
 import type { SpreadsSetting } from './spreads';
 
-export type { PageTurnStyle };
+export type { PageColorSettings, PageTurnStyle };
 
 export interface InitMessage {
   type: 'init';
@@ -34,6 +40,8 @@ export interface InitMessage {
   tileBudgetBytes: number | null;
   /** Optional in-memory tab snapshot overriding `session.readingState` when rehydrating a tab. */
   initialState?: SavedReadingState | null;
+  /** Initial perceptual reading color filter settings (`pageColorFilter`, `pageContrast`, `scanGamma`). */
+  colorSettings?: Partial<PageColorSettings> | null;
 }
 
 export type ProbeRequest =
@@ -81,6 +89,8 @@ export type ToWorker =
   | { type: 'set-mode'; mode: ModeKind }
   | { type: 'set-animation'; on: boolean }
   | { type: 'set-page-turn-style'; pageTurnStyle: PageTurnStyle; animationPreference?: boolean }
+  /** Updates perceptual reading-surface color filter, contrast, and scan gamma live. */
+  | { type: 'set-color-filter'; settings: PageColorSettings }
   /** The person's motion preference changed: true holds every page turn still. */
   | { type: 'set-reduced-motion'; on: boolean }
   | { type: 'set-spreads'; spreads: SpreadsSetting }
@@ -187,6 +197,8 @@ export interface Inspection {
   linePages: { page: number; lines: number }[];
   /** The region drawn and not yet an annotation. */
   region: RegionSelection | null;
+  /** Active perceptual reading color filter settings on the GPU compositor. */
+  colorSettings?: PageColorSettings;
 }
 
 export type FromWorker =

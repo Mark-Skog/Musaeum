@@ -93,6 +93,68 @@ export function isPageTurnStyle(value: unknown): value is PageTurnStyle {
   return value === 'curl' || value === 'slide' || value === 'none';
 }
 
+/** Perceptual color filter applied to reading surfaces. */
+export type PageColorFilter = 'none' | 'dark' | 'sepia';
+
+export function isPageColorFilter(value: unknown): value is PageColorFilter {
+  return value === 'none' || value === 'dark' || value === 'sepia';
+}
+
+export const PAGE_CONTRAST_MIN = 0.8;
+export const PAGE_CONTRAST_MAX = 1.8;
+export const PAGE_CONTRAST_DEFAULT = 1.0;
+
+export const SCAN_GAMMA_MIN = 0.6;
+export const SCAN_GAMMA_MAX = 1.6;
+export const SCAN_GAMMA_DEFAULT = 1.0;
+
+export function clampPageContrast(value: number): number {
+  if (!Number.isFinite(value)) {
+    return PAGE_CONTRAST_DEFAULT;
+  }
+  return Math.min(PAGE_CONTRAST_MAX, Math.max(PAGE_CONTRAST_MIN, value));
+}
+
+export function clampScanGamma(value: number): number {
+  if (!Number.isFinite(value)) {
+    return SCAN_GAMMA_DEFAULT;
+  }
+  return Math.min(SCAN_GAMMA_MAX, Math.max(SCAN_GAMMA_MIN, value));
+}
+
+export interface PageColorSettings {
+  readonly pageColorFilter: PageColorFilter;
+  readonly pageContrast: number;
+  readonly scanGamma: number;
+}
+
+export const DEFAULT_PAGE_COLOR_SETTINGS: PageColorSettings = Object.freeze({
+  pageColorFilter: 'none',
+  pageContrast: PAGE_CONTRAST_DEFAULT,
+  scanGamma: SCAN_GAMMA_DEFAULT,
+});
+
+export function normalizePageColorSettings(
+  input?: Partial<PageColorSettings> | null,
+): PageColorSettings {
+  if (input === undefined || input === null) {
+    return DEFAULT_PAGE_COLOR_SETTINGS;
+  }
+  return {
+    pageColorFilter: isPageColorFilter(input.pageColorFilter) ? input.pageColorFilter : 'none',
+    pageContrast: clampPageContrast(input.pageContrast ?? PAGE_CONTRAST_DEFAULT),
+    scanGamma: clampScanGamma(input.scanGamma ?? SCAN_GAMMA_DEFAULT),
+  };
+}
+
+export function pageColorSettingsEqual(a: PageColorSettings, b: PageColorSettings): boolean {
+  return (
+    a.pageColorFilter === b.pageColorFilter &&
+    Math.abs(a.pageContrast - b.pageContrast) <= 1e-6 &&
+    Math.abs(a.scanGamma - b.scanGamma) <= 1e-6
+  );
+}
+
 /** Where the reader was, as `reading_state` keeps it. */
 export interface SavedReadingState {
   page: number;

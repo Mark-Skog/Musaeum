@@ -5,7 +5,16 @@
  */
 
 import type { Tool } from '../compositor/annotator';
-import type { PageTurnStyle } from '../protocol';
+import {
+  clampPageContrast,
+  clampScanGamma,
+  isPageColorFilter,
+  PAGE_CONTRAST_DEFAULT,
+  type PageColorFilter,
+  type PageColorSettings,
+  type PageTurnStyle,
+  SCAN_GAMMA_DEFAULT,
+} from '../protocol';
 import type { FlowMode } from '../reader/messages';
 import type { ReadingStyle } from '../reader/typography';
 import type {
@@ -48,6 +57,13 @@ export interface ReaderTabSnapshot {
   readonly pageTurnAnimation?: boolean;
   readonly pageTurnStyle?: PageTurnStyle;
   readonly pageTurnOverride?: boolean;
+  // Reading-surface color filter state & optional per-tab overrides (Block 4B-1 / 4C)
+  readonly pageColorFilter?: PageColorFilter;
+  readonly pageContrast?: number;
+  readonly scanGamma?: number;
+  readonly pageColorFilterOverride?: PageColorFilter;
+  readonly pageContrastOverride?: number;
+  readonly scanGammaOverride?: number;
   // Fixed-layout state (PDF / DjVu / CBZ / CBR / images)
   readonly page?: number;
   readonly pageCount?: number;
@@ -125,6 +141,57 @@ export function deriveTabPageTurn(params: {
   const animationPreference = chosenStyle !== 'none';
   const effectiveStyle: PageTurnStyle = reducedMotion ? 'none' : chosenStyle;
   return { chosenStyle, effectiveStyle, animationPreference };
+}
+
+export interface PageColorOverrides {
+  readonly pageColorFilter?: PageColorFilter;
+  readonly pageContrast?: number;
+  readonly scanGamma?: number;
+}
+
+export interface TabColorResolution extends PageColorSettings {
+  readonly overrides: PageColorOverrides;
+}
+
+/**
+ * Resolves the effective reading-surface color settings for a tab by layering any per-tab
+ * overrides on top of global `Preferences`, clamping contrast and gamma to safe ranges.
+ */
+export function deriveTabColorSettings(params: {
+  globalFilter?: PageColorFilter | null;
+  globalContrast?: number | null;
+  globalGamma?: number | null;
+  filterOverride?: PageColorFilter | null;
+  contrastOverride?: number | null;
+  gammaOverride?: number | null;
+}): TabColorResolution {
+  const baseFilter: PageColorFilter = isPageColorFilter(params.globalFilter)
+    ? params.globalFilter
+    : 'none';
+  const baseContrast = clampPageContrast(params.globalContrast ?? PAGE_CONTRAST_DEFAULT);
+  const baseGamma = clampScanGamma(params.globalGamma ?? SCAN_GAMMA_DEFAULT);
+
+  const filterOverride = isPageColorFilter(params.filterOverride) ? params.filterOverride : null;
+  const hasContrastOverride =
+    typeof params.contrastOverride === 'number' && Number.isFinite(params.contrastOverride);
+  const hasGammaOverride =
+    typeof params.gammaOverride === 'number' && Number.isFinite(params.gammaOverride);
+
+  const pageColorFilter: PageColorFilter = filterOverride ?? baseFilter;
+  const pageContrast = hasContrastOverride
+    ? clampPageContrast(params.contrastOverride as number)
+    : baseContrast;
+  const scanGamma = hasGammaOverride
+    ? clampScanGamma(params.gammaOverride as number)
+    : baseGamma;
+
+  const overrides: PageColorOverrides = {
+    ...(filterOverride !== null ? { pageColorFilter: filterOverride } : {}),
+    ...(hasContrastOverride ? { pageContrast } : {}),
+    ...(hasGammaOverride ? { scanGamma } : {}),
+  };
+
+  return { pageColorFilter, pageContrast, scanGamma, overrides };
 }
 
 /** Resolves the numeric zoom factor to restore for a fixed-layout tab snapshot. */
@@ -864,4 +931,57 @@ export function setTabSnapshot(
     ...state,
     bookTabs: state.bookTabs.map((tab, i) => (i === idx ? { ...tab, snapshot, book: nextBook } : tab)),
   };
+}
+
+/**
+ * Updates or clears per-tab reading color filter overrides inside a tab's `ReaderTabSnapshot`
+ * (creating a minimal layout snapshot if the tab was not yet snapshotted) without losing any
+ * existing position, zoom, or panel fields.
+ */
+export function setTabColorOverrides(
+  state: TabsState,
+  tabId: string,
+  overrides: PageColorOverrides | null,
+  globals?: Partial<PageColorSettings>,
+): TabsState {
+  const idx = state.bookTabs.findIndex((tab) => tab.id === tabId);
+  if (idx < 0) {
+    return state;
+  }
+  const current = state.bookTabs[idx];
+  const layout = current.snapshot?.layout ?? current.book?.layout ?? 'fixed';
+  const resolved = deriveTabColorSettings({
+    globalFilter: globals?.pageColorFilter ?? current.snapshot?.pageColorFilter ?? 'none',
+    globalContrast: globals?.pageContrast ?? current.snapshot?.pageContrast ?? PAGE_CONTRAST_DEFAULT,
+    globalGamma: globals?.scanGamma ?? current.snapshot?.scanGamma ?? SCAN_GAMMA_DEFAULT,
+    filterOverride: overrides?.pageColorFilter ?? null,
+    contrastOverride: overrides?.pageContrast ?? null,
+    gammaOverride: overrides?.scanGamma ?? null,
+  });
+
+  const baseSnap = current.snapshot ?? { layout };
+  const {
+    pageColorFilterOverride: _prevF,
+    pageContrastOverride: _prevC,
+    scanGammaOverride: _prevG,
+    ...restSnap
+  } = baseSnap;
+
+  const nextSnapshot: ReaderTabSnapshot = {
+    ...restSnap,
+    pageColorFilter: resolved.pageColorFilter,
+    pageContrast: resolved.pageContrast,
+    scanGamma: resolved.scanGamma,
+    ...(resolved.overrides.pageColorFilter !== undefined
+      ? { pageColorFilterOverride: resolved.overrides.pageColorFilter }
+      : {}),
+    ...(resolved.overrides.pageContrast !== undefined
+      ? { pageContrastOverride: resolved.overrides.pageContrast }
+      : {}),
+    ...(resolved.overrides.scanGamma !== undefined
+      ? { scanGammaOverride: resolved.overrides.scanGamma }
+      : {}),
+  };
+
+  return setTabSnapshot(state, tabId, nextSnapshot);
 }

@@ -183,6 +183,7 @@ class Compositor {
     delivery: Delivery | null,
     bench: BenchOptions | null,
     budgetBytes: number,
+    initialColorSettings?: Partial<import('../protocol').PageColorSettings> | null,
   ) {
     const base = tileBaseUrl(session.id);
     this.annotator = new Annotator(
@@ -207,6 +208,12 @@ class Compositor {
         this.wake();
       },
     );
+    if (initialColorSettings !== undefined && initialColorSettings !== null) {
+      this.renderer.setColorSettings(initialColorSettings);
+      this.annotator.setDarkInverted(
+        this.renderer.currentColorSettings.pageColorFilter === 'dark',
+      );
+    }
     this.cache = new TileCache(this.renderer.layers);
     this.planner = new FramePlanner(widths, heights, this.cache);
     this.sender = new DemandSender(`${base}/demand`);
@@ -320,6 +327,14 @@ class Compositor {
         break;
       case 'set-page-turn-style':
         reader.setPageTurnStyle(message.pageTurnStyle, message.animationPreference);
+        break;
+      case 'set-color-filter':
+        if (!this.renderer.setColorSettings(message.settings)) {
+          return;
+        }
+        this.annotator.setDarkInverted(
+          this.renderer.currentColorSettings.pageColorFilter === 'dark',
+        );
         break;
       case 'set-reduced-motion':
         reader.setReducedMotion(message.on);
@@ -438,6 +453,7 @@ class Compositor {
       snap: this.annotator.snapping,
       linePages: this.annotator.linePageList.map((page) => ({ page, lines: this.annotator.lineCount(page) })),
       region: this.annotator.regionSelection,
+      colorSettings: this.renderer.currentColorSettings,
     };
   }
 
@@ -990,6 +1006,7 @@ async function start(message: InitMessage): Promise<void> {
     delivery,
     message.bench,
     message.tileBudgetBytes ?? defaultBudgetBytes(message.screenWidth, message.screenHeight),
+    message.colorSettings,
   );
   if (shuttingDown) {
     compositor.destroy();

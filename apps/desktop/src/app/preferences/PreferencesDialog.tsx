@@ -21,8 +21,24 @@ import {
   TextField,
 } from 'react-aria-components';
 
-import { api, type CacheReport, type MotionChoice, type OcrModels, type PageTurnStyle, type ThemeChoice } from '../api';
-import { formatBytes, LOCALES, languageName, type Locale, tn, useT } from '../i18n';
+import {
+  api,
+  type CacheReport,
+  clampPageContrast,
+  clampScanGamma,
+  type MotionChoice,
+  type OcrModels,
+  PAGE_CONTRAST_DEFAULT,
+  PAGE_CONTRAST_MAX,
+  PAGE_CONTRAST_MIN,
+  type PageColorFilter,
+  type PageTurnStyle,
+  SCAN_GAMMA_DEFAULT,
+  SCAN_GAMMA_MAX,
+  SCAN_GAMMA_MIN,
+  type ThemeChoice,
+} from '../api';
+import { formatBytes, getLocale, LOCALES, languageName, type Locale, tn, useT } from '../i18n';
 import { focusIsLost, useFocusReturn } from '../focus';
 import { ScrollFrame } from '../OverlayScrollbar';
 import { reasonOf } from '../library/dialogs';
@@ -88,6 +104,13 @@ export function PreferencesDialog({ onClose }: PreferencesDialogProps): React.JS
   };
 
   const preferences = view?.preferences;
+  const pageColorFilter: PageColorFilter = preferences?.pageColorFilter ?? 'none';
+  const pageContrast = clampPageContrast(preferences?.pageContrast ?? PAGE_CONTRAST_DEFAULT);
+  const scanGamma = clampScanGamma(preferences?.scanGamma ?? SCAN_GAMMA_DEFAULT);
+  const toneModified =
+    Math.abs(pageContrast - PAGE_CONTRAST_DEFAULT) > 1e-6 ||
+    Math.abs(scanGamma - SCAN_GAMMA_DEFAULT) > 1e-6;
+  useFocusReturn(toneModified, () => document.getElementById('prefs-page-contrast')?.focus());
   const verified = ocr?.models.filter((model) => model.verified) ?? [];
   const unusable = ocr?.models.filter((model) => !model.verified) ?? [];
   const fetchable = ocr?.fetchable.filter((model) => !model.shipped) ?? [];
@@ -181,6 +204,98 @@ export function PreferencesDialog({ onClose }: PreferencesDialogProps): React.JS
                   {t('prefs.pageTurn.hint')}
                 </Text>
               </RadioGroup>
+            </section>
+
+            <section className="prefs-section" aria-labelledby={`${titleId}-reading`}>
+              <h3 id={`${titleId}-reading`} className="prefs-heading">
+                {t('prefs.reading.heading')}
+              </h3>
+              <RadioGroup
+                className="prefs-choices"
+                value={pageColorFilter}
+                onChange={(nextFilter) => void save({ pageColorFilter: nextFilter as PageColorFilter })}
+                id="prefs-page-color"
+              >
+                <Label className="field-label">{t('prefs.pageColor.label')}</Label>
+                {(['none', 'sepia', 'dark'] as const).map((colorMode) => (
+                  <Radio key={colorMode} value={colorMode} className="prefs-choice" id={`prefs-page-color-${colorMode}`}>
+                    <span className="radio-dot" aria-hidden="true" />
+                    {t(`prefs.pageColor.${colorMode}`)}
+                  </Radio>
+                ))}
+                <Text slot="description" className="prefs-hint">
+                  {t('prefs.pageColor.hint')}
+                </Text>
+              </RadioGroup>
+              <div className="prefs-range-block">
+                <label className="field-label" htmlFor="prefs-page-contrast">
+                  {t('prefs.pageContrast.label')}
+                </label>
+                <div className="prefs-range-row">
+                  <input
+                    id="prefs-page-contrast"
+                    className="prefs-range"
+                    type="range"
+                    min={PAGE_CONTRAST_MIN}
+                    max={PAGE_CONTRAST_MAX}
+                    step={0.05}
+                    value={pageContrast}
+                    onChange={(event) => {
+                      const next = Math.round(clampPageContrast(Number(event.currentTarget.value)) * 100) / 100;
+                      void save({ pageContrast: next });
+                    }}
+                  />
+                  <span className="prefs-range-value">
+                    {t('prefs.pageContrast.value', { percent: Math.round(pageContrast * 100) })}
+                  </span>
+                </div>
+                <p className="prefs-hint">{t('prefs.pageContrast.hint')}</p>
+              </div>
+              <div className="prefs-range-block">
+                <label className="field-label" htmlFor="prefs-scan-gamma">
+                  {t('prefs.scanGamma.label')}
+                </label>
+                <div className="prefs-range-row">
+                  <input
+                    id="prefs-scan-gamma"
+                    className="prefs-range"
+                    type="range"
+                    min={SCAN_GAMMA_MIN}
+                    max={SCAN_GAMMA_MAX}
+                    step={0.05}
+                    value={scanGamma}
+                    onChange={(event) => {
+                      const next = Math.round(clampScanGamma(Number(event.currentTarget.value)) * 100) / 100;
+                      void save({ scanGamma: next });
+                    }}
+                  />
+                  <span className="prefs-range-value">
+                    {t('prefs.scanGamma.value', {
+                      gamma: scanGamma.toLocaleString(getLocale(), {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      }),
+                    })}
+                  </span>
+                </div>
+                <p className="prefs-hint">{t('prefs.scanGamma.hint')}</p>
+              </div>
+              {toneModified ? (
+                <div className="prefs-tone-actions">
+                  <Button
+                    className="button small"
+                    id="prefs-reading-tone-reset"
+                    onPress={() =>
+                      void save({
+                        pageContrast: PAGE_CONTRAST_DEFAULT,
+                        scanGamma: SCAN_GAMMA_DEFAULT,
+                      })
+                    }
+                  >
+                    {t('prefs.readingTone.reset')}
+                  </Button>
+                </div>
+              ) : null}
             </section>
 
             <section className="prefs-section" aria-labelledby={`${titleId}-sidebar`}>

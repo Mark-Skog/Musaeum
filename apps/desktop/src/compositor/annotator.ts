@@ -196,6 +196,7 @@ export class Annotator {
   private pressedMark: FixedMark | null = null;
   private tool: Tool = 'text';
   private snap = true;
+  private darkInverted = false;
   private readonly linePages = new Map<number, LinePage>();
   private readonly askedLines = new Set<number>();
   /** A region being drawn, as shown on its page. */
@@ -222,6 +223,11 @@ export class Annotator {
   /** Whether a drag along lines snaps its ends to words and follows the lines as they curve. */
   setSnap(on: boolean): void {
     this.snap = on;
+  }
+
+  /** Whether the tile framebuffer currently renders inverted lightness (`pageColorFilter === 'dark'`). */
+  setDarkInverted(on: boolean): void {
+    this.darkInverted = on;
   }
 
   get currentTool(): Tool {
@@ -580,7 +586,20 @@ export class Annotator {
     const width = Math.ceil(rect.x + rect.width) - x;
     const height = Math.ceil(rect.y + rect.height) - y;
     const pixels = this.readFrame(x, y, width, height);
-    return pixels === null || pixels.length < width * height * 4 ? null : dhashRgba(pixels, width, height);
+    if (pixels === null || pixels.length < width * height * 4) {
+      return null;
+    }
+    if (!this.darkInverted) {
+      return dhashRgba(pixels, width, height);
+    }
+    const uninverted = new Uint8Array(pixels.length);
+    for (let i = 0; i < pixels.length; i += 4) {
+      uninverted[i] = 255 - pixels[i];
+      uninverted[i + 1] = 255 - pixels[i + 1];
+      uninverted[i + 2] = 255 - pixels[i + 2];
+      uninverted[i + 3] = pixels[i + 3];
+    }
+    return dhashRgba(uninverted, width, height);
   }
 
   /** A press. Returns whether it starts a selection; if not, the reader pans as before. */

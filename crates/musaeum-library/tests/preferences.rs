@@ -5,9 +5,11 @@ mod common;
 use common::TempDir;
 use musaeum_i18n::{Locale, set_locale};
 use musaeum_library::{
-    COVER_DEFAULT_WIDTH, COVER_MAX_WIDTH, COVER_MIN_WIDTH, Error, Motion, PageTurnStyle,
-    PreferencesPatch, PreferencesStore, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
-    SIDEBAR_MIN_WIDTH, Theme, clamp_cover_width, clamp_sidebar_width,
+    COVER_DEFAULT_WIDTH, COVER_MAX_WIDTH, COVER_MIN_WIDTH, Error, Motion, PAGE_CONTRAST_DEFAULT,
+    PAGE_CONTRAST_MAX, PAGE_CONTRAST_MIN, PageColorFilter, PageTurnStyle, PreferencesPatch,
+    PreferencesStore, SCAN_GAMMA_DEFAULT, SCAN_GAMMA_MAX, SCAN_GAMMA_MIN, SIDEBAR_DEFAULT_WIDTH,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, Theme, clamp_cover_width, clamp_page_contrast,
+    clamp_scan_gamma, clamp_sidebar_width,
 };
 
 fn patch() -> PreferencesPatch {
@@ -24,6 +26,9 @@ fn nothing_chosen_is_every_default_and_writes_nothing() {
     assert_eq!(preferences.theme, Theme::System);
     assert_eq!(preferences.motion, Motion::System);
     assert_eq!(preferences.page_turn_style, PageTurnStyle::Curl);
+    assert_eq!(preferences.page_color_filter, PageColorFilter::None);
+    assert_eq!(preferences.page_contrast, PAGE_CONTRAST_DEFAULT);
+    assert_eq!(preferences.scan_gamma, SCAN_GAMMA_DEFAULT);
     assert_eq!(preferences.annotation_author, "");
     assert_eq!(preferences.ocr_languages, ["por", "eng"]);
     assert_eq!(preferences.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
@@ -45,6 +50,9 @@ fn what_is_chosen_is_kept_and_read_again_after_reopening() {
             theme: Some("dark".to_owned()),
             motion: Some("reduce".to_owned()),
             page_turn_style: Some("slide".to_owned()),
+            page_color_filter: Some("sepia".to_owned()),
+            page_contrast: Some(1.25),
+            scan_gamma: Some(1.15),
             annotation_author: Some("  Ana Leitora  ".to_owned()),
             ocr_languages: Some(vec!["eng".to_owned(), "por".to_owned(), "eng".to_owned()]),
             sidebar_width: Some(312),
@@ -57,6 +65,9 @@ fn what_is_chosen_is_kept_and_read_again_after_reopening() {
     assert_eq!(after.language, "en");
     assert_eq!(after.locale(), Locale::English);
     assert_eq!(after.page_turn_style, PageTurnStyle::Slide);
+    assert_eq!(after.page_color_filter, PageColorFilter::Sepia);
+    assert_eq!(after.page_contrast, 1.25);
+    assert_eq!(after.scan_gamma, 1.15);
     assert_eq!(after.annotation_author, "Ana Leitora", "trimmed");
     assert_eq!(after.ocr_languages, ["eng", "por"], "each once, in order");
     assert_eq!(after.sidebar_width, 312);
@@ -427,4 +438,231 @@ fn page_turn_style_persists_validates_and_migrates_legacy_databases_defaulting_t
         .load()
         .unwrap();
     assert_eq!(fallback.page_turn_style, PageTurnStyle::Curl);
+}
+
+#[test]
+fn reading_color_filters_persist_clamp_reject_avoid_noop_writes_and_migrate_v1_3_databases() {
+    assert_eq!(clamp_page_contrast(0.1), PAGE_CONTRAST_MIN);
+    assert_eq!(clamp_page_contrast(9.5), PAGE_CONTRAST_MAX);
+    assert_eq!(clamp_page_contrast(1.3), 1.3);
+    assert_eq!(clamp_page_contrast(f64::NAN), PAGE_CONTRAST_DEFAULT);
+    assert_eq!(clamp_scan_gamma(0.1), SCAN_GAMMA_MIN);
+    assert_eq!(clamp_scan_gamma(4.0), SCAN_GAMMA_MAX);
+    assert_eq!(clamp_scan_gamma(1.2), 1.2);
+    assert_eq!(clamp_scan_gamma(f64::INFINITY), SCAN_GAMMA_DEFAULT);
+
+    let dir = TempDir::new();
+
+    // 1. No-op patches on an untouched store never create `preferences.db`.
+    let untouched_path = dir.0.join("untouched-preferences.db");
+    let untouched = PreferencesStore::open(&untouched_path).unwrap();
+    assert_eq!(
+        untouched.update(&patch()).unwrap().page_color_filter,
+        PageColorFilter::None
+    );
+    assert!(!untouched_path.exists());
+    let unchanged_defaults = untouched
+        .update(&PreferencesPatch {
+            page_color_filter: Some("none".to_owned()),
+            page_contrast: Some(1.0),
+            scan_gamma: Some(1.0),
+            ..patch()
+        })
+        .unwrap();
+    assert_eq!(unchanged_defaults.page_color_filter, PageColorFilter::None);
+    assert_eq!(unchanged_defaults.page_contrast, 1.0);
+    assert_eq!(unchanged_defaults.scan_gamma, 1.0);
+    assert!(
+        !untouched_path.exists(),
+        "default values do not create preferences.db"
+    );
+
+    // 2. Simulate a legacy v1.3.0 preferences.db (has `pageTurnStyle`, `coverWidth`, `showSidebarCounts`,
+    //    but predates `pageColorFilter`, `pageContrast`, and `scanGamma`).
+    let v1_3_path = dir.0.join("legacy-v1.3-preferences.db");
+    {
+        let connection = rusqlite::Connection::open(&v1_3_path).unwrap();
+        connection
+            .execute_batch(
+                r#"PRAGMA application_id = 0x4D555350;
+                   PRAGMA user_version = 1;
+                   CREATE TABLE preference (
+                       key TEXT PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
+                       value TEXT NOT NULL CHECK (json_valid(value) AND length(value) <= 4096),
+                       updated_at INTEGER NOT NULL
+                   ) STRICT, WITHOUT ROWID;
+                   INSERT INTO preference VALUES ('language', '"en"', 1700000000000);
+                   INSERT INTO preference VALUES ('theme', '"dark"', 1700000000000);
+                   INSERT INTO preference VALUES ('pageTurnStyle', '"curl"', 1700000000000);
+                   INSERT INTO preference VALUES ('coverWidth', '184', 1700000000000);
+                   INSERT INTO preference VALUES ('showSidebarCounts', 'true', 1700000000000);"#,
+            )
+            .unwrap();
+    }
+
+    let store = PreferencesStore::open(&v1_3_path).unwrap();
+    let migrated = store.load().unwrap();
+    assert_eq!(migrated.language, "en");
+    assert_eq!(migrated.theme, Theme::Dark);
+    assert_eq!(migrated.page_turn_style, PageTurnStyle::Curl);
+    assert_eq!(migrated.cover_width, 184);
+    assert!(migrated.show_sidebar_counts);
+    assert_eq!(migrated.page_color_filter, PageColorFilter::None);
+    assert_eq!(migrated.page_contrast, 1.0);
+    assert_eq!(migrated.scan_gamma, 1.0);
+    assert!(store.chosen_at("pageColorFilter").unwrap().is_none());
+    assert!(store.chosen_at("pageContrast").unwrap().is_none());
+    assert!(store.chosen_at("scanGamma").unwrap().is_none());
+
+    // Saving unchanged defaults against legacy DB writes nothing.
+    store
+        .update(&PreferencesPatch {
+            page_color_filter: Some("none".to_owned()),
+            page_contrast: Some(1.0),
+            scan_gamma: Some(1.0),
+            ..patch()
+        })
+        .unwrap();
+    assert!(store.chosen_at("pageColorFilter").unwrap().is_none());
+    assert!(store.chosen_at("pageContrast").unwrap().is_none());
+    assert!(store.chosen_at("scanGamma").unwrap().is_none());
+
+    // 3. Round-trip all three color filters and verify JSON camelCase serialization.
+    for (raw, expected) in [
+        ("dark", PageColorFilter::Dark),
+        ("sepia", PageColorFilter::Sepia),
+        ("none", PageColorFilter::None),
+    ] {
+        let updated = store
+            .update(&PreferencesPatch {
+                page_color_filter: Some(raw.to_owned()),
+                ..patch()
+            })
+            .unwrap();
+        assert_eq!(updated.page_color_filter, expected);
+        let serialized = serde_json::to_value(&updated).unwrap();
+        assert_eq!(serialized["pageColorFilter"], raw);
+    }
+
+    // 4. Out-of-range finite contrast and gamma clamp cleanly and persist across reopen.
+    let clamped_low = store
+        .update(&PreferencesPatch {
+            page_color_filter: Some("dark".to_owned()),
+            page_contrast: Some(0.25),
+            scan_gamma: Some(0.15),
+            ..patch()
+        })
+        .unwrap();
+    assert_eq!(clamped_low.page_color_filter, PageColorFilter::Dark);
+    assert_eq!(clamped_low.page_contrast, PAGE_CONTRAST_MIN);
+    assert_eq!(clamped_low.scan_gamma, SCAN_GAMMA_MIN);
+
+    let clamped_high = store
+        .update(&PreferencesPatch {
+            page_contrast: Some(2.75),
+            scan_gamma: Some(3.2),
+            ..patch()
+        })
+        .unwrap();
+    assert_eq!(clamped_high.page_contrast, PAGE_CONTRAST_MAX);
+    assert_eq!(clamped_high.scan_gamma, SCAN_GAMMA_MAX);
+    drop(store);
+
+    let reopened = PreferencesStore::open(&v1_3_path).unwrap();
+    let reloaded = reopened.load().unwrap();
+    assert_eq!(reloaded.page_color_filter, PageColorFilter::Dark);
+    assert_eq!(reloaded.page_contrast, PAGE_CONTRAST_MAX);
+    assert_eq!(reloaded.scan_gamma, SCAN_GAMMA_MAX);
+
+    // Repeating an identical clamped value does not rewrite `updated_at`.
+    let chosen_before = reopened.chosen_at("pageContrast").unwrap().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    reopened
+        .update(&PreferencesPatch {
+            page_contrast: Some(9.9), // Clamps to `PAGE_CONTRAST_MAX` already kept
+            ..patch()
+        })
+        .unwrap();
+    assert_eq!(
+        reopened.chosen_at("pageContrast").unwrap().unwrap(),
+        chosen_before
+    );
+
+    // 5. Reject invalid `pageColorFilter` and non-finite `pageContrast` / `scanGamma` in both locales.
+    for invalid in ["invert", "DARK", "", "night", "solarized"] {
+        set_locale(Locale::English);
+        let err_en = reopened
+            .update(&PreferencesPatch {
+                page_color_filter: Some(invalid.to_owned()),
+                ..patch()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_en, Error::Refused(ref msg) if msg.contains("is not a page color filter"))
+        );
+
+        set_locale(Locale::PtBr);
+        let err_pt = reopened
+            .update(&PreferencesPatch {
+                page_color_filter: Some(invalid.to_owned()),
+                ..patch()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_pt, Error::Refused(ref msg) if msg.contains("não é um filtro de cor de página"))
+        );
+    }
+    for non_finite in [
+        PreferencesPatch {
+            page_contrast: Some(f64::NAN),
+            ..patch()
+        },
+        PreferencesPatch {
+            page_contrast: Some(f64::INFINITY),
+            ..patch()
+        },
+        PreferencesPatch {
+            scan_gamma: Some(f64::NEG_INFINITY),
+            ..patch()
+        },
+    ] {
+        assert!(matches!(
+            reopened.update(&non_finite),
+            Err(Error::Refused(_))
+        ));
+    }
+    assert_eq!(
+        reopened.load().unwrap().page_color_filter,
+        PageColorFilter::Dark
+    );
+    drop(reopened);
+
+    // 6. Corrupted / out-of-range JSON values on disk safely clamp or fall back to defaults.
+    {
+        let connection = rusqlite::Connection::open(&v1_3_path).unwrap();
+        connection
+            .execute_batch(
+                r#"UPDATE preference SET value = '"cyberpunk"' WHERE key = 'pageColorFilter';
+                   UPDATE preference SET value = '0.05' WHERE key = 'pageContrast';
+                   UPDATE preference SET value = '99.0' WHERE key = 'scanGamma';"#,
+            )
+            .unwrap();
+    }
+    let disk_clamped = PreferencesStore::open(&v1_3_path).unwrap().load().unwrap();
+    assert_eq!(disk_clamped.page_color_filter, PageColorFilter::None);
+    assert_eq!(disk_clamped.page_contrast, PAGE_CONTRAST_MIN);
+    assert_eq!(disk_clamped.scan_gamma, SCAN_GAMMA_MAX);
+
+    {
+        let connection = rusqlite::Connection::open(&v1_3_path).unwrap();
+        connection
+            .execute_batch(
+                r#"UPDATE preference SET value = '"not-a-number"' WHERE key = 'pageContrast';
+                   UPDATE preference SET value = 'false' WHERE key = 'scanGamma';"#,
+            )
+            .unwrap();
+    }
+    let disk_fallback = PreferencesStore::open(&v1_3_path).unwrap().load().unwrap();
+    assert_eq!(disk_fallback.page_contrast, PAGE_CONTRAST_DEFAULT);
+    assert_eq!(disk_fallback.scan_gamma, SCAN_GAMMA_DEFAULT);
 }

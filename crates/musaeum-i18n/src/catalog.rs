@@ -86,6 +86,14 @@ catalog! {
         pt: "{value} não é um modo de virada de página",
         en: "{value} is not a page-turn style",
     }
+    PreferencePageColorFilterUnknown {
+        pt: "{value} não é um filtro de cor de página",
+        en: "{value} is not a page color filter",
+    }
+    PreferenceNumberNotFinite {
+        pt: "o valor precisa ser um número finito",
+        en: "the value must be a finite number",
+    }
     PreferenceAuthorTooLong {
         pt: "o nome do autor tem no máximo {max} caracteres",
         en: "the author's name is {max} characters at most",

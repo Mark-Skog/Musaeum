@@ -51,6 +51,24 @@ pub const COVER_MAX_WIDTH: u16 = 260;
 /// Default book cover width in the library grid, in CSS pixels.
 pub const COVER_DEFAULT_WIDTH: u16 = 168;
 
+/// Minimum reading-surface contrast multiplier.
+pub const PAGE_CONTRAST_MIN: f64 = 0.8;
+
+/// Maximum reading-surface contrast multiplier.
+pub const PAGE_CONTRAST_MAX: f64 = 1.8;
+
+/// Neutral reading-surface contrast multiplier.
+pub const PAGE_CONTRAST_DEFAULT: f64 = 1.0;
+
+/// Minimum scan luminance gamma exponent.
+pub const SCAN_GAMMA_MIN: f64 = 0.6;
+
+/// Maximum scan luminance gamma exponent.
+pub const SCAN_GAMMA_MAX: f64 = 1.6;
+
+/// Neutral scan luminance gamma exponent.
+pub const SCAN_GAMMA_DEFAULT: f64 = 1.0;
+
 /// Keeps the sidebar width within [`SIDEBAR_MIN_WIDTH`]..=[`SIDEBAR_MAX_WIDTH`].
 pub fn clamp_sidebar_width(width: i64) -> u16 {
     width.clamp(i64::from(SIDEBAR_MIN_WIDTH), i64::from(SIDEBAR_MAX_WIDTH)) as u16
@@ -59,6 +77,24 @@ pub fn clamp_sidebar_width(width: i64) -> u16 {
 /// Keeps the cover width within [`COVER_MIN_WIDTH`]..=[`COVER_MAX_WIDTH`].
 pub fn clamp_cover_width(width: i64) -> u16 {
     width.clamp(i64::from(COVER_MIN_WIDTH), i64::from(COVER_MAX_WIDTH)) as u16
+}
+
+/// Keeps reading-surface contrast within [`PAGE_CONTRAST_MIN`]..=[`PAGE_CONTRAST_MAX`], falling
+/// back to [`PAGE_CONTRAST_DEFAULT`] on non-finite inputs.
+pub fn clamp_page_contrast(value: f64) -> f64 {
+    if !value.is_finite() {
+        return PAGE_CONTRAST_DEFAULT;
+    }
+    value.clamp(PAGE_CONTRAST_MIN, PAGE_CONTRAST_MAX)
+}
+
+/// Keeps scan luminance gamma within [`SCAN_GAMMA_MIN`]..=[`SCAN_GAMMA_MAX`], falling back to
+/// [`SCAN_GAMMA_DEFAULT`] on non-finite inputs.
+pub fn clamp_scan_gamma(value: f64) -> f64 {
+    if !value.is_finite() {
+        return SCAN_GAMMA_DEFAULT;
+    }
+    value.clamp(SCAN_GAMMA_MIN, SCAN_GAMMA_MAX)
 }
 
 /// The interface's colors.
@@ -96,8 +132,21 @@ pub enum PageTurnStyle {
     None,
 }
 
+/// Perceptual color filter applied to reading surfaces (fixed-layout pages and flowing books).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageColorFilter {
+    /// Original page colors without remapping.
+    #[default]
+    None,
+    /// Perceptual dark mode in OKLab (dark charcoal paper, warm off-white ink, preserved hues).
+    Dark,
+    /// Warm archival parchment mode reducing blue light.
+    Sepia,
+}
+
 /// Every preference, each with a value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preferences {
     /// The interface's language, as a BCP 47 tag of one it speaks.
@@ -106,6 +155,12 @@ pub struct Preferences {
     pub motion: Motion,
     /// How paginated reading turns pages when motion is not reduced.
     pub page_turn_style: PageTurnStyle,
+    /// Perceptual color filter for reading surfaces.
+    pub page_color_filter: PageColorFilter,
+    /// Reading-surface contrast multiplier clamped to [`PAGE_CONTRAST_MIN`]..=[`PAGE_CONTRAST_MAX`].
+    pub page_contrast: f64,
+    /// Scan luminance gamma exponent clamped to [`SCAN_GAMMA_MIN`]..=[`SCAN_GAMMA_MAX`].
+    pub scan_gamma: f64,
     /// The name annotations are signed with in a PDF, an XFDF file or a report; empty for the
     /// system's user name.
     pub annotation_author: String,
@@ -123,6 +178,9 @@ pub struct Preferences {
     pub show_sidebar_counts: bool,
 }
 
+// `page_contrast` and `scan_gamma` are strictly finite positive numbers within `[0.6, 1.8]`.
+impl Eq for Preferences {}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -130,6 +188,9 @@ impl Default for Preferences {
             theme: Theme::default(),
             motion: Motion::default(),
             page_turn_style: PageTurnStyle::default(),
+            page_color_filter: PageColorFilter::default(),
+            page_contrast: PAGE_CONTRAST_DEFAULT,
+            scan_gamma: SCAN_GAMMA_DEFAULT,
             annotation_author: String::new(),
             ocr_languages: DEFAULT_OCR_LANGUAGES.map(str::to_owned).to_vec(),
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -156,6 +217,9 @@ pub struct PreferencesPatch {
     pub theme: Option<String>,
     pub motion: Option<String>,
     pub page_turn_style: Option<String>,
+    pub page_color_filter: Option<String>,
+    pub page_contrast: Option<f64>,
+    pub scan_gamma: Option<f64>,
     pub annotation_author: Option<String>,
     pub ocr_languages: Option<Vec<String>>,
     pub sidebar_width: Option<i64>,
@@ -187,6 +251,26 @@ fn checked(patch: &PreferencesPatch) -> Result<Vec<(&'static str, Value)>> {
         let style: PageTurnStyle = serde_json::from_value(Value::from(style.as_str()))
             .map_err(|_| Error::Refused(tr!(PreferencePageTurnUnknown, value = style)))?;
         rows.push(("pageTurnStyle", serde_json::to_value(style)?));
+    }
+    if let Some(filter) = &patch.page_color_filter {
+        let filter: PageColorFilter = serde_json::from_value(Value::from(filter.as_str()))
+            .map_err(|_| Error::Refused(tr!(PreferencePageColorFilterUnknown, value = filter)))?;
+        rows.push(("pageColorFilter", serde_json::to_value(filter)?));
+    }
+    if let Some(contrast) = patch.page_contrast {
+        if !contrast.is_finite() {
+            return Err(Error::Refused(tr!(PreferenceNumberNotFinite)));
+        }
+        rows.push((
+            "pageContrast",
+            serde_json::to_value(clamp_page_contrast(contrast))?,
+        ));
+    }
+    if let Some(gamma) = patch.scan_gamma {
+        if !gamma.is_finite() {
+            return Err(Error::Refused(tr!(PreferenceNumberNotFinite)));
+        }
+        rows.push(("scanGamma", serde_json::to_value(clamp_scan_gamma(gamma))?));
     }
     if let Some(author) = &patch.annotation_author {
         rows.push(("annotationAuthor", Value::from(checked_author(author)?)));
@@ -335,34 +419,85 @@ impl PreferencesStore {
         Ok(preferences)
     }
 
-    /// Checks every preference in `patch`, keeps them all in one transaction, and returns every
-    /// preference as it is now.
+    /// Checks every preference in `patch`, keeps any changed values in one transaction (performing
+    /// zero writes if nothing changed), and returns every preference as it is now.
     pub fn update(&self, patch: &PreferencesPatch) -> Result<Preferences> {
         let rows = checked(patch)?;
+        if rows.is_empty() {
+            return self.load();
+        }
+        let defaults = serde_json::to_value(Preferences::default())?;
         {
             let mut guard = self
                 .connection
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if guard.is_none() {
+                let to_write: Vec<&(&'static str, Value)> = rows
+                    .iter()
+                    .filter(|(key, value)| {
+                        !defaults
+                            .get(*key)
+                            .is_some_and(|def| json_values_equal(def, value))
+                    })
+                    .collect();
+                if to_write.is_empty() {
+                    return Ok(Preferences::default());
+                }
                 if let Some(folder) = self.path.parent() {
                     std::fs::create_dir_all(folder)
                         .map_err(io_error(format!("creating {}", folder.display())))?;
                 }
                 *guard = Some(Self::connect(&self.path)?);
+                let connection = guard.as_mut().ok_or(Error::WriterStopped)?;
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now = now_ms();
+                for (key, value) in to_write {
+                    transaction.execute(
+                        "INSERT INTO preference (key, value, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![key, value.to_string(), now],
+                    )?;
+                }
+                transaction.commit()?;
+            } else {
+                let connection = guard.as_mut().ok_or(Error::WriterStopped)?;
+                let mut to_write = Vec::new();
+                for (key, value) in &rows {
+                    let stored: Option<String> = connection
+                        .query_row(
+                            "SELECT value FROM preference WHERE key = ?1",
+                            [*key],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let unchanged = match stored {
+                        Some(raw) => serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .is_some_and(|existing| json_values_equal(&existing, value)),
+                        None => defaults
+                            .get(*key)
+                            .is_some_and(|def| json_values_equal(def, value)),
+                    };
+                    if !unchanged {
+                        to_write.push((*key, value));
+                    }
+                }
+                if !to_write.is_empty() {
+                    let transaction =
+                        connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let now = now_ms();
+                    for (key, value) in to_write {
+                        transaction.execute(
+                            "INSERT INTO preference (key, value, updated_at) VALUES (?1, ?2, ?3)
+                             ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                            params![key, value.to_string(), now],
+                        )?;
+                    }
+                    transaction.commit()?;
+                }
             }
-            let connection = guard.as_mut().ok_or(Error::WriterStopped)?;
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = now_ms();
-            for (key, value) in &rows {
-                transaction.execute(
-                    "INSERT INTO preference (key, value, updated_at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![key, value.to_string(), now],
-                )?;
-            }
-            transaction.commit()?;
         }
         self.load()
     }
@@ -409,6 +544,21 @@ fn apply_kept(preferences: &mut Preferences, key: &str, value: Value) {
                 preferences.page_turn_style = style;
             }
         }
+        "pageColorFilter" => {
+            if let Ok(filter) = serde_json::from_value(value) {
+                preferences.page_color_filter = filter;
+            }
+        }
+        "pageContrast" => {
+            if let Some(contrast) = value.as_f64().filter(|v| v.is_finite()) {
+                preferences.page_contrast = clamp_page_contrast(contrast);
+            }
+        }
+        "scanGamma" => {
+            if let Some(gamma) = value.as_f64().filter(|v| v.is_finite()) {
+                preferences.scan_gamma = clamp_scan_gamma(gamma);
+            }
+        }
         "annotationAuthor" => {
             if let Some(author) = value
                 .as_str()
@@ -453,5 +603,12 @@ fn apply_kept(preferences: &mut Preferences, key: &str, value: Value) {
         }
         // A newer version's: kept as it is, and not read.
         _ => {}
+    }
+}
+
+fn json_values_equal(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-12,
+        _ => a == b,
     }
 }

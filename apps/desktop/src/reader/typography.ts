@@ -1,5 +1,7 @@
 /** The reader's settings, and the CSS they turn into. */
 
+import type { PageColorFilter } from '../protocol';
+
 /** What the Phase 0 benchmark sets: a size and a line height. */
 export interface Typography {
   fontSizePx: number;
@@ -47,9 +49,33 @@ const FAMILIES: Record<Exclude<FontFamily, 'publisher'>, string> = {
 
 export const THEMES: Record<Theme, { background: string; color: string; link: string }> = {
   light: { background: '#ffffff', color: '#1d1d1f', link: '#1f5fbf' },
-  sepia: { background: '#f4ecd8', color: '#4a3b28', link: '#8a4b16' },
-  dark: { background: '#1b1c1e', color: '#d8d6d1', link: '#8ab4f8' },
+  sepia: { background: '#f4ecd8', color: '#2b241b', link: '#8a4b16' },
+  dark: { background: '#161719', color: '#e4e0d8', link: '#8ab4f8' },
 };
+
+/** Maps a reading-surface `PageColorFilter` (`none` / `dark` / `sepia`) onto a flowing `Theme`. */
+export function flowThemeForColorFilter(filter: PageColorFilter): Theme {
+  switch (filter) {
+    case 'dark':
+      return 'dark';
+    case 'sepia':
+      return 'sepia';
+    default:
+      return 'light';
+  }
+}
+
+/** Maps a flowing `Theme` (`light` / `dark` / `sepia`) onto a `PageColorFilter`. */
+export function colorFilterForFlowTheme(theme: Theme): PageColorFilter {
+  switch (theme) {
+    case 'dark':
+      return 'dark';
+    case 'sepia':
+      return 'sepia';
+    default:
+      return 'none';
+  }
+}
 
 /** The part of the width given to the margins on each side, by setting. */
 export const MARGIN_FRACTION: Record<Margin, number> = {

@@ -1,14 +1,21 @@
-import { act, createContext, forwardRef, type ReactNode, useContext } from 'react';
+import {
+  act,
+  createContext,
+  forwardRef,
+  type ReactNode,
+  useContext,
+  useSyncExternalStore,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ReaderStatus } from '../compositor/messages';
 import type { FixedReaderConfig } from '../fixed/fixed-reader';
-import type { SavedReadingState, StartupOptions } from '../protocol';
+import type { PageColorSettings, SavedReadingState, StartupOptions } from '../protocol';
 import { createAbortError, withReaderSessionLock } from '../reader-session-lock';
 import type { FlowMode } from '../reader/messages';
 import { DEFAULT_STYLE, type ReadingStyle } from '../reader/typography';
-import type { BookRow, FlowInfo } from './api';
+import type { BookRow, FlowInfo, PreferencesView } from './api';
 import { setLocale } from './i18n';
 import type { FlowReaderEvents, FlowReaderRestore } from './reader/flow-reader';
 import { ReaderView } from './reader/ReaderView';
@@ -37,11 +44,15 @@ const harness = vi.hoisted(() => {
       documentId?: number | null;
       ephemeralId?: string | null;
       initialState?: SavedReadingState | null;
+      colorSettings?: Partial<PageColorSettings> | null;
+      colorUpdates: Partial<PageColorSettings>[];
       emitStatus: (status: ReaderStatus) => void;
     }[],
     flowOpenCalls: [] as {
       documentId: number;
       origin: string;
+      initialStyle: ReadingStyle;
+      styleUpdates: ReadingStyle[];
       restore?: FlowReaderRestore;
       emitRelocate: (cfi: string, section: number, progress: number) => void;
     }[],
@@ -49,6 +60,14 @@ const harness = vi.hoisted(() => {
     fixedDelayMs: 0,
     flowDelayMs: 0,
     failingDocuments: new Map<number, string>(),
+    prefsView: null as PreferencesView | null,
+    prefsListeners: new Set<() => void>(),
+    setPrefsView(next: PreferencesView | null) {
+      this.prefsView = next;
+      for (const fn of this.prefsListeners) {
+        fn();
+      }
+    },
     reset() {
       this.activeFixedSessions = 0;
       this.peakFixedSessions = 0;
@@ -62,6 +81,8 @@ const harness = vi.hoisted(() => {
       this.fixedDelayMs = 0;
       this.flowDelayMs = 0;
       this.failingDocuments.clear();
+      this.prefsView = null;
+      this.prefsListeners.clear();
     },
   };
 });
@@ -82,9 +103,17 @@ vi.mock('@tauri-apps/api/event', () => ({
 vi.mock('./preferences/store', () => ({
   isMotionReduced: () => true,
   onMotionChange: () => () => {},
-  currentPreferences: () => null,
-  usePreferences: () => null,
-  updatePreferences: async () => null,
+  currentPreferences: () => harness.prefsView,
+  usePreferences: () =>
+    useSyncExternalStore(
+      (listener) => {
+        harness.prefsListeners.add(listener);
+        return () => harness.prefsListeners.delete(listener);
+      },
+      () => harness.prefsView,
+      () => harness.prefsView,
+    ),
+  updatePreferences: async () => harness.prefsView,
 }));
 
 vi.mock('./api', async (importOriginal) => {
@@ -136,6 +165,7 @@ vi.mock('../fixed/fixed-reader', () => {
     private closed = false;
     readonly toolsSet: string[] = [];
     readonly snapsSet: boolean[] = [];
+    readonly colorUpdates: Partial<PageColorSettings>[] = [];
 
     constructor(
       private readonly config: FixedReaderConfig,
@@ -213,6 +243,8 @@ vi.mock('../fixed/fixed-reader', () => {
           documentId: config.documentId,
           ephemeralId: config.ephemeralId,
           initialState: config.initialState ?? null,
+          colorSettings: config.colorSettings ?? null,
+          colorUpdates: reader.colorUpdates,
           emitStatus: (nextStatus) => {
             reader.lastStatus = nextStatus;
             config.onStatus?.(nextStatus);
@@ -258,6 +290,9 @@ vi.mock('../fixed/fixed-reader', () => {
     send(): void {}
     setReducedMotion(): void {}
     setPageTurnStyle(): void {}
+    setColorSettings(settings: Partial<PageColorSettings>): void {
+      this.colorUpdates.push(settings);
+    }
     setTool(tool: string): void {
       this.toolsSet.push(tool);
     }
@@ -299,6 +334,7 @@ vi.mock('./reader/flow-reader', () => {
     private readonly frame: HTMLElement;
     private closed = false;
     readonly layouts: { ms: number; change: string }[] = [];
+    readonly styleUpdates: ReadingStyle[] = [];
 
     constructor(
       container: HTMLElement,
@@ -387,6 +423,8 @@ vi.mock('./reader/flow-reader', () => {
         harness.flowOpenCalls.push({
           documentId,
           origin,
+          initialStyle: style,
+          styleUpdates: reader.styleUpdates,
           restore,
           emitRelocate: (cfi, section, progress) => {
             reader.reloc = { cfi, section, progress, atStart: false, atEnd: false, reason: 'page' };
@@ -433,6 +471,7 @@ vi.mock('./reader/flow-reader', () => {
     setLanguage(): void {}
     setStyle(style: ReadingStyle): void {
       this.style = style;
+      this.styleUpdates.push(style);
     }
     setMarks(): void {}
     clearSelection(): void {}
@@ -1368,5 +1407,146 @@ describe('Etapa 2B tab suspension, rich ReaderTabSnapshot rehydration, stress sw
     });
     expect(harness.activeFixedSessions).toBe(0);
     expect(harness.activeWebglContexts).toBe(0);
+  });
+
+  it('preserves per-tab color filter overrides across fixed & flow tab switches and propagates live Preferences updates', async () => {
+    const { rootHost } = setupMiniDom();
+    const root = createRoot(rootHost as unknown as HTMLElement);
+    const options = makeOptions();
+    const pdfBook = makeBook(31, 'Principia', 'pdf');
+    const epubBook = makeBook(32, 'Dialogo', 'epub');
+
+    const makePrefs = (
+      pageColorFilter: 'none' | 'dark' | 'sepia',
+      pageContrast: number,
+      scanGamma: number,
+    ): PreferencesView => ({
+      preferences: {
+        language: 'en',
+        theme: 'system',
+        motion: 'system',
+        pageTurnStyle: 'curl',
+        pageColorFilter,
+        pageContrast,
+        scanGamma,
+        annotationAuthor: '',
+        ocrLanguages: ['eng'],
+        sidebarWidth: 240,
+        sidebarCollapsed: false,
+        showEmptySidebarSections: false,
+        coverWidth: 168,
+        showSidebarCounts: false,
+      },
+      systemAuthor: null,
+      path: null,
+      problem: null,
+    });
+
+    harness.setPrefsView(makePrefs('none', 1.0, 1.0));
+
+    let tabsState: TabsState = createInitialTabsState();
+    tabsState = openBookTab(tabsState, pdfBook);
+    tabsState = setTabSnapshot(tabsState, bookTabId(31), {
+      layout: 'fixed',
+      page: 14,
+      zoom: 1.25,
+      fitMode: 'manual',
+      pageColorFilterOverride: 'dark',
+      pageContrastOverride: 1.4,
+      scanGammaOverride: 0.9,
+    });
+    tabsState = openBookTab(tabsState, epubBook);
+    tabsState = activateTab(tabsState, bookTabId(31));
+
+    const snapshotGetterRef: { current: (() => ReaderTabSnapshot | undefined) | null } = {
+      current: null,
+    };
+
+    const renderCurrent = async (): Promise<void> => {
+      const current = activeBookTab(tabsState);
+      await act(async () => {
+        root.render(
+          current !== null && current.book !== undefined ? (
+            <ReaderView
+              key={current.id}
+              book={current.book}
+              options={options}
+              snapshot={current.snapshot}
+              snapshotGetterRef={snapshotGetterRef}
+              onBack={() => {}}
+            />
+          ) : (
+            <div id="home-surface" />
+          ),
+        );
+        await flushAsync();
+      });
+    };
+
+    // 1. Fixed tab opens with its per-tab overrides (`dark`, `1.4`, `0.9`) despite global `'none'`
+    await renderCurrent();
+    expect(harness.fixedOpenCalls).toHaveLength(1);
+    expect(harness.fixedOpenCalls[0].colorSettings).toMatchObject({
+      pageColorFilter: 'dark',
+      pageContrast: 1.4,
+      scanGamma: 0.9,
+    });
+
+    // 2. Suspend fixed tab -> switch to EPUB tab (inherits global `'none'` -> `'light'`)
+    const capturedPdf = snapshotGetterRef.current?.();
+    expect(capturedPdf).toMatchObject({
+      pageColorFilter: 'dark',
+      pageContrast: 1.4,
+      scanGamma: 0.9,
+      pageColorFilterOverride: 'dark',
+      pageContrastOverride: 1.4,
+      scanGammaOverride: 0.9,
+    });
+    tabsState = setTabSnapshot(tabsState, bookTabId(31), capturedPdf);
+    tabsState = activateTab(tabsState, bookTabId(32));
+    await renderCurrent();
+
+    expect(harness.flowOpenCalls).toHaveLength(1);
+    expect(harness.flowOpenCalls[0].initialStyle.theme).toBe('light');
+
+    // 3. Live global Preferences update (`pageColorFilter = 'sepia'`) updates open EPUB immediately to `'sepia'`
+    await act(async () => {
+      harness.setPrefsView(makePrefs('sepia', 1.15, 1.05));
+      await flushAsync();
+    });
+    expect(harness.flowOpenCalls[0].styleUpdates.at(-1)?.theme).toBe('sepia');
+
+    // 4. Switch back to fixed tab -> its explicit per-tab overrides (`dark`, `1.4`, `0.9`) remain intact!
+    const capturedEpub = snapshotGetterRef.current?.();
+    tabsState = setTabSnapshot(tabsState, bookTabId(32), capturedEpub);
+    tabsState = activateTab(tabsState, bookTabId(31));
+    await renderCurrent();
+
+    expect(harness.fixedOpenCalls).toHaveLength(2);
+    expect(harness.fixedOpenCalls[1].colorSettings).toMatchObject({
+      pageColorFilter: 'dark',
+      pageContrast: 1.4,
+      scanGamma: 0.9,
+    });
+
+    // 5. Changing global `pageColorFilter` in Preferences while fixed tab is mounted clears only the filter override
+    //    (applying `'sepia'`) while keeping `pageContrastOverride: 1.4` and `scanGammaOverride: 0.9`
+    await act(async () => {
+      harness.setPrefsView(makePrefs('none', 1.15, 1.05));
+      await flushAsync();
+    });
+    expect(harness.fixedOpenCalls[1].colorUpdates.at(-1)).toMatchObject({
+      pageColorFilter: 'none',
+      pageContrast: 1.4,
+      scanGamma: 0.9,
+    });
+
+    await act(async () => {
+      root.unmount();
+      await flushAsync();
+    });
+    expect(harness.activeFixedSessions).toBe(0);
+    expect(harness.activeWebglContexts).toBe(0);
+    expect(harness.activeFlowOrigins.size).toBe(0);
   });
 });

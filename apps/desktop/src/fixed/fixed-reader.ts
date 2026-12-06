@@ -23,6 +23,8 @@ import { type DeliveryEvidence, type DeliveryPlan, planDelivery } from '../deliv
 import { mainThreadSeesHostWrites, probeSharedBuffer } from '../probe';
 import {
   type DeliveryPath,
+  normalizePageColorSettings,
+  type PageColorSettings,
   type PageTurnStyle,
   PROBE_MAGIC,
   RING_MAGIC,
@@ -97,6 +99,8 @@ export interface FixedReaderConfig {
   pageTurnStyle?: PageTurnStyle;
   /** User's own animation preference before reduced-motion override. */
   animationPreference?: boolean;
+  /** Initial perceptual reading color filter settings (`pageColorFilter`, `pageContrast`, `scanGamma`). */
+  colorSettings?: Partial<PageColorSettings> | null;
   /** Whether the keys C and A switch the mode and the animation here, as in the page of Phase 2. */
   shortcuts: boolean;
   /** The benchmark's own extras, or null in the app. */
@@ -932,6 +936,9 @@ export class FixedReader {
       screenHeight: Math.round(screen.height * devicePixelRatio),
       tileBudgetBytes,
       ...(config.initialState !== undefined ? { initialState: config.initialState } : {}),
+      ...(config.colorSettings !== undefined && config.colorSettings !== null
+        ? { colorSettings: normalizePageColorSettings(config.colorSettings) }
+        : {}),
     };
     this.send(
       initMessage,
@@ -1036,6 +1043,14 @@ export class FixedReader {
       type: 'set-page-turn-style',
       pageTurnStyle: effective,
       ...(animationPreference !== undefined ? { animationPreference } : {}),
+    });
+  }
+
+  /** Applies perceptual reading color filter, contrast, and scan gamma live to the compositor. */
+  setColorSettings(settings: Partial<PageColorSettings>): void {
+    this.send({
+      type: 'set-color-filter',
+      settings: normalizePageColorSettings(settings),
     });
   }
 

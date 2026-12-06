@@ -3,10 +3,36 @@
 import type { RegionSelection } from '../compositor/annotator';
 import { invoke } from '@tauri-apps/api/core';
 
-import type { PageTurnStyle } from '../protocol';
+import {
+  clampPageContrast,
+  clampScanGamma,
+  DEFAULT_PAGE_COLOR_SETTINGS,
+  isPageColorFilter,
+  PAGE_CONTRAST_DEFAULT,
+  PAGE_CONTRAST_MAX,
+  PAGE_CONTRAST_MIN,
+  type PageColorFilter,
+  type PageColorSettings,
+  type PageTurnStyle,
+  SCAN_GAMMA_DEFAULT,
+  SCAN_GAMMA_MAX,
+  SCAN_GAMMA_MIN,
+} from '../protocol';
 import type { FlowMode, SectionPlan } from '../reader/messages';
 
-export type { PageTurnStyle };
+export {
+  clampPageContrast,
+  clampScanGamma,
+  DEFAULT_PAGE_COLOR_SETTINGS,
+  isPageColorFilter,
+  PAGE_CONTRAST_DEFAULT,
+  PAGE_CONTRAST_MAX,
+  PAGE_CONTRAST_MIN,
+  SCAN_GAMMA_DEFAULT,
+  SCAN_GAMMA_MAX,
+  SCAN_GAMMA_MIN,
+};
+export type { PageColorFilter, PageColorSettings, PageTurnStyle };
 
 export interface RootSummary {
   id: number;
@@ -521,6 +547,12 @@ export interface Preferences {
   motion: MotionChoice;
   /** How paginated reading turns pages when motion is not reduced. */
   pageTurnStyle: PageTurnStyle;
+  /** Perceptual color filter for reading surfaces. */
+  pageColorFilter: PageColorFilter;
+  /** Reading-surface contrast multiplier clamped to `[0.8, 1.8]`. */
+  pageContrast: number;
+  /** Scan luminance gamma exponent clamped to `[0.6, 1.6]`. */
+  scanGamma: number;
   /** The name annotations are signed with; empty for the system's user name. */
   annotationAuthor: string;
   /** The OCR's languages, as Tesseract names them, in order. */
