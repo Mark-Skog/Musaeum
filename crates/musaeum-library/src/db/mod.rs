@@ -101,6 +101,10 @@ pub(crate) const CACHE_MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: include_str!("../../migrations/cache/0007_fulltext_ocr_again.sql"),
     },
+    Migration {
+        version: 8,
+        sql: include_str!("../../migrations/cache/0008_page_crop.sql"),
+    },
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);

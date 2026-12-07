@@ -40,7 +40,7 @@ import {
   wantedScale,
 } from './frame-planner';
 import { Annotator } from './annotator';
-import { parseGeometry } from './layout';
+import { PageCropLayout, parseGeometry } from './layout';
 import type {
   FromWorker,
   InitMessage,
@@ -52,7 +52,7 @@ import type {
 import { Reader, type ReadingSnapshot } from './reader';
 import { type CapturedSpreadFbos, DEFAULT_PAGE_FBO_IDLE_MS } from './page-fbo';
 import { TileRenderer } from './renderer';
-import type { PageLayoutHint } from './spreads';
+import { type PageLayoutHint, planSpreads } from './spreads';
 import { defaultBudgetBytes, TileCache } from './tile-cache';
 import { PlacedPages } from './view';
 
@@ -173,8 +173,7 @@ class Compositor {
 
   constructor(
     private readonly reader: Reader,
-    private readonly widths: Float32Array,
-    private readonly heights: Float32Array,
+    private readonly cropLayout: PageCropLayout,
     canvas: OffscreenCanvas,
     width: number,
     height: number,
@@ -186,11 +185,13 @@ class Compositor {
     initialColorSettings?: Partial<import('../protocol').PageColorSettings> | null,
   ) {
     const base = tileBaseUrl(session.id);
+    const cropOf = (page: number) => this.cropLayout.effectiveCrop(page);
     this.annotator = new Annotator(
-      widths,
-      heights,
+      cropLayout.rawWidths,
+      cropLayout.rawHeights,
       (message) => post(message),
       (x, y, width, height) => this.renderer.readRegion(x, y, width, height),
+      cropOf,
     );
     this.viewWidth = width;
     this.viewHeight = height;
@@ -215,7 +216,12 @@ class Compositor {
       );
     }
     this.cache = new TileCache(this.renderer.layers);
-    this.planner = new FramePlanner(widths, heights, this.cache);
+    this.planner = new FramePlanner(
+      cropLayout.rawWidths,
+      cropLayout.rawHeights,
+      this.cache,
+      cropOf,
+    );
     this.sender = new DemandSender(`${base}/demand`);
     this.delivery = delivery ?? new PullDelivery(`${base}/next`);
     this.saved = session.readingState;
@@ -336,12 +342,34 @@ class Compositor {
           this.renderer.currentColorSettings.pageColorFilter === 'dark',
         );
         break;
+      case 'set-auto-crop': {
+        const changed = reader.setAutoCrop(message.autoCrop);
+        if (changed.length > 0) {
+          this.renderer.invalidatePageFbos();
+          this.lastFingerprint = -1;
+        }
+        break;
+      }
+      case 'session-crops': {
+        const changed = reader.updatePageCrops(message.crops);
+        if (changed.length > 0) {
+          this.renderer.invalidatePageFbos(changed);
+          this.lastFingerprint = -1;
+        }
+        break;
+      }
       case 'set-reduced-motion':
         reader.setReducedMotion(message.on);
         break;
-      case 'set-spreads':
+      case 'set-spreads': {
+        const revBefore = this.cropLayout.revision;
         reader.setSpreads(message.spreads);
+        if (this.cropLayout.revision !== revBefore) {
+          this.renderer.invalidatePageFbos();
+          this.lastFingerprint = -1;
+        }
         break;
+      }
       case 'turn':
         reader.turn(message.step, now);
         break;
@@ -420,15 +448,17 @@ class Compositor {
 
   /** The reader as the last frame drew it, for a test driving the real window. */
   private inspect(): Inspection {
-    const { reader, current, planner } = this;
+    const { reader, current, planner, cropLayout } = this;
     const pages: ShownPage[] = [];
     for (let at = 0; at < current.count; at++) {
       const page = current.pages[at];
-      const widthPt = this.widths[page];
-      const heightPt = this.heights[page];
+      const rawWidthPt = cropLayout.rawWidths[page];
+      const rawHeightPt = cropLayout.rawHeights[page];
+      const widthPt = cropLayout.widths[page];
+      const heightPt = cropLayout.heights[page];
       const x = Math.round(current.x[at]);
       const y = Math.round(current.y[at]);
-      const scale = wantedScale(current.scales[at], widthPt, heightPt);
+      const scale = wantedScale(current.scales[at], rawWidthPt, rawHeightPt);
       const right = x + widthPt * (scale / SCALE_ONE);
       const bottom = y + heightPt * (scale / SCALE_ONE);
       if (x < this.viewWidth && y < this.viewHeight && right > 0 && bottom > 0) {
@@ -454,6 +484,8 @@ class Compositor {
       linePages: this.annotator.linePageList.map((page) => ({ page, lines: this.annotator.lineCount(page) })),
       region: this.annotator.regionSelection,
       colorSettings: this.renderer.currentColorSettings,
+      autoCrop: reader.autoCrop,
+      croppedPages: cropLayout.croppedPageCount,
     };
   }
 
@@ -528,14 +560,21 @@ class Compositor {
 
     const before = this.reader.snapshot();
     const scaleBefore = this.reader.currentScale;
+    const cropRevBefore = this.cropLayout.revision;
     if (!this.playScenario(now)) {
       this.finishBench();
       return;
     }
     const moving = this.reader.advance(now);
+    const cropLayoutChanged = this.cropLayout.revision !== cropRevBefore;
+    if (cropLayoutChanged) {
+      this.renderer.invalidatePageFbos();
+      this.lastFingerprint = -1;
+    }
     const after = this.reader.snapshot();
     const moved =
       moving ||
+      cropLayoutChanged ||
       this.reader.currentScale !== scaleBefore ||
       after.page !== before.page ||
       after.v !== before.v ||
@@ -683,7 +722,7 @@ class Compositor {
   }
 
   private updateDemand(now: number): void {
-    if (now - this.lastDemandTime < DEMAND_INTERVAL_MS) {
+    if (this.lastFingerprint !== -1 && now - this.lastDemandTime < DEMAND_INTERVAL_MS) {
       return;
     }
     this.lastDemandTime = now;
@@ -707,8 +746,8 @@ class Compositor {
       residentNeighbourCount = collected.residentNeighbourCount;
     }
     buildDemand(this.encoder, {
-      widths: this.widths,
-      heights: this.heights,
+      widths: this.cropLayout.rawWidths,
+      heights: this.cropLayout.rawHeights,
       cache: this.cache,
       missingPlaceholders: this.planner.missingPlaceholders,
       wanted: this.wanted,
@@ -718,6 +757,7 @@ class Compositor {
       firstVisiblePage: this.planner.firstVisiblePage,
       lastVisiblePage: this.planner.lastVisiblePage,
       pagesPerSecond: this.reader.pagesPerSecond,
+      cropOf: (page) => this.cropLayout.effectiveCrop(page),
     });
     const fingerprint = this.encoder.fingerprint();
     const refreshDue =
@@ -741,6 +781,7 @@ class Compositor {
       pageTurnStyle: reader.effectivePageTurnStyle,
       direction: reader.readingDirection,
       curlZones: reader.curlZones(),
+      autoCrop: reader.autoCrop,
       spreads: reader.spreads,
       zoom: reader.zoomFactor,
       page: snapshot.page,
@@ -874,8 +915,8 @@ class Compositor {
     const captured = this.renderer.captureSpreadFbos(
       {
         reader: this.reader,
-        widths: this.widths,
-        heights: this.heights,
+        widths: this.cropLayout.widths,
+        heights: this.cropLayout.heights,
         cache: this.cache,
         planner: this.planner,
         annotator: this.annotator,
@@ -967,13 +1008,21 @@ async function start(message: InitMessage): Promise<void> {
     message.initialState !== undefined && message.initialState !== null
       ? message.initialState
       : session.readingState;
+  const pageLayout = session.pageLayout as PageLayoutHint;
+  const direction =
+    session.direction === 'R2L' || session.direction === 'L2R' ? session.direction : null;
+  const cropLayout = new PageCropLayout(widths, heights, {
+    autoCrop: message.autoCrop === true,
+    crops: session.crops ?? null,
+    plan: planSpreads(initialReading?.spreads ?? 'auto', pageLayout, direction),
+  });
   const reader = new Reader(
     {
       widths,
       heights,
-      pageLayout: session.pageLayout as PageLayoutHint,
-      direction:
-        session.direction === 'R2L' || session.direction === 'L2R' ? session.direction : null,
+      pageLayout,
+      direction,
+      cropLayout,
     },
     {
       devicePixelRatio: message.devicePixelRatio,
@@ -981,6 +1030,7 @@ async function start(message: InitMessage): Promise<void> {
       prefersReducedMotion: message.prefersReducedMotion,
       pageTurnStyle: message.pageTurnStyle,
       animationPreference: message.animationPreference,
+      autoCrop: message.autoCrop === true,
     },
     initialReading,
   );
@@ -996,8 +1046,7 @@ async function start(message: InitMessage): Promise<void> {
   }
   compositor = new Compositor(
     reader,
-    widths,
-    heights,
+    cropLayout,
     message.canvas,
     message.width,
     message.height,

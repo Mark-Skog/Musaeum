@@ -18,6 +18,7 @@ import {
   closeTabsToRight,
   createInitialTabsState,
   deriveFixedFitMode,
+  deriveTabAutoCrop,
   deriveTabColorSettings,
   deriveTabPageTurn,
   ephemeralTabId,
@@ -37,6 +38,7 @@ import {
   resolveFixedSnapshotZoom,
   resolveRestoredTurnStyle,
   selectTabByIndex,
+  setTabAutoCropOverride,
   setTabColorOverrides,
   setTabSnapshot,
   updateWorkTitleInTabs,
@@ -569,5 +571,60 @@ describe('tabs-model pure state machine', () => {
     expect(state.bookTabs[1].snapshot?.pageColorFilterOverride).toBeUndefined();
     expect(state.bookTabs[1].snapshot?.pageContrastOverride).toBeUndefined();
     expect(state.bookTabs[1].snapshot?.scanGammaOverride).toBeUndefined();
+  });
+
+  it('resolves and preserves per-tab autoCrop and autoCropOverride in ReaderTabSnapshot across tab operations', () => {
+    expect(deriveTabAutoCrop({})).toEqual({ autoCrop: false });
+    expect(deriveTabAutoCrop({ globalAutoCrop: true })).toEqual({ autoCrop: true });
+    expect(deriveTabAutoCrop({ globalAutoCrop: false, tabOverride: true })).toEqual({
+      autoCrop: true,
+      override: true,
+    });
+    expect(deriveTabAutoCrop({ globalAutoCrop: true, tabOverride: false })).toEqual({
+      autoCrop: false,
+      override: false,
+    });
+
+    let state = createInitialTabsState();
+    state = openBookTab(state, sampleBook(15, 'Scanned Treatise', 'pdf', 150));
+    state = setTabSnapshot(state, bookTabId(15), {
+      layout: 'fixed',
+      page: 34,
+      u: 0.2,
+      v: 0.45,
+      zoom: 1.3,
+      fitMode: 'manual',
+    });
+
+    // Enable per-tab autoCrop override while global default is false
+    state = setTabAutoCropOverride(state, bookTabId(15), true, false);
+    expect(state.bookTabs[0].snapshot).toMatchObject({
+      layout: 'fixed',
+      page: 34,
+      u: 0.2,
+      v: 0.45,
+      zoom: 1.3,
+      fitMode: 'manual',
+      autoCrop: true,
+      autoCropOverride: true,
+    });
+
+    // Preserved across title edits and tab reordering
+    state = openBookTab(state, sampleBook(16, 'Modern Monograph', 'pdf', 160));
+    state = updateWorkTitleInTabs(state, 150, 'Scanned Treatise (2nd Ed.)');
+    state = reorderBookTab(state, 0, 1);
+    expect(state.bookTabs[1].snapshot?.autoCrop).toBe(true);
+    expect(state.bookTabs[1].snapshot?.autoCropOverride).toBe(true);
+    expect(state.bookTabs[1].snapshot?.page).toBe(34);
+
+    // Clearing override inherits global `autoCrop: true` and removes `autoCropOverride`
+    state = setTabAutoCropOverride(state, bookTabId(15), null, true);
+    expect(state.bookTabs[1].snapshot?.autoCrop).toBe(true);
+    expect(state.bookTabs[1].snapshot?.autoCropOverride).toBeUndefined();
+
+    // Clearing override when global `autoCrop: false` falls back to `false`
+    state = setTabAutoCropOverride(state, bookTabId(15), null, false);
+    expect(state.bookTabs[1].snapshot?.autoCrop).toBe(false);
+    expect(state.bookTabs[1].snapshot?.autoCropOverride).toBeUndefined();
   });
 });

@@ -553,6 +553,8 @@ export interface Preferences {
   pageContrast: number;
   /** Scan luminance gamma exponent clamped to `[0.6, 1.6]`. */
   scanGamma: number;
+  /** Whether non-destructive Smart Auto-Crop trims outer page margins by default. */
+  autoCrop: boolean;
   /** The name annotations are signed with; empty for the system's user name. */
   annotationAuthor: string;
   /** The OCR's languages, as Tesseract names them, in order. */

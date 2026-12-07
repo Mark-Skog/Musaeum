@@ -13,6 +13,7 @@
  */
 
 import { toShown, toStored } from './chars';
+import { type CropBox, croppedUvToPageUv, isFullCropBox } from './crop';
 
 /** `"MLIN"`, the model's first word. */
 export const LINES_MAGIC = 0x4e494c4d;
@@ -372,20 +373,57 @@ export function sameWay(page: LinePage, a: VisualLine, b: VisualLine): boolean {
   return ax * bx + ay * by >= SAME_WAY;
 }
 
+/** Maps a displayed cropped `[0, 1]` point `(x, y)` back to canonical uncropped shown page UV. */
+export function croppedPointToShownPage(
+  point: { x: number; y: number },
+  crop: CropBox,
+): { x: number; y: number } {
+  if (isFullCropBox(crop)) {
+    return point;
+  }
+  const [x, y] = croppedUvToPageUv(point.x, point.y, crop);
+  return { x, y };
+}
+
+function lineIntersectsCrop(page: LinePage, line: VisualLine, crop: CropBox): boolean {
+  const minX = crop.left * page.aspect;
+  const maxX = crop.right * page.aspect;
+  return (
+    line.box[2] >= minX &&
+    line.box[0] <= maxX &&
+    line.box[3] + line.descent >= crop.top &&
+    line.box[1] - line.ascent <= crop.bottom
+  );
+}
+
 /**
  * What a drag from one point to another selects along a page's lines, both points as shown: the
  * first line from where the drag starts, the lines between whole, the last to where it ends. With
  * `snap` on, the ends go to the edges of the words they are in; off, they stay where the pointer
  * is. Empty when either point is nowhere near a line: on a picture, say. Only lines that run the
  * same way as the one the drag starts on count, for its end and between: a drag up the lines of
- * a page set on its side takes none of the level folio under them.
+ * a page set on its side takes none of the level folio under them. When a non-full `crop` is active,
+ * lines lying completely outside the cropped view are ignored.
  */
-export function snapRange(page: LinePage, from: { x: number; y: number }, to: { x: number; y: number }, snap: boolean): LinePiece[] {
-  const a = lineAt(page, from.x, from.y, true, NEAR_LINES);
+export function snapRange(
+  page: LinePage,
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  snap: boolean,
+  crop?: CropBox,
+): LinePiece[] {
+  const inCrop =
+    crop !== undefined && !isFullCropBox(crop)
+      ? (line: VisualLine): boolean => lineIntersectsCrop(page, line, crop)
+      : undefined;
+  const a = lineAt(page, from.x, from.y, true, NEAR_LINES, inCrop);
   if (a === null) {
     return [];
   }
-  const withA = (line: VisualLine): boolean => sameWay(page, a, line);
+  const withA =
+    inCrop === undefined
+      ? (line: VisualLine): boolean => sameWay(page, a, line)
+      : (line: VisualLine): boolean => inCrop(line) && sameWay(page, a, line);
   const b = lineAt(page, to.x, to.y, true, NEAR_LINES, withA);
   if (b === null) {
     return [];

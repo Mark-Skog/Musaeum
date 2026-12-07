@@ -12,6 +12,13 @@
  * viewport's top-left corner. It means the same in either mode, at any zoom and any window size.
  */
 
+import {
+  type CropBox,
+  croppedUvToPageUv,
+  FULL_CROP_BOX,
+  isFullCropBox,
+  pageUvToCroppedUv,
+} from './crop';
 import type { Row } from './spreads';
 import { BLANK } from './spreads';
 
@@ -92,6 +99,7 @@ export class ContinuousView {
     private readonly widths: Float32Array,
     private readonly heights: Float32Array,
     readonly gapPt: number,
+    private readonly cropOf: (page: number) => CropBox = () => FULL_CROP_BOX,
   ) {
     this.tops = new Float64Array(rows.length);
     this.rowOfPage = new Int32Array(widths.length);
@@ -198,7 +206,7 @@ export class ContinuousView {
     return Math.min(Math.max(0, page), this.rowOfPage.length - 1);
   }
 
-  /** The Locator of the point at the viewport's top-left corner. */
+  /** The Locator of the point at the viewport's top-left corner, in canonical uncropped `[0, 1]` UV. */
   locatorAt(topPt: number, leftPt: number, scale: number, view: Viewport): Locator {
     if (this.rows.length === 0) {
       return { page: 0, u: 0, v: 0 };
@@ -210,12 +218,21 @@ export class ContinuousView {
     }
     const page = this.rows[index].pages[0];
     const origin = this.pageOrigin(page);
+    const overflowsX = this.overflows(scale, view);
     // A column narrower than the viewport is centred, and then the left edge is the page's own.
-    const left = this.overflows(scale, view) ? leftPt : origin.x;
+    const left = overflowsX ? leftPt : origin.x;
+    const uCrop = clamp01((left - origin.x) / this.widths[page]);
+    const inGapAbove = topPt < origin.y;
+    const vCrop = inGapAbove ? 0 : clamp01((topPt - origin.y) / this.heights[page]);
+    const crop = this.cropOf(page);
+    if (isFullCropBox(crop)) {
+      return { page, u: uCrop, v: vCrop };
+    }
+    const [uPage, vPage] = croppedUvToPageUv(uCrop, vCrop, crop);
     return {
       page,
-      u: clamp01((left - origin.x) / this.widths[page]),
-      v: clamp01((topPt - origin.y) / this.heights[page]),
+      u: overflowsX ? clamp01(uPage) : 0,
+      v: inGapAbove ? 0 : clamp01(vPage),
     };
   }
 
@@ -223,9 +240,13 @@ export class ContinuousView {
   pointOf(locator: Locator): { xPt: number; yPt: number } {
     const page = this.clampPage(locator.page);
     const origin = this.pageOrigin(page);
+    const crop = this.cropOf(page);
+    const [uCrop, vCrop] = isFullCropBox(crop)
+      ? [locator.u, locator.v]
+      : pageUvToCroppedUv(clamp01(locator.u), clamp01(locator.v), crop);
     return {
-      xPt: origin.x + clamp01(locator.u) * this.widths[page],
-      yPt: origin.y + clamp01(locator.v) * this.heights[page],
+      xPt: origin.x + clamp01(uCrop) * this.widths[page],
+      yPt: origin.y + clamp01(vCrop) * this.heights[page],
     };
   }
 
@@ -248,6 +269,7 @@ export class PaginatedView {
     readonly rows: Row[],
     private readonly widths: Float32Array,
     private readonly heights: Float32Array,
+    private readonly cropOf: (page: number) => CropBox = () => FULL_CROP_BOX,
   ) {
     this.offsets = rows.map(slotOffsets);
     this.rowOfPage = new Int32Array(widths.length);
@@ -304,18 +326,27 @@ export class PaginatedView {
     });
   }
 
-  /** The Locator at the viewport's top-left corner, for a row panned by `pan`. */
+  /** The Locator at the viewport's top-left corner, for a row panned by `pan`, in canonical `[0, 1]` UV. */
   locatorAt(screen: number, scale: number, pan: Pan, view: Viewport): Locator {
     const row = this.rows[screen];
     const page = row.pages[0];
     const slot = row.slots.indexOf(page);
     const offsets = this.offsets[screen];
-    const left = row.widthPt * scale <= view.width ? 0 : pan.x / scale;
-    const top = row.heightPt * scale <= view.height ? 0 : pan.y / scale;
+    const overflowsX = row.widthPt * scale > view.width;
+    const overflowsY = row.heightPt * scale > view.height;
+    const left = overflowsX ? pan.x / scale : 0;
+    const top = overflowsY ? pan.y / scale : 0;
+    const uCrop = clamp01((left - offsets.x[slot]) / this.widths[page]);
+    const vCrop = clamp01((top - offsets.y[slot]) / this.heights[page]);
+    const crop = this.cropOf(page);
+    if (isFullCropBox(crop)) {
+      return { page, u: uCrop, v: vCrop };
+    }
+    const [uPage, vPage] = croppedUvToPageUv(uCrop, vCrop, crop);
     return {
       page,
-      u: clamp01((left - offsets.x[slot]) / this.widths[page]),
-      v: clamp01((top - offsets.y[slot]) / this.heights[page]),
+      u: overflowsX ? clamp01(uPage) : 0,
+      v: overflowsY ? clamp01(vPage) : 0,
     };
   }
 
@@ -325,9 +356,13 @@ export class PaginatedView {
     const row = this.rows[screen];
     const slot = Math.max(0, row.slots.indexOf(locator.page));
     const offsets = this.offsets[screen];
+    const crop = this.cropOf(locator.page);
+    const [uCrop, vCrop] = isFullCropBox(crop)
+      ? [locator.u, locator.v]
+      : pageUvToCroppedUv(clamp01(locator.u), clamp01(locator.v), crop);
     return {
-      x: (offsets.x[slot] + clamp01(locator.u) * this.widths[locator.page]) * scale,
-      y: (offsets.y[slot] + clamp01(locator.v) * this.heights[locator.page]) * scale,
+      x: (offsets.x[slot] + clamp01(uCrop) * this.widths[locator.page]) * scale,
+      y: (offsets.y[slot] + clamp01(vCrop) * this.heights[locator.page]) * scale,
     };
   }
 

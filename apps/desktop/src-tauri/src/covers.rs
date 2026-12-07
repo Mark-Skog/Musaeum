@@ -230,9 +230,8 @@ fn draw_page(library: &Library, path: &Path, hash: &Hash, own_file: bool) -> Res
     let (sender, results) = mpsc::channel();
     pool.start_background(
         BackgroundWork {
-            analyze: Vec::new(),
             thumbnails: vec![0],
-            lines: Vec::new(),
+            ..BackgroundWork::default()
         },
         Box::new(move |result| {
             let _ = sender.send(result);
@@ -258,7 +257,11 @@ fn draw_page(library: &Library, path: &Path, hash: &Hash, own_file: bool) -> Res
                 break Ok(false);
             }
             Ok(BackgroundResult::Finished) => break Ok(false),
-            Ok(BackgroundResult::Content { .. } | BackgroundResult::Lines { .. }) => {}
+            Ok(
+                BackgroundResult::Crop { .. }
+                | BackgroundResult::Content { .. }
+                | BackgroundResult::Lines { .. },
+            ) => {}
             Err(_) => break Err("the worker did not draw the cover in time".to_owned()),
         }
     };

@@ -12,6 +12,7 @@
  */
 
 import type { PageTurnStyle } from '../protocol';
+import { croppedUvToPageUv, type PageCropEntry } from './crop';
 import {
   computeCurlGeometry,
   constrainCurlTarget,
@@ -30,10 +31,10 @@ import {
   windVariantForTurn,
 } from './curl-math';
 import { WheelClassifier, type WheelInput, type WheelSource } from './input';
+import { PageCropLayout } from './layout';
 import type { CurlZoneBand, CurlZones } from './messages';
 import {
   BLANK,
-  buildRows,
   type PageLayoutHint,
   planSpreads,
   type ReadingDirection,
@@ -70,6 +71,8 @@ export interface DocumentShape {
   heights: Float32Array;
   pageLayout: PageLayoutHint;
   direction: 'L2R' | 'R2L' | null;
+  crops?: readonly PageCropEntry[] | null;
+  cropLayout?: PageCropLayout;
 }
 
 export interface ReaderOptions {
@@ -83,6 +86,8 @@ export interface ReaderOptions {
   pageTurnStyle?: PageTurnStyle;
   /** User's animation preference for this document (preserved across reduced motion). */
   animationPreference?: boolean;
+  /** Initial non-destructive Smart Auto-Crop state (`false` by default). */
+  autoCrop?: boolean;
 }
 
 export interface WheelEventInput extends WheelInput {
@@ -287,9 +292,11 @@ function combineReleaseVelocity(smoothVel: number, flickVel: number): number {
 
 export class Reader {
   readonly pageCount: number;
+  readonly cropLayout: PageCropLayout;
   private readonly widths: Float32Array;
   private readonly heights: Float32Array;
   private readonly hints: { pageLayout: PageLayoutHint; direction: 'L2R' | 'R2L' | null };
+  private readonly pendingLazyCrops: PageCropEntry[] = [];
 
   mode: ReadingMode;
   /** The paginated mode's page turn, kept while reading continuously. */
@@ -358,9 +365,17 @@ export class Reader {
     private readonly options: ReaderOptions,
     saved: ReadingSnapshot | null,
   ) {
-    this.widths = document.widths;
-    this.heights = document.heights;
-    this.pageCount = document.widths.length;
+    const initialSpreads = saved?.spreads ?? 'auto';
+    this.cropLayout =
+      document.cropLayout ??
+      new PageCropLayout(document.widths, document.heights, {
+        autoCrop: options.autoCrop === true,
+        crops: document.crops,
+        plan: planSpreads(initialSpreads, document.pageLayout, document.direction),
+      });
+    this.widths = this.cropLayout.widths;
+    this.heights = this.cropLayout.heights;
+    this.pageCount = this.cropLayout.pageCount;
     this.hints = { pageLayout: document.pageLayout, direction: document.direction };
     this.turnStyle = options.pageTurnStyle === 'slide' ? 'slide' : 'curl';
     if (options.animationPreference === false) {
@@ -419,12 +434,23 @@ export class Reader {
 
   // --- Layout ---
 
+  private rebuildViews(): void {
+    const cropOf = (page: number) => this.cropLayout.effectiveCrop(page);
+    this.continuous = new ContinuousView(
+      this.rows,
+      this.widths,
+      this.heights,
+      PAGE_GAP_PT,
+      cropOf,
+    );
+    this.paginated = new PaginatedView(this.rows, this.widths, this.heights, cropOf);
+  }
+
   private relayout(): void {
     const plan = planSpreads(this.spreads, this.hints.pageLayout, this.hints.direction);
     this.direction = plan.direction;
-    this.rows = buildRows(this.widths, this.heights, plan);
-    this.continuous = new ContinuousView(this.rows, this.widths, this.heights, PAGE_GAP_PT);
-    this.paginated = new PaginatedView(this.rows, this.widths, this.heights);
+    this.rows = this.cropLayout.rebuildForPlan(plan).rows;
+    this.rebuildViews();
     this.moveTo(this.locator);
   }
 
@@ -546,6 +572,82 @@ export class Reader {
       this.spreads = setting;
       this.relayout();
     }
+  }
+
+  /** Whether non-destructive Smart Auto-Crop is currently active. */
+  get autoCrop(): boolean {
+    return this.cropLayout.autoCrop;
+  }
+
+  /**
+   * Toggles non-destructive Smart Auto-Crop live while preserving the current canonical `locator`
+   * (`{ page, u, v }`), returning the page indices whose effective `CropBox` changed.
+   */
+  setAutoCrop(on: boolean): number[] {
+    if (this.pendingLazyCrops.length > 0) {
+      this.cropLayout.updateCrops(this.pendingLazyCrops.splice(0));
+    }
+    if (on === this.cropLayout.autoCrop) {
+      return [];
+    }
+    const changed = this.cropLayout.setAutoCrop(on);
+    this.rows = this.cropLayout.rows;
+    this.rebuildViews();
+    this.moveTo(this.locator);
+    return changed;
+  }
+
+  /**
+   * Applies incremental background `CropBox` updates smoothly without ever jumping back to page 0
+   * or interrupting an in-flight physical page curl or drag gesture.
+   */
+  updatePageCrops(crops: readonly PageCropEntry[]): number[] {
+    if (crops.length === 0) {
+      return [];
+    }
+    if (!this.cropLayout.autoCrop) {
+      return this.cropLayout.updateCrops(crops);
+    }
+    const midPaginatedMotion =
+      this.mode.kind === 'paginated' &&
+      (this.hasActiveCurl() || this.dragging !== null || !this.strip.atRest);
+    if (midPaginatedMotion) {
+      this.pendingLazyCrops.push(...crops);
+      return [];
+    }
+    return this.applyLazyCrops(crops);
+  }
+
+  private applyLazyCrops(crops: readonly PageCropEntry[]): number[] {
+    const anchor = this.locator;
+    const scrollDeltaPt = this.targetTopPt - this.topPt;
+    const changed = this.cropLayout.updateCrops(crops);
+    if (changed.length === 0) {
+      return [];
+    }
+    this.rows = this.cropLayout.rows;
+    this.rebuildViews();
+    if (this.pageCount === 0) {
+      return changed;
+    }
+    if (this.mode.kind === 'continuous') {
+      const scale = this.continuousScale(this.zoom);
+      const pos = this.continuous.positionOf(anchor, scale, this.view);
+      this.topPt = pos.topPt;
+      this.targetTopPt = clamp(
+        pos.topPt + scrollDeltaPt,
+        0,
+        this.continuous.maxTopPt(scale, this.view),
+      );
+      this.leftPt = pos.leftPt;
+      this.lastFrameTopPt = this.topPt;
+    } else {
+      this.screen = this.paginated.screenOf(anchor.page);
+      this.strip.snap(this.screen * this.stride);
+      const scale = this.screenScale(this.screen, this.zoom);
+      this.pan = this.paginated.panFor(anchor, scale, this.view);
+    }
+    return changed;
   }
 
   /** Zooms to a factor over what fits, keeping the point under `anchor` where it is. */
@@ -1732,6 +1834,14 @@ export class Reader {
       if (this.dragging === null) {
         this.strip.step(dt);
       }
+      if (
+        this.pendingLazyCrops.length > 0 &&
+        !this.hasActiveCurl() &&
+        this.dragging === null &&
+        this.strip.atRest
+      ) {
+        this.applyLazyCrops(this.pendingLazyCrops.splice(0));
+      }
     }
     const moving = this.isMoving();
     this.clockAtRest = !moving && !this.hasPendingRiffle();
@@ -2007,16 +2117,17 @@ export class Reader {
     this.updatePaginatedLocator();
   }
 
-  /** The document point under a pixel of the viewport, as a Locator. */
+  /** The document point under a pixel of the viewport, as a canonical uncropped Locator. */
   private locatorUnder(x: number, y: number): Locator {
     const placed = new PlacedPages(16);
     this.placeCurrent(placed);
     for (let at = 0; at < placed.count; at++) {
       const page = placed.pages[at];
       const scale = placed.scales[at];
-      const u = (x - placed.x[at]) / (this.widths[page] * scale);
-      const v = (y - placed.y[at]) / (this.heights[page] * scale);
-      if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
+      const uCrop = (x - placed.x[at]) / (this.widths[page] * scale);
+      const vCrop = (y - placed.y[at]) / (this.heights[page] * scale);
+      if (uCrop >= 0 && uCrop <= 1 && vCrop >= 0 && vCrop <= 1) {
+        const [u, v] = croppedUvToPageUv(uCrop, vCrop, this.cropLayout.effectiveCrop(page));
         return { page, u, v };
       }
     }

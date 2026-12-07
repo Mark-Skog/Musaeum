@@ -591,6 +591,7 @@ const mocks = vi.hoisted(() => {
     pageColorFilter: 'none',
     pageContrast: 1.0,
     scanGamma: 1.0,
+    autoCrop: false,
     annotationAuthor: '',
     ocrLanguages: ['por', 'eng'],
     sidebarWidth: 240,

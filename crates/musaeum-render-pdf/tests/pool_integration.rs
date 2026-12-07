@@ -716,7 +716,7 @@ fn background_work_classifies_every_page_and_draws_its_thumbnail() {
         BackgroundWork {
             analyze: pages.clone(),
             thumbnails: pages,
-            lines: Vec::new(),
+            ..BackgroundWork::default()
         },
     );
 
@@ -775,7 +775,7 @@ fn wanted_tiles_go_first_while_background_work_runs() {
         BackgroundWork {
             analyze: all.clone(),
             thumbnails: all,
-            lines: Vec::new(),
+            ..BackgroundWork::default()
         },
     );
 
@@ -890,7 +890,7 @@ fn background_work_finishes_even_when_its_worker_is_killed() {
         BackgroundWork {
             analyze: all.clone(),
             thumbnails: all,
-            lines: Vec::new(),
+            ..BackgroundWork::default()
         },
     );
     for _ in 0..3 {

@@ -161,6 +161,8 @@ pub struct Preferences {
     pub page_contrast: f64,
     /// Scan luminance gamma exponent clamped to [`SCAN_GAMMA_MIN`]..=[`SCAN_GAMMA_MAX`].
     pub scan_gamma: f64,
+    /// Whether non-destructive Smart Auto-Crop trims outer page margins by default.
+    pub auto_crop: bool,
     /// The name annotations are signed with in a PDF, an XFDF file or a report; empty for the
     /// system's user name.
     pub annotation_author: String,
@@ -191,6 +193,7 @@ impl Default for Preferences {
             page_color_filter: PageColorFilter::default(),
             page_contrast: PAGE_CONTRAST_DEFAULT,
             scan_gamma: SCAN_GAMMA_DEFAULT,
+            auto_crop: false,
             annotation_author: String::new(),
             ocr_languages: DEFAULT_OCR_LANGUAGES.map(str::to_owned).to_vec(),
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -220,6 +223,7 @@ pub struct PreferencesPatch {
     pub page_color_filter: Option<String>,
     pub page_contrast: Option<f64>,
     pub scan_gamma: Option<f64>,
+    pub auto_crop: Option<bool>,
     pub annotation_author: Option<String>,
     pub ocr_languages: Option<Vec<String>>,
     pub sidebar_width: Option<i64>,
@@ -271,6 +275,9 @@ fn checked(patch: &PreferencesPatch) -> Result<Vec<(&'static str, Value)>> {
             return Err(Error::Refused(tr!(PreferenceNumberNotFinite)));
         }
         rows.push(("scanGamma", serde_json::to_value(clamp_scan_gamma(gamma))?));
+    }
+    if let Some(auto_crop) = patch.auto_crop {
+        rows.push(("autoCrop", Value::from(auto_crop)));
     }
     if let Some(author) = &patch.annotation_author {
         rows.push(("annotationAuthor", Value::from(checked_author(author)?)));
@@ -557,6 +564,11 @@ fn apply_kept(preferences: &mut Preferences, key: &str, value: Value) {
         "scanGamma" => {
             if let Some(gamma) = value.as_f64().filter(|v| v.is_finite()) {
                 preferences.scan_gamma = clamp_scan_gamma(gamma);
+            }
+        }
+        "autoCrop" => {
+            if let Some(auto_crop) = value.as_bool() {
+                preferences.auto_crop = auto_crop;
             }
         }
         "annotationAuthor" => {

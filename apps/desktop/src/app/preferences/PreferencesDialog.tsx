@@ -296,6 +296,16 @@ export function PreferencesDialog({ onClose }: PreferencesDialogProps): React.JS
                   </Button>
                 </div>
               ) : null}
+              <Checkbox
+                className="prefs-choice"
+                id="prefs-auto-crop"
+                isSelected={preferences?.autoCrop ?? false}
+                onChange={(autoCrop) => void save({ autoCrop })}
+              >
+                <span className="check-box" aria-hidden="true" />
+                <span>{t('prefs.autoCrop.label')}</span>
+              </Checkbox>
+              <p className="prefs-hint">{t('prefs.autoCrop.hint')}</p>
             </section>
 
             <section className="prefs-section" aria-labelledby={`${titleId}-sidebar`}>

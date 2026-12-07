@@ -27,8 +27,16 @@ import {
   wordAt,
 } from './chars';
 import {
+  clipQuadToRect,
+  type CropBox,
+  croppedUvToPageUv,
+  FULL_CROP_BOX,
+  pageUvToCroppedUv,
+} from './crop';
+import {
   boxQuad,
   clipOf,
+  croppedPointToShownPage,
   decodeLines,
   dhashRgba,
   type LinePage,
@@ -209,7 +217,20 @@ export class Annotator {
     private readonly heights: Float32Array,
     private readonly post: (message: AnnotatorMessage) => void,
     private readonly readFrame: FrameReader | null = null,
+    private readonly cropOf: (page: number) => CropBox = () => FULL_CROP_BOX,
   ) {}
+
+  private displayedSize(
+    page: number,
+    scale: number,
+  ): { crop: CropBox; width: number; height: number } {
+    const crop = this.cropOf(page);
+    return {
+      crop,
+      width: (crop.right - crop.left) * this.widths[page] * scale,
+      height: (crop.bottom - crop.top) * this.heights[page] * scale,
+    };
+  }
 
   /** Changes what a press on a page does. Whatever is selected or drawn goes. */
   setTool(tool: Tool): void {
@@ -384,15 +405,21 @@ export class Annotator {
     return `${this.overlayRevision}:${markCount}:${hasSel ? `${this.focus?.start.index ?? 0}-${this.focus?.end.index ?? 0}` : '0'}:${hasReg ? `${this.gesture?.end.x ?? 0},${this.gesture?.end.y ?? 0},${this.region !== null ? 1 : 0}` : '0'}`;
   }
 
-  /** Where a point of the canvas is on a page, in the page's stored frame. */
-  private pageAt(x: number, y: number, placed: PlacedPages, nearest: boolean): { page: number; u: number; v: number } | null {
+  /** Where a point of the canvas is on a page, in the page's canonical uncropped stored `[0, 1]` frame. */
+  private pageAt(
+    x: number,
+    y: number,
+    placed: PlacedPages,
+    nearest: boolean,
+  ): { page: number; u: number; v: number } | null {
     let best: { page: number; u: number; v: number } | null = null;
     let bestDistance = Infinity;
     for (let at = 0; at < placed.count; at++) {
       const page = placed.pages[at];
-      const scale = placed.scales[at];
-      const width = this.widths[page] * scale;
-      const height = this.heights[page] * scale;
+      const { crop, width, height } = this.displayedSize(page, placed.scales[at]);
+      if (!(width > 0) || !(height > 0)) {
+        continue;
+      }
       const left = placed.x[at];
       const top = placed.y[at];
       const dx = x < left ? left - x : x > left + width ? x - left - width : 0;
@@ -400,10 +427,10 @@ export class Annotator {
       const distance = dx + dy;
       if (distance < bestDistance && (nearest || distance === 0)) {
         bestDistance = distance;
-        const layer = this.pages.get(page);
-        const shownX = Math.min(1, Math.max(0, (x - left) / width));
-        const shownY = Math.min(1, Math.max(0, (y - top) / height));
-        const [u, v] = layer === undefined ? [shownX, shownY] : storedOf(shownX, shownY, layer.rotation);
+        const uCrop = Math.min(1, Math.max(0, (x - left) / width));
+        const vCrop = Math.min(1, Math.max(0, (y - top) / height));
+        const [shownX, shownY] = croppedUvToPageUv(uCrop, vCrop, crop);
+        const [u, v] = toStored(shownX, shownY, this.rotationOf(page));
         best = { page, u, v };
       }
     }
@@ -457,28 +484,41 @@ export class Annotator {
   }
 
   /**
-   * Where a point of the canvas is on a page as shown, in fractions: on the page under it, or with
-   * `page` on that page wherever it is, clamped to it. Null when there is no such page placed.
+   * Where a point of the canvas is on a page in canonical uncropped shown `[0, 1]` UV: on the page
+   * under it, or with `page` on that page wherever it is, clamped to its visible cropped bounds.
+   * Null when there is no such page placed.
    */
-  private shownAt(x: number, y: number, placed: PlacedPages, page: number | null): { page: number; x: number; y: number } | null {
+  private shownAt(
+    x: number,
+    y: number,
+    placed: PlacedPages,
+    page: number | null,
+  ): { page: number; x: number; y: number } | null {
     for (let at = 0; at < placed.count; at++) {
       const candidate = placed.pages[at];
       if (page !== null && candidate !== page) {
         continue;
       }
-      const width = this.widths[candidate] * placed.scales[at];
-      const height = this.heights[candidate] * placed.scales[at];
+      const { crop, width, height } = this.displayedSize(candidate, placed.scales[at]);
+      if (!(width > 0) || !(height > 0)) {
+        continue;
+      }
       const sx = (x - placed.x[at]) / width;
       const sy = (y - placed.y[at]) / height;
       const inside = sx >= 0 && sx <= 1 && sy >= 0 && sy <= 1;
       if (page !== null || inside) {
-        return { page: candidate, x: Math.min(1, Math.max(0, sx)), y: Math.min(1, Math.max(0, sy)) };
+        const clamped = {
+          x: Math.min(1, Math.max(0, sx)),
+          y: Math.min(1, Math.max(0, sy)),
+        };
+        const mapped = croppedPointToShownPage(clamped, crop);
+        return { page: candidate, x: mapped.x, y: mapped.y };
       }
     }
     return null;
   }
 
-  /** The region the gesture makes now, as shown, or null if it makes none. */
+  /** The region the gesture makes now, as shown in canonical uncropped UV, or null if it makes none. */
   private gestureQuads(): { shown: number[][]; lines: LinePiece[] } | null {
     const gesture = this.gesture;
     if (gesture === null) {
@@ -490,7 +530,13 @@ export class Annotator {
         if (model === undefined) {
           return null;
         }
-        const lines = snapRange(model, gesture.start, gesture.end, this.snap);
+        const lines = snapRange(
+          model,
+          gesture.start,
+          gesture.end,
+          this.snap,
+          this.cropOf(gesture.page),
+        );
         const shown = lines.flatMap((piece) => pieceQuads(model, model.lines[piece.index], piece, this.snap));
         return shown.length > 0 ? { shown, lines } : null;
       }
@@ -789,36 +835,65 @@ export class Annotator {
   }
 
   /** The box around quads of a page, in device pixels of the canvas, if the page is on screen. */
-  private boundsOf(page: number, quads: number[][], placed: PlacedPages): { x: number; y: number; width: number; height: number } | null {
+  private boundsOf(
+    page: number,
+    quads: number[][],
+    placed: PlacedPages,
+  ): { x: number; y: number; width: number; height: number } | null {
     for (let at = 0; at < placed.count; at++) {
       if (placed.pages[at] !== page) {
         continue;
       }
       const rotation = this.rotationOf(page);
-      const width = this.widths[page] * placed.scales[at];
-      const height = this.heights[page] * placed.scales[at];
+      const { crop, width, height } = this.displayedSize(page, placed.scales[at]);
+      if (!(width > 0) || !(height > 0)) {
+        return null;
+      }
+      const pageLeft = placed.x[at];
+      const pageTop = placed.y[at];
+      const pageRight = pageLeft + width;
+      const pageBottom = pageTop + height;
       let left = Infinity;
       let top = Infinity;
       let right = -Infinity;
       let bottom = -Infinity;
       for (const quad of quads) {
         for (let corner = 0; corner < 4; corner++) {
-          const [sx, sy] = toShown(quad[corner * 2], quad[corner * 2 + 1], rotation);
-          const x = placed.x[at] + sx * width;
-          const y = placed.y[at] + sy * height;
+          const [uShown, vShown] = toShown(quad[corner * 2], quad[corner * 2 + 1], rotation);
+          const [uCrop, vCrop] = pageUvToCroppedUv(uShown, vShown, crop);
+          const x = pageLeft + uCrop * width;
+          const y = pageTop + vCrop * height;
           left = Math.min(left, x);
           right = Math.max(right, x);
           top = Math.min(top, y);
           bottom = Math.max(bottom, y);
         }
       }
-      return Number.isFinite(left) ? { x: left, y: top, width: right - left, height: bottom - top } : null;
+      if (!Number.isFinite(left)) {
+        return null;
+      }
+      const clampedLeft = Math.min(pageRight, Math.max(pageLeft, left));
+      const clampedRight = Math.min(pageRight, Math.max(pageLeft, right));
+      const clampedTop = Math.min(pageBottom, Math.max(pageTop, top));
+      const clampedBottom = Math.min(pageBottom, Math.max(pageTop, bottom));
+      if (clampedRight <= clampedLeft || clampedBottom <= clampedTop) {
+        return null;
+      }
+      return {
+        x: clampedLeft,
+        y: clampedTop,
+        width: clampedRight - clampedLeft,
+        height: clampedBottom - clampedTop,
+      };
     }
     return null;
   }
 
   /** Pushes this frame's marks and selection, over the pages as they are placed. */
-  draw(sink: { mark(corners: ArrayLike<number>, light: ArrayLike<number>, dark: ArrayLike<number>): void }, placed: PlacedPages): void {
+  draw(
+    sink: { mark(corners: ArrayLike<number>, light: ArrayLike<number>, dark: ArrayLike<number>): void },
+    placed: PlacedPages,
+  ): void {
     const corners = new Float32Array(8);
     const spans = this.anchor === null ? [] : this.spans();
     const drawing = this.gesture !== null ? this.gestureQuads() : null;
@@ -826,9 +901,22 @@ export class Annotator {
     const drawn = drawing?.shown ?? this.region?.shown ?? null;
     for (let at = 0; at < placed.count; at++) {
       const page = placed.pages[at];
-      const width = this.widths[page] * placed.scales[at];
-      const height = this.heights[page] * placed.scales[at];
-      this.emitPageMarks(sink, page, placed.x[at], placed.y[at], width, height, spans, drawnPage, drawn, corners);
+      const { crop, width, height } = this.displayedSize(page, placed.scales[at]);
+      if (width > 0 && height > 0) {
+        this.emitPageMarks(
+          sink,
+          page,
+          placed.x[at],
+          placed.y[at],
+          width,
+          height,
+          crop,
+          spans,
+          drawnPage,
+          drawn,
+          corners,
+        );
+      }
     }
   }
 
@@ -843,12 +931,27 @@ export class Annotator {
     width: number,
     height: number,
   ): void {
+    if (!(width > 0) || !(height > 0)) {
+      return;
+    }
     const corners = new Float32Array(8);
     const spans = this.anchor === null ? [] : this.spans();
     const drawing = this.gesture !== null ? this.gestureQuads() : null;
     const drawnPage = this.gesture?.page ?? this.region?.selection.page ?? -1;
     const drawn = drawing?.shown ?? this.region?.shown ?? null;
-    this.emitPageMarks(sink, page, 0, 0, width, height, spans, drawnPage, drawn, corners);
+    this.emitPageMarks(
+      sink,
+      page,
+      0,
+      0,
+      width,
+      height,
+      this.cropOf(page),
+      spans,
+      drawnPage,
+      drawn,
+      corners,
+    );
   }
 
   private emitPageMarks(
@@ -858,6 +961,7 @@ export class Annotator {
     y0: number,
     width: number,
     height: number,
+    crop: CropBox,
     spans: readonly PageSpan[],
     drawnPage: number,
     drawn: number[][] | null,
@@ -869,12 +973,26 @@ export class Annotator {
     if (marks === undefined && span === undefined && region === null) {
       return;
     }
+    const minX = x0;
+    const minY = y0;
+    const maxX = x0 + width;
+    const maxY = y0 + height;
     const rotation = this.rotationOf(page);
+    const emitClipped = (
+      quadCorners: ArrayLike<number>,
+      light: ArrayLike<number>,
+      dark: ArrayLike<number>,
+    ): void => {
+      for (const clipped of clipQuadToRect(quadCorners, minX, minY, maxX, maxY)) {
+        sink.mark(clipped, light, dark);
+      }
+    };
     const place = (quad: ArrayLike<number>): void => {
       for (let corner = 0; corner < 4; corner++) {
-        const [sx, sy] = toShown(quad[corner * 2], quad[corner * 2 + 1], rotation);
-        corners[corner * 2] = x0 + sx * width;
-        corners[corner * 2 + 1] = y0 + sy * height;
+        const [uShown, vShown] = toShown(quad[corner * 2], quad[corner * 2 + 1], rotation);
+        const [uCrop, vCrop] = pageUvToCroppedUv(uShown, vShown, crop);
+        corners[corner * 2] = x0 + uCrop * width;
+        corners[corner * 2 + 1] = y0 + vCrop * height;
       }
     };
     for (const mark of marks ?? []) {
@@ -884,14 +1002,14 @@ export class Annotator {
         place(quad);
         if (mark.kind === 'underline') {
           underline(corners);
-          sink.mark(corners, ink, fill);
+          emitClipped(corners, ink, fill);
         } else {
-          sink.mark(corners, fill, fillDark);
+          emitClipped(corners, fill, fillDark);
         }
         if (mark.note && index === 0) {
           place(quad);
           noteTab(corners);
-          sink.mark(corners, ink, fill);
+          emitClipped(corners, ink, fill);
         }
       });
     }
@@ -899,37 +1017,25 @@ export class Annotator {
     if (span !== undefined && layer !== undefined) {
       for (const quad of lineQuads(layer, span.start, span.end)) {
         place(quad);
-        sink.mark(corners, SELECTION, SELECTION_DARK);
+        emitClipped(corners, SELECTION, SELECTION_DARK);
       }
     }
     if (region !== null) {
-      // As shown already: placed without turning.
+      // As shown in canonical uncropped UV: map through `pageUvToCroppedUv` without re-rotating.
       for (const quad of region) {
         for (let corner = 0; corner < 4; corner++) {
-          corners[corner * 2] = x0 + quad[corner * 2] * width;
-          corners[corner * 2 + 1] = y0 + quad[corner * 2 + 1] * height;
+          const [uCrop, vCrop] = pageUvToCroppedUv(quad[corner * 2], quad[corner * 2 + 1], crop);
+          corners[corner * 2] = x0 + uCrop * width;
+          corners[corner * 2 + 1] = y0 + vCrop * height;
         }
-        sink.mark(corners, SELECTION, SELECTION_DARK);
+        emitClipped(corners, SELECTION, SELECTION_DARK);
         if (this.tool === 'rect') {
           for (const edge of boxEdges(corners)) {
-            sink.mark(edge, BOX_EDGE, BOX_EDGE_DARK);
+            emitClipped(edge, BOX_EDGE, BOX_EDGE_DARK);
           }
         }
       }
     }
-  }
-}
-
-function storedOf(x: number, y: number, rotation: number): [number, number] {
-  switch (rotation & 3) {
-    case 1:
-      return [y, 1 - x];
-    case 2:
-      return [1 - x, 1 - y];
-    case 3:
-      return [1 - y, x];
-    default:
-      return [x, y];
   }
 }
 

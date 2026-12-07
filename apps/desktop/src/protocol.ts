@@ -167,6 +167,21 @@ export interface SavedReadingState {
   spreads: 'auto' | 'single' | 'double';
 }
 
+export const SESSION_CROPS_EVENT = 'session-crops' as const;
+
+export interface SessionPageCrop {
+  page: number;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface SessionCropsPayload {
+  session: number;
+  crops: SessionPageCrop[];
+}
+
 export interface SessionInfo {
   id: number;
   /** Which worker reads the file, told from its bytes. */
@@ -187,8 +202,10 @@ export interface SessionInfo {
   /** The library's document, if the file is in the library. */
   documentId: number | null;
   readingState: SavedReadingState | null;
-  /** Pages left to classify and to draw thumbnails of, in the background, when it opened. */
-  background: { toClassify: number; toDraw: number; toTrace: number };
+  /** Pages left to crop, classify, draw thumbnails of, and trace in the background on open. */
+  background: { toCrop?: number; toClassify: number; toDraw: number; toTrace: number };
+  /** Cached non-full Smart Auto-Crop boxes returned immediately (`0 ms`) on reopen. */
+  crops?: SessionPageCrop[];
 }
 
 export interface BenchOptions {

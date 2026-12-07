@@ -112,6 +112,11 @@ export function currentPageColorSettings(): PageColorSettings {
   };
 }
 
+/** Global Smart Auto-Crop default as currently kept in `Preferences`. */
+export function currentAutoCrop(): boolean {
+  return view?.preferences.autoCrop === true;
+}
+
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);

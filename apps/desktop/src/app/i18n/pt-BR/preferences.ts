@@ -41,6 +41,8 @@ export const preferences = {
   'prefs.scanGamma.value': '{gamma}',
   'prefs.scanGamma.hint': 'Escurece tinta desbotada de páginas escaneadas sem estourar o papel claro.',
   'prefs.readingTone.reset': 'Restaurar contraste e gama',
+  'prefs.autoCrop.label': 'Recorte inteligente de margens',
+  'prefs.autoCrop.hint': 'Remove margens largas e bordas de scanner de modo não destrutivo em páginas de PDF, quadrinhos e DjVu, preservando anotações e números de página.',
 
   'prefs.sidebar.heading': 'Barra lateral',
   'prefs.sidebar.showEmpty': 'Mostrar seções vazias na barra lateral',

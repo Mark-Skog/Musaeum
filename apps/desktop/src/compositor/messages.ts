@@ -6,6 +6,7 @@ import type {
   PageTurnStyle,
   SavedReadingState,
   SessionInfo,
+  SessionPageCrop,
 } from '../protocol';
 import type { AnnotatorMessage, FixedMark, PageSpan, RegionSelection, Tool } from './annotator';
 import type { SabRingBuffers } from '../sab-ring';
@@ -42,6 +43,8 @@ export interface InitMessage {
   initialState?: SavedReadingState | null;
   /** Initial perceptual reading color filter settings (`pageColorFilter`, `pageContrast`, `scanGamma`). */
   colorSettings?: Partial<PageColorSettings> | null;
+  /** Initial non-destructive Smart Auto-Crop state (`false` by default). */
+  autoCrop?: boolean;
 }
 
 export type ProbeRequest =
@@ -91,6 +94,10 @@ export type ToWorker =
   | { type: 'set-page-turn-style'; pageTurnStyle: PageTurnStyle; animationPreference?: boolean }
   /** Updates perceptual reading-surface color filter, contrast, and scan gamma live. */
   | { type: 'set-color-filter'; settings: PageColorSettings }
+  /** Toggles non-destructive Smart Auto-Crop live without altering canonical UV coordinates. */
+  | { type: 'set-auto-crop'; autoCrop: boolean }
+  /** Delivers incremental per-page `CropBox` bounds detected by background workers. */
+  | { type: 'session-crops'; crops: SessionPageCrop[] }
   /** The person's motion preference changed: true holds every page turn still. */
   | { type: 'set-reduced-motion'; on: boolean }
   | { type: 'set-spreads'; spreads: SpreadsSetting }
@@ -148,6 +155,8 @@ export interface ReaderStatus {
   direction?: 'ltr' | 'rtl';
   /** Outer margin drag hit-zones in device pixels when paginated `'curl'` is active without pan overflow. */
   curlZones?: CurlZones | null;
+  /** Whether non-destructive Smart Auto-Crop is currently active on the compositor. */
+  autoCrop?: boolean;
   spreads: SpreadsSetting;
   zoom: number;
   page: number;
@@ -199,6 +208,9 @@ export interface Inspection {
   region: RegionSelection | null;
   /** Active perceptual reading color filter settings on the GPU compositor. */
   colorSettings?: PageColorSettings;
+  /** Whether Smart Auto-Crop is enabled on the compositor, and how many pages currently use a non-full crop. */
+  autoCrop?: boolean;
+  croppedPages?: number;
 }
 
 export type FromWorker =

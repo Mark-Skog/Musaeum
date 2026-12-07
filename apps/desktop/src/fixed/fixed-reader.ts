@@ -10,6 +10,7 @@
 
 import type { RegionSelection, Tool } from '../compositor/annotator';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 import { Samples } from '../bench/metrics';
 import type {
@@ -29,7 +30,10 @@ import {
   PROBE_MAGIC,
   RING_MAGIC,
   type SavedReadingState,
+  SESSION_CROPS_EVENT,
+  type SessionCropsPayload,
   type SessionInfo,
+  type SessionPageCrop,
   SLAB_MAGIC,
   type StartupOptions,
   TILE_BYTES,
@@ -101,6 +105,8 @@ export interface FixedReaderConfig {
   animationPreference?: boolean;
   /** Initial perceptual reading color filter settings (`pageColorFilter`, `pageContrast`, `scanGamma`). */
   colorSettings?: Partial<PageColorSettings> | null;
+  /** Initial non-destructive Smart Auto-Crop state (`false` by default). */
+  autoCrop?: boolean;
   /** Whether the keys C and A switch the mode and the animation here, as in the page of Phase 2. */
   shortcuts: boolean;
   /** The benchmark's own extras, or null in the app. */
@@ -654,6 +660,7 @@ export class FixedReader {
   private readonly cancelCurlRef: { current: (() => boolean) | null } = { current: null };
   private pump: RingPump | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private unlistenCrops: (() => void) | null = null;
   private mainRafId = 0;
   private transferredOffscreen = false;
   private workerDestroyed = false;
@@ -830,6 +837,42 @@ export class FixedReader {
     });
 
     // Listening starts before the host is asked to post anything.
+    let initSent = false;
+    const bufferedCropBatches: SessionCropsPayload[] = [];
+    if (bench === null) {
+      void listen<SessionCropsPayload>(SESSION_CROPS_EVENT, (event) => {
+        if (this.finished) {
+          return;
+        }
+        const payload = event.payload;
+        if (
+          payload === null ||
+          payload === undefined ||
+          !Array.isArray(payload.crops) ||
+          payload.crops.length === 0
+        ) {
+          return;
+        }
+        if (!initSent) {
+          bufferedCropBatches.push(payload);
+          return;
+        }
+        if (this.session !== null && payload.session === this.session.id) {
+          this.send({ type: 'session-crops', crops: payload.crops });
+        }
+      }).then(
+        (unlisten) => {
+          if (this.finished) {
+            unlisten();
+          } else {
+            this.unlistenCrops = unlisten;
+          }
+        },
+        () => {
+          // Non-Tauri unit test or standalone benchmark harness without the event plugin.
+        },
+      );
+    }
     const received = inbox();
     const selectionStarted = performance.now();
     const { evidence, plan, session, buffers } = await withReaderSessionLock(async () => {
@@ -939,11 +982,18 @@ export class FixedReader {
       ...(config.colorSettings !== undefined && config.colorSettings !== null
         ? { colorSettings: normalizePageColorSettings(config.colorSettings) }
         : {}),
+      ...(config.autoCrop !== undefined ? { autoCrop: config.autoCrop } : {}),
     };
     this.send(
       initMessage,
       direct !== null ? [offscreen, direct.slab, direct.ring] : [offscreen],
     );
+    initSent = true;
+    for (const batch of bufferedCropBatches.splice(0)) {
+      if (batch.session === session.id && batch.crops.length > 0) {
+        this.send({ type: 'session-crops', crops: batch.crops });
+      }
+    }
 
     this.resizeObserver = new ResizeObserver(() => {
       const { width, height } = devicePixels(canvas);
@@ -1054,6 +1104,18 @@ export class FixedReader {
     });
   }
 
+  /** Toggles non-destructive Smart Auto-Crop live on the compositor worker. */
+  setAutoCrop(on: boolean): void {
+    this.send({ type: 'set-auto-crop', autoCrop: on });
+  }
+
+  /** Forwards incremental per-page `CropBox` bounds to the compositor worker. */
+  setPageCrops(crops: SessionPageCrop[]): void {
+    if (crops.length > 0) {
+      this.send({ type: 'session-crops', crops });
+    }
+  }
+
   setTool(tool: Tool): void {
     this.activeTool = tool;
     this.send({ type: 'set-tool', tool });
@@ -1100,6 +1162,11 @@ export class FixedReader {
       this.mainRafId = 0;
     }
     this.pump = null;
+    if (this.unlistenCrops !== null) {
+      const stopCrops = this.unlistenCrops;
+      this.unlistenCrops = null;
+      stopCrops();
+    }
     this.listeners.abort();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;

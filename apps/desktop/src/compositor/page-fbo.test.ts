@@ -798,4 +798,188 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
     expect(audit.liveTextureIds()).toEqual([]);
     expect(audit.liveFboIds()).toEqual([]);
   });
+
+  it('invalidates cached page FBOs on autoCrop toggle and CropBox updates, matches flat cropped rects with zero jump across color filters, and disposes to 0 bytes idle VRAM', () => {
+    const audit = createAuditedMockGl({ canvasWidth: 1400, canvasHeight: 900 });
+    (audit.gl as unknown as { readPixels: () => void }).readPixels = () => {};
+
+    const rawWidths = new Float32Array([600, 600, 600, 600, 600, 600]);
+    const rawHeights = new Float32Array([800, 800, 800, 800, 800, 800]);
+    const reader = new Reader(
+      {
+        widths: rawWidths,
+        heights: rawHeights,
+        pageLayout: 'TwoPageRight',
+        direction: 'L2R',
+        crops: [
+          { page: 1, left: 0.12, top: 0.1, right: 0.92, bottom: 0.9 },
+          { page: 2, left: 0.08, top: 0.12, right: 0.88, bottom: 0.88 },
+          { page: 3, left: 0.1, top: 0.1, right: 0.9, bottom: 0.9 },
+          { page: 4, left: 0.1, top: 0.1, right: 0.9, bottom: 0.9 },
+        ],
+      },
+      {
+        devicePixelRatio: 1,
+        comfortableScale: 1.5,
+        prefersReducedMotion: false,
+        pageTurnStyle: 'curl',
+        autoCrop: false,
+      },
+      null,
+    );
+    reader.resize(1400, 900);
+    reader.goToPage(1); // Spread 1 ([1, 2])
+
+    const renderer = new TileRenderer(audit.canvas, 64 * 1024 * 1024, () => {}, () => {});
+    const cache = new TileCache(renderer.layers);
+    const cropOf = (p: number) => reader.cropLayout.effectiveCrop(p);
+    const planner = new FramePlanner(rawWidths, rawHeights, cache, cropOf);
+    const annotator = new Annotator(rawWidths, rawHeights, () => {}, null, cropOf);
+
+    // 1. Capture uncropped spread FBOs (`autoCrop = false`)
+    const uncroppedFbos = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 1,
+        nowMs: 100,
+      },
+      1,
+      2,
+    );
+    expect(uncroppedFbos.currLeft?.rerendered).toBe(true);
+    expect(uncroppedFbos.currRight?.rerendered).toBe(true);
+
+    // Cache hit before toggling autoCrop
+    const hitUncropped = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 2,
+        nowMs: 116,
+      },
+      1,
+      2,
+    );
+    expect(hitUncropped.currLeft?.rerendered).toBe(false);
+    expect(hitUncropped.currRight?.rerendered).toBe(false);
+
+    // 2. Toggle `autoCrop = true`: invalidates FBO slots cleanly and captures cropped dimensions matching flat placement (0 px jump)
+    const changedOnEnable = reader.setAutoCrop(true);
+    expect(changedOnEnable).toEqual([1, 2, 3, 4]);
+    renderer.invalidatePageFbos();
+
+    const croppedFbos = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 3,
+        nowMs: 132,
+      },
+      1,
+      2,
+    );
+    expect(croppedFbos.currLeft?.rerendered).toBe(true);
+    expect(croppedFbos.currRight?.rerendered).toBe(true);
+    expect(croppedFbos.nextLeft?.rerendered).toBe(true);
+    expect(croppedFbos.nextRight?.rerendered).toBe(true);
+
+    // Facing pages 1 & 2 share balanced height & width, and curl activeRect matches flat placement with 0 px jump
+    expect(croppedFbos.currLeft!.viewportRect.height).toBeCloseTo(
+      croppedFbos.currRight!.viewportRect.height,
+      5,
+    );
+    expect(
+      croppedFbos.currLeft!.viewportRect.x + croppedFbos.currLeft!.viewportRect.width,
+    ).toBeCloseTo(croppedFbos.currRight!.viewportRect.x, 5);
+
+    const startGeom = evaluateProgrammaticCurl(
+      0,
+      croppedFbos.currRight!.viewportRect.width / croppedFbos.currRight!.viewportRect.height,
+      true,
+      'forward',
+      false,
+    );
+    const resolvedAtStart = resolveCurlSheets(croppedFbos, startGeom, 1400, 900);
+    expect(resolvedAtStart.activeRect).toEqual([
+      croppedFbos.currRight!.viewportRect.x,
+      croppedFbos.currRight!.viewportRect.y,
+      croppedFbos.currRight!.viewportRect.width,
+      croppedFbos.currRight!.viewportRect.height,
+    ]);
+
+    // 3. Incremental CropBox update on page 3 (`nextLeft`) with wider ink/footnotes also rebalances partner page 4 (`nextRight`) while leaving pages 1 & 2 cached!
+    const changedIncremental = reader.updatePageCrops([
+      { page: 3, left: 0.06, top: 0.07, right: 0.94, bottom: 0.93 },
+    ]);
+    expect(changedIncremental).toEqual([3, 4]);
+    renderer.invalidatePageFbos(changedIncremental);
+
+    const afterCropUpdate = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 4,
+        nowMs: 148,
+      },
+      1,
+      2,
+    );
+    expect(afterCropUpdate.currLeft?.rerendered).toBe(false);
+    expect(afterCropUpdate.currRight?.rerendered).toBe(false);
+    expect(afterCropUpdate.nextLeft?.rerendered).toBe(true);
+    expect(afterCropUpdate.nextRight?.rerendered).toBe(true);
+
+    // 4. Verify compatibility across `'none'`, `'dark'`, and `'sepia'` filters while `autoCrop = true`
+    for (const filter of ['dark', 'sepia', 'none'] as const) {
+      renderer.setColorSettings({ pageColorFilter: filter, pageContrast: 1.1, scanGamma: 1.05 });
+      const filteredFbos = renderer.captureSpreadFbos(
+        {
+          reader,
+          widths: reader.cropLayout.widths,
+          heights: reader.cropLayout.heights,
+          cache,
+          planner,
+          annotator,
+          frameNumber: 5,
+          nowMs: 200,
+        },
+        1,
+        2,
+      );
+      const expectedPaper = deriveFilteredPaperColor({
+        pageColorFilter: filter,
+        pageContrast: 1.1,
+        scanGamma: 1.05,
+      });
+      expect(filteredFbos.currLeft?.slot.paperColor[0]).toBeCloseTo(expectedPaper[0], 2);
+      expect(renderer.currentBackdropColor).toEqual(deriveBackdropColor(filter));
+      renderer.renderCurlFrame(filteredFbos, startGeom);
+    }
+
+    // 5. Idle VRAM timer releases 100% of page FBOs to strictly 0 bytes, and destroy() leaks 0 WebGL2 objects
+    expect(renderer.releaseIdlePageFbos(200 + DEFAULT_PAGE_FBO_IDLE_MS)).toBe(4);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+
+    renderer.destroy();
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
 });

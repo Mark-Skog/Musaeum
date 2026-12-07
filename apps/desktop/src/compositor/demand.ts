@@ -9,11 +9,13 @@ import {
   DEMAND_HEADER_WORDS,
   DEMAND_MAGIC,
   MAX_DEMAND_TILES,
+  TILE_SIZE,
 } from '../protocol';
+import { type CropBox, isFullCropBox } from './crop';
 import type { FramePlanner, TileList } from './frame-planner';
 import type { Reader } from './reader';
 import type { TileCache } from './tile-cache';
-import { pageScaleKey, placeholderScale, tileIndex } from './tiles';
+import { pageScaleKey, placeholderScale, scaleFactor, tileIndex } from './tiles';
 import type { PlacedPages } from './view';
 
 /**
@@ -112,6 +114,37 @@ export interface DemandInputs {
   lastVisiblePage: number;
   /** Signed speed through the document; positive is forward. */
   pagesPerSecond: number;
+  /** Optional effective `CropBox` lookup excluding display-scale tiles outside cropped bounds. */
+  cropOf?: (page: number) => CropBox;
+}
+
+/**
+ * Whether tile `(x, y)` at `scale` on an uncropped `rawWidthPt × rawHeightPt` page intersects `crop`.
+ */
+export function tileIntersectsCrop(
+  rawWidthPt: number,
+  rawHeightPt: number,
+  scale: number,
+  x: number,
+  y: number,
+  crop: CropBox,
+): boolean {
+  if (isFullCropBox(crop)) {
+    return true;
+  }
+  const span = TILE_SIZE / scaleFactor(scale);
+  const tileLeft = x * span;
+  const tileTop = y * span;
+  const tileRight = Math.min(rawWidthPt, tileLeft + span);
+  const tileBottom = Math.min(rawHeightPt, tileTop + span);
+  const cropLeft = crop.left * rawWidthPt;
+  const cropRight = crop.right * rawWidthPt;
+  const cropTop = crop.top * rawHeightPt;
+  const cropBottom = crop.bottom * rawHeightPt;
+  return (
+    Math.min(tileRight, cropRight) - Math.max(tileLeft, cropLeft) > 1e-4 &&
+    Math.min(tileBottom, cropBottom) - Math.max(tileTop, cropTop) > 1e-4
+  );
 }
 
 /** Sorts a tile list's indices by priority, smallest first. */
@@ -126,7 +159,13 @@ function sortedIndices(list: TileList, scratch: number[]): number[] {
 
 const indexScratch: number[] = [];
 
-function addAll(encoder: DemandEncoder, list: TileList, sorted: boolean, maxCount = Number.POSITIVE_INFINITY): void {
+function addAll(
+  encoder: DemandEncoder,
+  list: TileList,
+  sorted: boolean,
+  maxCount = Number.POSITIVE_INFINITY,
+  accept?: (page: number, scale: number, x: number, y: number) => boolean,
+): void {
   if (maxCount <= 0 || list.length === 0) {
     return;
   }
@@ -134,8 +173,15 @@ function addAll(encoder: DemandEncoder, list: TileList, sorted: boolean, maxCoun
   let added = 0;
   for (let n = 0; n < list.length && added < maxCount; n++) {
     const at = order === null ? n : order[n];
+    const page = list.pages[at];
+    const scale = list.scales[at];
+    const col = list.columns[at];
+    const row = list.rows[at];
+    if (accept !== undefined && !accept(page, scale, col, row)) {
+      continue;
+    }
     const before = encoder.tileCount;
-    encoder.add(list.pages[at], list.scales[at], list.columns[at], list.rows[at]);
+    encoder.add(page, scale, col, row);
     if (encoder.tileCount > before) {
       added++;
     }
@@ -153,13 +199,20 @@ function addAll(encoder: DemandEncoder, list: TileList, sorted: boolean, maxCoun
  *      (`--tile-budget-mb`).
  */
 export function buildDemand(encoder: DemandEncoder, inputs: DemandInputs): void {
-  const { widths, heights, cache, pagesPerSecond } = inputs;
+  const { widths, heights, cache, pagesPerSecond, cropOf } = inputs;
+  const acceptTile =
+    cropOf !== undefined
+      ? (page: number, scale: number, x: number, y: number): boolean =>
+          page >= 0 &&
+          page < widths.length &&
+          tileIntersectsCrop(widths[page], heights[page], scale, x, y, cropOf(page))
+      : undefined;
   encoder.reset();
   addAll(encoder, inputs.missingPlaceholders, false);
 
   const fast = Math.abs(pagesPerSecond) > FAST_PAGES_PER_SECOND;
   if (!fast) {
-    addAll(encoder, inputs.wanted, true);
+    addAll(encoder, inputs.wanted, true, Number.POSITIVE_INFINITY, acceptTile);
   }
 
   const pageCount = widths.length;
@@ -203,7 +256,7 @@ export function buildDemand(encoder: DemandEncoder, inputs: DemandInputs): void 
     const reservedLayers =
       visibleCells + visiblePagesCount + lookaheadPlaceholders + (inputs.residentNeighbourCount ?? 0);
     const maxNewNeighbours = Math.max(0, cache.capacity - reservedLayers);
-    addAll(encoder, inputs.neighbours, true, maxNewNeighbours);
+    addAll(encoder, inputs.neighbours, true, maxNewNeighbours, acceptTile);
   }
 }
 

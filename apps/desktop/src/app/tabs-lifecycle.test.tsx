@@ -45,7 +45,9 @@ const harness = vi.hoisted(() => {
       ephemeralId?: string | null;
       initialState?: SavedReadingState | null;
       colorSettings?: Partial<PageColorSettings> | null;
+      autoCrop?: boolean;
       colorUpdates: Partial<PageColorSettings>[];
+      autoCropUpdates: boolean[];
       emitStatus: (status: ReaderStatus) => void;
     }[],
     flowOpenCalls: [] as {
@@ -166,6 +168,7 @@ vi.mock('../fixed/fixed-reader', () => {
     readonly toolsSet: string[] = [];
     readonly snapsSet: boolean[] = [];
     readonly colorUpdates: Partial<PageColorSettings>[] = [];
+    readonly autoCropUpdates: boolean[] = [];
 
     constructor(
       private readonly config: FixedReaderConfig,
@@ -244,7 +247,9 @@ vi.mock('../fixed/fixed-reader', () => {
           ephemeralId: config.ephemeralId,
           initialState: config.initialState ?? null,
           colorSettings: config.colorSettings ?? null,
+          autoCrop: config.autoCrop,
           colorUpdates: reader.colorUpdates,
+          autoCropUpdates: reader.autoCropUpdates,
           emitStatus: (nextStatus) => {
             reader.lastStatus = nextStatus;
             config.onStatus?.(nextStatus);
@@ -292,6 +297,9 @@ vi.mock('../fixed/fixed-reader', () => {
     setPageTurnStyle(): void {}
     setColorSettings(settings: Partial<PageColorSettings>): void {
       this.colorUpdates.push(settings);
+    }
+    setAutoCrop(on: boolean): void {
+      this.autoCropUpdates.push(on);
     }
     setTool(tool: string): void {
       this.toolsSet.push(tool);
@@ -1420,6 +1428,7 @@ describe('Etapa 2B tab suspension, rich ReaderTabSnapshot rehydration, stress sw
       pageColorFilter: 'none' | 'dark' | 'sepia',
       pageContrast: number,
       scanGamma: number,
+      autoCrop = false,
     ): PreferencesView => ({
       preferences: {
         language: 'en',
@@ -1429,6 +1438,7 @@ describe('Etapa 2B tab suspension, rich ReaderTabSnapshot rehydration, stress sw
         pageColorFilter,
         pageContrast,
         scanGamma,
+        autoCrop,
         annotationAuthor: '',
         ocrLanguages: ['eng'],
         sidebarWidth: 240,
@@ -1548,5 +1558,141 @@ describe('Etapa 2B tab suspension, rich ReaderTabSnapshot rehydration, stress sw
     expect(harness.activeFixedSessions).toBe(0);
     expect(harness.activeWebglContexts).toBe(0);
     expect(harness.activeFlowOrigins.size).toBe(0);
+  });
+
+  it('preserves autoCrop snapshot and per-tab autoCropOverride across tab suspension and propagates live Preferences.autoCrop updates', async () => {
+    const { rootHost } = setupMiniDom();
+    const root = createRoot(rootHost as unknown as HTMLElement);
+    const options = makeOptions();
+    const croppedScan = makeBook(41, 'Codex Sinaiticus', 'pdf');
+    const plainBook = makeBook(42, 'Clean Vector Book', 'pdf');
+
+    const makePrefs = (autoCrop: boolean): PreferencesView => ({
+      preferences: {
+        language: 'en',
+        theme: 'system',
+        motion: 'system',
+        pageTurnStyle: 'curl',
+        pageColorFilter: 'none',
+        pageContrast: 1.0,
+        scanGamma: 1.0,
+        autoCrop,
+        annotationAuthor: '',
+        ocrLanguages: ['eng'],
+        sidebarWidth: 240,
+        sidebarCollapsed: false,
+        showEmptySidebarSections: false,
+        coverWidth: 168,
+        showSidebarCounts: false,
+      },
+      systemAuthor: null,
+      path: null,
+      problem: null,
+    });
+
+    harness.setPrefsView(makePrefs(false));
+
+    let tabsState: TabsState = createInitialTabsState();
+    tabsState = openBookTab(tabsState, croppedScan);
+    tabsState = setTabSnapshot(tabsState, bookTabId(41), {
+      layout: 'fixed',
+      page: 19,
+      u: 0.12,
+      v: 0.35,
+      zoom: 1.2,
+      fitMode: 'manual',
+      autoCrop: true,
+      autoCropOverride: true,
+    });
+    tabsState = openBookTab(tabsState, plainBook);
+    tabsState = activateTab(tabsState, bookTabId(41));
+
+    const snapshotGetterRef: { current: (() => ReaderTabSnapshot | undefined) | null } = {
+      current: null,
+    };
+
+    const renderCurrent = async (): Promise<void> => {
+      const current = activeBookTab(tabsState);
+      await act(async () => {
+        root.render(
+          current !== null && current.book !== undefined ? (
+            <ReaderView
+              key={current.id}
+              book={current.book}
+              options={options}
+              snapshot={current.snapshot}
+              snapshotGetterRef={snapshotGetterRef}
+              onBack={() => {}}
+            />
+          ) : (
+            <div id="home-surface" />
+          ),
+        );
+        await flushAsync();
+      });
+    };
+
+    // 1. Tab 41 opens with `autoCrop: true` via its per-tab override despite global `autoCrop = false`
+    await renderCurrent();
+    expect(harness.fixedOpenCalls).toHaveLength(1);
+    expect(harness.fixedOpenCalls[0].autoCrop).toBe(true);
+
+    // 2. Suspend Tab 41 -> switch to Tab 42 (inherits global `autoCrop = false`)
+    const snap41 = snapshotGetterRef.current?.();
+    expect(snap41).toMatchObject({
+      page: 19,
+      autoCrop: true,
+      autoCropOverride: true,
+    });
+    tabsState = setTabSnapshot(tabsState, bookTabId(41), snap41);
+    tabsState = activateTab(tabsState, bookTabId(42));
+    await renderCurrent();
+
+    expect(harness.fixedOpenCalls).toHaveLength(2);
+    expect(harness.fixedOpenCalls[1].autoCrop).toBe(false);
+
+    // 3. Live global Preferences update (`autoCrop = true`) updates open Tab 42 immediately
+    await act(async () => {
+      harness.setPrefsView(makePrefs(true));
+      await flushAsync();
+    });
+    expect(harness.fixedOpenCalls[1].autoCropUpdates.at(-1)).toBe(true);
+
+    // 4. Suspend Tab 42 and return to Tab 41 after global preference goes back to `false` -> Tab 41's explicit override (`autoCropOverride: true`) is still preserved!
+    const snap42 = snapshotGetterRef.current?.();
+    expect(snap42?.autoCrop).toBe(true);
+    expect(snap42?.autoCropOverride).toBeUndefined();
+    tabsState = setTabSnapshot(tabsState, bookTabId(42), snap42);
+
+    await act(async () => {
+      harness.setPrefsView(makePrefs(false));
+      await flushAsync();
+    });
+    tabsState = activateTab(tabsState, bookTabId(41));
+    await renderCurrent();
+
+    expect(harness.fixedOpenCalls).toHaveLength(3);
+    expect(harness.fixedOpenCalls[2].autoCrop).toBe(true);
+    expect(harness.fixedOpenCalls[2].initialState?.page).toBe(19);
+
+    // 5. Toggling global `autoCrop` in Preferences while Tab 41 is mounted clears its per-tab override and applies the new global choice
+    await act(async () => {
+      harness.setPrefsView(makePrefs(true));
+      await flushAsync();
+    });
+    await act(async () => {
+      harness.setPrefsView(makePrefs(false));
+      await flushAsync();
+    });
+    expect(harness.fixedOpenCalls[2].autoCropUpdates.at(-1)).toBe(false);
+    expect(snapshotGetterRef.current?.()?.autoCrop).toBe(false);
+    expect(snapshotGetterRef.current?.()?.autoCropOverride).toBeUndefined();
+
+    await act(async () => {
+      root.unmount();
+      await flushAsync();
+    });
+    expect(harness.activeFixedSessions).toBe(0);
+    expect(harness.activeWebglContexts).toBe(0);
   });
 });

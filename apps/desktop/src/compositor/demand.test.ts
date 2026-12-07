@@ -5,11 +5,12 @@ import {
   collectTargetAndNeighbours,
   DemandEncoder,
   type DemandInputs,
+  tileIntersectsCrop,
 } from './demand';
-import { FramePlanner, TileList } from './frame-planner';
+import { FramePlanner, type QuadSink, TileList } from './frame-planner';
 import { Reader } from './reader';
 import { TileCache } from './tile-cache';
-import { placeholderScale } from './tiles';
+import { placeholderScale, quantizeScale } from './tiles';
 import { PlacedPages } from './view';
 
 function decode(bytes: Uint8Array): number[] {
@@ -250,5 +251,131 @@ describe('buildDemand', () => {
     const prewarmedAfterVisible = tightDisplay.filter(([page]) => page !== 2);
     expect(prewarmedAfterVisible).toHaveLength(2);
     expect(prewarmedAfterVisible.every(([page]) => page === 3)).toBe(true);
+  });
+
+  it('excludes tiles completely outside CropBox from demand while requesting cropped-scale interior & straddling tiles', () => {
+    const docPages = 3;
+    // 1024 x 1024 pt pages: at scale = 2.0 px/pt (8192), each tile covers 256 x 256 pt -> 4x4 grid (cols 0..3, rows 0..3).
+    const rawW = new Float32Array(docPages).fill(1024);
+    const rawH = new Float32Array(docPages).fill(1024);
+    const crop = { left: 0.25, top: 0.25, right: 0.75, bottom: 0.75 };
+
+    // Verify pure tileIntersectsCrop geometry on the 4x4 grid at 2.0 px/pt (scale = 8192)
+    const scale2x = quantizeScale(2.0);
+    expect(tileIntersectsCrop(1024, 1024, scale2x, 0, 1, crop)).toBe(false);
+    expect(tileIntersectsCrop(1024, 1024, scale2x, 3, 1, crop)).toBe(false);
+    expect(tileIntersectsCrop(1024, 1024, scale2x, 1, 0, crop)).toBe(false);
+    expect(tileIntersectsCrop(1024, 1024, scale2x, 1, 3, crop)).toBe(false);
+    expect(tileIntersectsCrop(1024, 1024, scale2x, 1, 1, crop)).toBe(true);
+    expect(tileIntersectsCrop(1024, 1024, scale2x, 2, 2, crop)).toBe(true);
+
+    const reader = new Reader(
+      {
+        widths: rawW,
+        heights: rawH,
+        pageLayout: null,
+        direction: 'L2R',
+        crops: [
+          { page: 0, ...crop },
+          { page: 1, ...crop },
+          { page: 2, ...crop },
+        ],
+      },
+      {
+        devicePixelRatio: 1,
+        comfortableScale: 2,
+        prefersReducedMotion: true,
+        autoCrop: true,
+      },
+      null,
+    );
+    // Viewport 1024 + 32 = 1056 px fits the 512 x 512 pt cropped page at exact scale = 2.0 px/pt!
+    reader.resize(1056, 1056);
+    reader.goToPage(1);
+
+    const cache = new TileCache(64);
+    const cropOf = (p: number) => reader.cropLayout.effectiveCrop(p);
+    const planner = new FramePlanner(rawW, rawH, cache, cropOf);
+
+    const current = new PlacedPages(8);
+    reader.placeCurrent(current);
+    const plates: number[][] = [];
+    const tileQuads: number[][] = [];
+    const sink: QuadSink = {
+      plate(x, y, width, height) {
+        plates.push([x, y, width, height]);
+      },
+      tile(...quad) {
+        tileQuads.push(quad);
+      },
+    };
+    planner.plan(1, current, 1056, 1056, sink);
+    expect(plates).toEqual([[16, 16, 1024, 1024]]);
+    // Only the 4 interior tiles (cols 1..2, rows 1..2) are visible; outer 12 margin tiles are excluded!
+    expect(planner.counters.tilesVisible).toBe(4);
+
+    const targetScratch = new PlacedPages(8);
+    const aroundScratch = new PlacedPages(8);
+    const wanted = new TileList(64);
+    const neighbours = new TileList(64);
+    const counts = collectTargetAndNeighbours({
+      reader,
+      planner,
+      viewWidth: 1056,
+      viewHeight: 1056,
+      targetScratch,
+      aroundScratch,
+      wanted,
+      neighbours,
+    });
+    expect(counts.visibleTileCount).toBe(4);
+
+    const encoder = new DemandEncoder();
+    buildDemand(encoder, {
+      widths: rawW,
+      heights: rawH,
+      cache,
+      missingPlaceholders: planner.missingPlaceholders,
+      wanted,
+      neighbours,
+      visibleTileCount: counts.visibleTileCount,
+      residentNeighbourCount: counts.residentNeighbourCount,
+      firstVisiblePage: planner.firstVisiblePage,
+      lastVisiblePage: planner.lastVisiblePage,
+      pagesPerSecond: 0,
+      cropOf,
+    });
+
+    const phScale = placeholderScale(1024, 1024);
+    const demandedDisplay = listed(encoder).filter(([, s]) => s !== phScale);
+    expect(demandedDisplay.length).toBeGreaterThan(0);
+    // Every demanded display-scale tile is at the 2.0 px/pt cropped display scale, and ZERO outer-margin tiles (col/row 0 or 3) are requested!
+    for (const [, s, col, row] of demandedDisplay) {
+      expect(s).toBe(scale2x);
+      expect(col).toBeGreaterThanOrEqual(1);
+      expect(col).toBeLessThanOrEqual(2);
+      expect(row).toBeGreaterThanOrEqual(1);
+      expect(row).toBeLessThanOrEqual(2);
+    }
+
+    // Also verify sub-pixel UV clipping when a CropBox straddles tile boundaries (0.15..0.85 -> 153.6..870.4 pt)
+    reader.updatePageCrops([{ page: 1, left: 0.15, top: 0.15, right: 0.85, bottom: 0.85 }]);
+    const straddleScale = quantizeScale(1024 / (0.7 * 1024));
+    for (let ry = 0; ry < 4; ry++) {
+      for (let rx = 0; rx < 4; rx++) {
+        cache.allocate(1, straddleScale, rx, ry, 2);
+      }
+    }
+    const straddlePlaced = new PlacedPages(8);
+    reader.placeCurrent(straddlePlaced);
+    tileQuads.length = 0;
+    plates.length = 0;
+    planner.plan(2, straddlePlaced, 1056, 1056, sink);
+    expect(tileQuads.length).toBeGreaterThan(0);
+    // Top-left straddling tile starts with positive sub-pixel u0, v0 > 0 and lands flush at plate origin (16, 16)
+    expect(tileQuads[0][0]).toBeCloseTo(plates[0][0], 4);
+    expect(tileQuads[0][1]).toBeCloseTo(plates[0][1], 4);
+    expect(tileQuads[0][4]).toBeGreaterThan(0);
+    expect(tileQuads[0][5]).toBeGreaterThan(0);
   });
 });

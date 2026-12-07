@@ -446,9 +446,30 @@ export class PageFboPool {
   }
 
   /**
-   * Invalidates all cached page FBO contents (e.g. when `pageColorFilter`, `pageContrast`, or
-   * `scanGamma` changes) without leaking or reallocating GPU textures, forcing the next curl frame
-   * to re-render filtered surfaces while preserving the 2-second idle VRAM release schedule.
+   * Invalidates cached page FBO contents for specific `pages` (e.g. when incremental `CropBox`
+   * bounds arrive or rebalance a spread) without leaking or reallocating WebGL2 objects.
+   */
+  invalidatePages(pages: Iterable<number>): void {
+    if (this.destroyed) {
+      return;
+    }
+    const affected = pages instanceof Set ? pages : new Set(pages);
+    if (affected.size === 0) {
+      return;
+    }
+    for (let i = 0; i < MAX_PAGE_FBO_SLOTS; i++) {
+      const entry = this.slots[i];
+      if (entry !== null && affected.has(entry.pageIndex)) {
+        entry.pageIndex = -1;
+        entry.revisionKey = '';
+      }
+    }
+  }
+
+  /**
+   * Invalidates all cached page FBO contents (e.g. when `pageColorFilter`, `pageContrast`,
+   * `scanGamma`, or `autoCrop` changes) without leaking or reallocating GPU textures, forcing the
+   * next curl frame to re-render while preserving the 2-second idle VRAM release schedule.
    */
   invalidateAll(): void {
     if (this.destroyed) {
@@ -667,6 +688,8 @@ export function captureSpreadFbos(
   const doubleSpread =
     currRow.slots.length > 1 || (nextRow !== null && nextRow.slots.length > 1);
   const dpr = reader.devicePixelRatio;
+  const effWidths = reader.cropLayout?.widths ?? widths;
+  const effHeights = reader.cropLayout?.heights ?? heights;
   let overlayCursor = 0;
 
   const captureSlotForPage = (
@@ -674,7 +697,7 @@ export function captureSpreadFbos(
     pageIndex: number,
     placed: PlacedPages,
   ): CapturedPageFbo | null => {
-    if (pageIndex === BLANK || pageIndex < 0 || pageIndex >= widths.length) {
+    if (pageIndex === BLANK || pageIndex < 0 || pageIndex >= effWidths.length) {
       return null;
     }
     let foundAt = -1;
@@ -690,15 +713,16 @@ export function captureSpreadFbos(
     const scale = placed.scales[foundAt];
     const vpX = Math.round(placed.x[foundAt]);
     const vpY = Math.round(placed.y[foundAt]);
-    const vpW = widths[pageIndex] * scale;
-    const vpH = heights[pageIndex] * scale;
+    const vpW = effWidths[pageIndex] * scale;
+    const vpH = effHeights[pageIndex] * scale;
     const pageRectCss: PageRectCss = {
       x: vpX / dpr,
       y: vpY / dpr,
       width: vpW / dpr,
       height: vpH / dpr,
     };
-    const revisionKey = `${pageIndex}:t${cache.pageRevision(pageIndex)}:a${annotator.pageOverlayRevision(pageIndex)}:c${renderer.colorFilterKey}`;
+    const cropRev = reader.cropLayout?.pageCropRevision(pageIndex) ?? 0;
+    const revisionKey = `${pageIndex}:t${cache.pageRevision(pageIndex)}:a${annotator.pageOverlayRevision(pageIndex)}:c${renderer.colorFilterKey}:k${cropRev}`;
 
     if (overlayMode) {
       const resident = renderer.pageFboPool.findResidentSlot(
@@ -736,7 +760,10 @@ export function captureSpreadFbos(
         const unclamped = Math.abs(fboW - vpW) <= 1.5 && Math.abs(fboH - vpH) <= 1.5;
         const tileScale = unclamped
           ? scale
-          : Math.min(fboW / Math.max(1, widths[pageIndex]), fboH / Math.max(1, heights[pageIndex]));
+          : Math.min(
+              fboW / Math.max(1, effWidths[pageIndex]),
+              fboH / Math.max(1, effHeights[pageIndex]),
+            );
         const stats = planner.renderPageLocal(frameNumber, pageIndex, fboW, fboH, sink, tileScale);
         annotator.drawPageLocal(sink, pageIndex, fboW, fboH);
         return stats.exact > 0 || stats.fallback > 0;

@@ -211,6 +211,7 @@ fn main() {
             session::confirm_window_close,
             session::document_outline,
             session::save_reading_state,
+            session::prioritize_crops,
             session::pool_stats,
             session::probe_exchange,
             session::bench_mark_phase,

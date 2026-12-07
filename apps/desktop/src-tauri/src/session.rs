@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use musaeum_core::{
-    DeliveryMode, DocumentOrientation, FixedFormat, PoolConfig, PoolStats, RenderPool,
-    geometry_bytes, summarize_orientation,
+    BackgroundWork, DeliveryMode, DocumentOrientation, FixedFormat, PoolConfig, PoolStats,
+    RenderPool, geometry_bytes, summarize_orientation,
 };
 use musaeum_i18n::tr;
 use musaeum_library::{Hash, IngestClient, Library};
@@ -20,7 +20,7 @@ use musaeum_shm::{PixelSlab, ShmRegion};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, LogicalSize, Manager, State, WebviewWindow};
 
-use crate::background::{self, Pending};
+use crate::background::{self, BackgroundSessionInit, Pending, SessionPageCrop};
 use crate::memory::MemorySampler;
 use crate::ocr::Ocr;
 use crate::options::{DeliveryFault, DeliveryPath, StartupOptions};
@@ -343,6 +343,7 @@ pub struct SessionInfo {
     document_id: Option<i64>,
     reading_state: Option<SavedReading>,
     background: Pending,
+    crops: Vec<SessionPageCrop>,
 }
 
 /// Returns the command-line options.
@@ -416,46 +417,47 @@ pub fn open_session(
     // library, an opaque host-minted ephemeral standalone handle, or the document named on the
     // command line. A test or a benchmark opens what it likes. Checked before anything is read,
     // and before the open book is closed.
-    let (target_path, known) = if let Some(ephemeral_id) = args.ephemeral_id.as_deref() {
-        if !args.document.as_os_str().is_empty() {
-            return Err(OpenSessionError::other(
-                "ephemeral sessions take no path from the page".to_owned(),
-            ));
-        }
-        let entry = state
-            .ephemeral
-            .get(ephemeral_id)
-            .ok_or_else(|| OpenSessionError::other(tr!(NoEphemeralBook)))?;
-        if !entry.path.is_file() {
-            return Err(OpenSessionError::other(tr!(BookFileGone)));
-        }
-        (entry.path, reading::Known::default())
-    } else {
-        // A benchmark measures opening a document from scratch, so it does not use the library.
-        let known = match state.library() {
-            Some(library) if state.options.bench.is_none() => {
-                reading::look_up(&library, &args.document)
+    let (target_path, known, ephemeral_blake3) =
+        if let Some(ephemeral_id) = args.ephemeral_id.as_deref() {
+            if !args.document.as_os_str().is_empty() {
+                return Err(OpenSessionError::other(
+                    "ephemeral sessions take no path from the page".to_owned(),
+                ));
             }
-            _ => reading::Known::default(),
-        };
-        let named = state.options.document.as_deref() == Some(args.document.as_path());
-        if known.file.is_none() && !named && !state.is_e2e() && state.options.bench.is_none() {
-            if let (Some(doc_id), Some(library)) = (args.document_id, state.library()) {
-                match library.book_file(doc_id) {
-                    Ok(None) => return Err(OpenSessionError::other(tr!(BookFileGone))),
-                    Ok(Some(file)) if file.path == args.document && !file.path.exists() => {
-                        return Err(OpenSessionError::other(tr!(BookFileGone)));
-                    }
-                    _ => {}
+            let entry = state
+                .ephemeral
+                .get(ephemeral_id)
+                .ok_or_else(|| OpenSessionError::other(tr!(NoEphemeralBook)))?;
+            if !entry.path.is_file() {
+                return Err(OpenSessionError::other(tr!(BookFileGone)));
+            }
+            (entry.path, reading::Known::default(), Some(entry.blake3))
+        } else {
+            // A benchmark measures opening a document from scratch, so it does not use the library.
+            let known = match state.library() {
+                Some(library) if state.options.bench.is_none() => {
+                    reading::look_up(&library, &args.document)
                 }
+                _ => reading::Known::default(),
+            };
+            let named = state.options.document.as_deref() == Some(args.document.as_path());
+            if known.file.is_none() && !named && !state.is_e2e() && state.options.bench.is_none() {
+                if let (Some(doc_id), Some(library)) = (args.document_id, state.library()) {
+                    match library.book_file(doc_id) {
+                        Ok(None) => return Err(OpenSessionError::other(tr!(BookFileGone))),
+                        Ok(Some(file)) if file.path == args.document && !file.path.exists() => {
+                            return Err(OpenSessionError::other(tr!(BookFileGone)));
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(OpenSessionError::other(format!(
+                    "{} is neither a book of the library nor the document the app was started with",
+                    args.document.display()
+                )));
             }
-            return Err(OpenSessionError::other(format!(
-                "{} is neither a book of the library nor the document the app was started with",
-                args.document.display()
-            )));
-        }
-        (args.document.clone(), known)
-    };
+            (args.document.clone(), known, None)
+        };
 
     if let Some(previous_id) = state.stop_session_matching(None) {
         cache.remove_session(previous_id);
@@ -570,13 +572,25 @@ pub fn open_session(
         }
     }
 
-    // Classes and thumbnails are kept by the file's bytes, so only a file the library has hashed
-    // gets them; a benchmark leaves them alone, like everything else the library keeps.
-    let background = match (state.library(), known.file.and_then(|file| file.blake3)) {
-        (Some(library), Some(hash)) if state.options.bench.is_none() => {
-            background::start(&pool, library, hash)
-        }
-        _ => Pending::default(),
+    let session_blake3 = known.file.and_then(|file| file.blake3).or(ephemeral_blake3);
+    let anchor_page = known.reading.as_ref().map_or(0, |r| r.page);
+    // Cached crop boxes return in 0 ms and missing ones compute lazily at lowest scheduler
+    // priority for both library books and standalone ephemeral fixed-layout files. Benchmarks
+    // leave background work off so measurements stay pure.
+    let (background, crops) = if state.options.bench.is_none() {
+        background::start(
+            &pool,
+            BackgroundSessionInit {
+                session_id,
+                anchor_page,
+                window: window.clone(),
+                library: state.library(),
+                blake3: session_blake3,
+                is_library_book: known.file.is_some(),
+            },
+        )
+    } else {
+        (Pending::default(), Vec::new())
     };
 
     let stats = pool.stats().unwrap_or_default();
@@ -584,7 +598,7 @@ pub fn open_session(
         id: session_id,
         geometry: geometry_bytes(pool.pages()),
         document: known.file.map(|file| (file.document, file.revision)),
-        blake3: known.file.and_then(|file| file.blake3),
+        blake3: session_blake3,
         format,
         path: target_path,
         pool,
@@ -605,6 +619,7 @@ pub fn open_session(
         document_id: known.file.map(|file| file.document),
         reading_state: known.reading,
         background,
+        crops,
     };
     *state
         .current
@@ -734,6 +749,32 @@ pub fn confirm_window_close(
 #[tauri::command(async)]
 pub fn probe_exchange(value: u32) -> Vec<u32> {
     webview2::probe_exchange(value)
+}
+
+/// Moves missing Smart Auto-Crop jobs for `pages` ahead of remaining background work when the
+/// reader jumps to a distant spread while `autoCrop` is active.
+#[tauri::command(async)]
+pub fn prioritize_crops(
+    state: State<'_, AppState>,
+    session: u32,
+    pages: Vec<u32>,
+) -> Result<(), String> {
+    let Some(active) = state.session(session) else {
+        return Ok(());
+    };
+    let page_count = active.pool.pages().len();
+    let wanted: Vec<u32> = pages
+        .into_iter()
+        .take(32)
+        .filter(|&page| (page as usize) < page_count)
+        .collect();
+    if !wanted.is_empty() {
+        active.pool.add_background_first(BackgroundWork {
+            crops: wanted,
+            ..BackgroundWork::default()
+        });
+    }
+    Ok(())
 }
 
 /// Returns the render pool's measurements.

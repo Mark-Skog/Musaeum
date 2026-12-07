@@ -12,6 +12,7 @@
 //! background; nothing here reads a file.
 
 pub mod components;
+pub mod crop;
 pub mod detect;
 pub mod gray;
 pub mod hash;
@@ -26,6 +27,7 @@ pub mod skew;
 pub mod synth;
 pub mod verify;
 
+pub use crop::{BREATHING_MARGIN, CROP_VERSION, CropBox, balance_spread_crops, detect_crop_box};
 pub use detect::{DetectOptions, Detection, Stats, detect, to_shown, to_stored};
 pub use gray::{Gray, Integral};
 pub use hash::{dhash, hamming};

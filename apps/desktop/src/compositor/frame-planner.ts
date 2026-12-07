@@ -18,6 +18,7 @@
  */
 
 import { TILE_SIZE } from '../protocol';
+import { type CropBox, FULL_CROP_BOX } from './crop';
 import type { TileCache } from './tile-cache';
 import { clampScaleToPage, placeholderScale, quantizeScale, scaleFactor, tileCount } from './tiles';
 import type { PlacedPages } from './view';
@@ -124,6 +125,7 @@ export class FramePlanner {
     private readonly widths: Float32Array,
     private readonly heights: Float32Array,
     private readonly cache: TileCache,
+    private readonly cropOf: (page: number) => CropBox = () => FULL_CROP_BOX,
   ) {}
 
   /** Plans one frame from where the pages are now. */
@@ -147,16 +149,23 @@ export class FramePlanner {
 
     for (let at = 0; at < placed.count; at++) {
       const page = placed.pages[at];
-      const widthPt = this.widths[page];
-      const heightPt = this.heights[page];
-      const target = wantedScale(placed.scales[at], widthPt, heightPt);
+      const rawWidthPt = this.widths[page];
+      const rawHeightPt = this.heights[page];
+      const crop = this.cropOf(page);
+      const cropLeftPt = crop.left * rawWidthPt;
+      const cropTopPt = crop.top * rawHeightPt;
+      const cropRightPt = crop.right * rawWidthPt;
+      const cropBottomPt = crop.bottom * rawHeightPt;
+      const cropWidthPt = cropRightPt - cropLeftPt;
+      const cropHeightPt = cropBottomPt - cropTopPt;
+      const target = wantedScale(placed.scales[at], rawWidthPt, rawHeightPt);
       const scale = settledScale(placed.scales[at], target);
       // Whole device pixels keep text crisp, and every tile of a page derives its position from
       // the same rounded corner, so tiles can never crack apart.
       const pageX = Math.round(placed.x[at]);
       const pageY = Math.round(placed.y[at]);
-      const width = widthPt * scale;
-      const height = heightPt * scale;
+      const width = cropWidthPt * scale;
+      const height = cropHeightPt * scale;
       if (pageX >= viewWidth || pageY >= viewHeight || pageX + width <= 0 || pageY + height <= 0) {
         continue;
       }
@@ -166,11 +175,25 @@ export class FramePlanner {
       sink.plate(pageX, pageY, width, height);
       counters.plates++;
 
-      const placeholder = Math.min(placeholderScale(widthPt, heightPt), target);
+      const placeholder = Math.min(placeholderScale(rawWidthPt, rawHeightPt), target);
       if (this.cache.find(page, placeholder, 0, 0) < 0) {
         this.missingPlaceholders.add(page, placeholder, 0, 0, 0);
       }
-      this.drawPage(frame, page, pageX, pageY, scale, target, viewWidth, viewHeight, sink);
+      this.drawPage(
+        frame,
+        page,
+        pageX,
+        pageY,
+        cropLeftPt,
+        cropTopPt,
+        cropRightPt,
+        cropBottomPt,
+        scale,
+        target,
+        viewWidth,
+        viewHeight,
+        sink,
+      );
     }
     if (this.lastVisiblePage < 0) {
       this.firstVisiblePage = 0;
@@ -180,8 +203,12 @@ export class FramePlanner {
   private drawPage(
     frame: number,
     page: number,
-    pageX: number,
-    pageY: number,
+    cropX: number,
+    cropY: number,
+    cropLeftPt: number,
+    cropTopPt: number,
+    cropRightPt: number,
+    cropBottomPt: number,
     scale: number,
     target: number,
     viewWidth: number,
@@ -189,39 +216,67 @@ export class FramePlanner {
     sink: QuadSink,
   ): void {
     const { counters } = this;
-    const widthPt = this.widths[page];
-    const heightPt = this.heights[page];
+    const rawWidthPt = this.widths[page];
+    const rawHeightPt = this.heights[page];
+    const originX = cropX - cropLeftPt * scale;
+    const originY = cropY - cropTopPt * scale;
     // Points along one tile's edge at the wanted scale.
     const span = TILE_SIZE / scaleFactor(target);
     const tileDevice = span * scale;
-    const columns = tileCount(widthPt, target);
-    const rows = tileCount(heightPt, target);
-    const firstColumn = Math.max(0, Math.floor(-pageX / tileDevice));
-    const lastColumn = Math.min(columns - 1, Math.floor((viewWidth - 1 - pageX) / tileDevice));
-    const firstRow = Math.max(0, Math.floor(-pageY / tileDevice));
-    const lastRow = Math.min(rows - 1, Math.floor((viewHeight - 1 - pageY) / tileDevice));
+    const columns = tileCount(rawWidthPt, target);
+    const rows = tileCount(rawHeightPt, target);
+    const firstColumn = Math.max(
+      0,
+      Math.floor(-originX / tileDevice),
+      Math.floor(cropLeftPt / span),
+    );
+    const lastColumn = Math.min(
+      columns - 1,
+      Math.floor((viewWidth - 1 - originX) / tileDevice),
+      Math.ceil(cropRightPt / span) - 1,
+    );
+    const firstRow = Math.max(
+      0,
+      Math.floor(-originY / tileDevice),
+      Math.floor(cropTopPt / span),
+    );
+    const lastRow = Math.min(
+      rows - 1,
+      Math.floor((viewHeight - 1 - originY) / tileDevice),
+      Math.ceil(cropBottomPt / span) - 1,
+    );
     const scales = this.cache.scalesOf(page);
 
     for (let y = firstRow; y <= lastRow; y++) {
-      const top = y * span;
-      const bottom = Math.min(heightPt, top + span);
+      const rawTileTop = y * span;
+      const rawTileBottom = Math.min(rawHeightPt, rawTileTop + span);
+      const top = Math.max(cropTopPt, rawTileTop);
+      const bottom = Math.min(cropBottomPt, rawTileBottom);
+      if (bottom - top <= 1e-4) {
+        continue;
+      }
       for (let x = firstColumn; x <= lastColumn; x++) {
-        const left = x * span;
-        const right = Math.min(widthPt, left + span);
+        const rawTileLeft = x * span;
+        const rawTileRight = Math.min(rawWidthPt, rawTileLeft + span);
+        const left = Math.max(cropLeftPt, rawTileLeft);
+        const right = Math.min(cropRightPt, rawTileRight);
+        if (right - left <= 1e-4) {
+          continue;
+        }
         counters.tilesVisible++;
 
         const layer = this.cache.find(page, target, x, y);
         if (layer >= 0) {
           this.cache.touch(layer, frame);
           sink.tile(
-            pageX + left * scale,
-            pageY + top * scale,
+            originX + left * scale,
+            originY + top * scale,
             (right - left) * scale,
             (bottom - top) * scale,
-            0,
-            0,
-            (right - left) / span,
-            (bottom - top) / span,
+            (left - rawTileLeft) / span,
+            (top - rawTileTop) / span,
+            (right - rawTileLeft) / span,
+            (bottom - rawTileTop) / span,
             layer,
           );
           counters.exact++;
@@ -236,8 +291,8 @@ export class FramePlanner {
           top,
           right,
           bottom,
-          pageX,
-          pageY,
+          originX,
+          originY,
           scale,
           sink,
         );
@@ -364,27 +419,70 @@ export class FramePlanner {
     for (let at = 0; at < placed.count; at++) {
       const page = placed.pages[at];
       const scale = placed.scales[at];
-      const widthPt = this.widths[page];
-      const heightPt = this.heights[page];
+      const rawWidthPt = this.widths[page];
+      const rawHeightPt = this.heights[page];
+      const crop = this.cropOf(page);
+      const cropLeftPt = crop.left * rawWidthPt;
+      const cropTopPt = crop.top * rawHeightPt;
+      const cropRightPt = crop.right * rawWidthPt;
+      const cropBottomPt = crop.bottom * rawHeightPt;
       const pageX = Math.round(placed.x[at]);
       const pageY = Math.round(placed.y[at]);
-      const target = wantedScale(scale, widthPt, heightPt);
+      const cropWidthPx = (cropRightPt - cropLeftPt) * scale;
+      const cropHeightPx = (cropBottomPt - cropTopPt) * scale;
+      if (
+        pageX >= viewWidth ||
+        pageY >= viewHeight ||
+        pageX + cropWidthPx <= 0 ||
+        pageY + cropHeightPx <= 0
+      ) {
+        continue;
+      }
+      const originX = pageX - cropLeftPt * scale;
+      const originY = pageY - cropTopPt * scale;
+      const target = wantedScale(scale, rawWidthPt, rawHeightPt);
       const span = TILE_SIZE / scaleFactor(target);
       const tileDevice = span * scale;
-      const columns = tileCount(widthPt, target);
-      const rows = tileCount(heightPt, target);
-      const firstColumn = Math.max(0, Math.floor(-pageX / tileDevice));
-      const lastColumn = Math.min(columns - 1, Math.floor((viewWidth - 1 - pageX) / tileDevice));
-      const firstRow = Math.max(0, Math.floor(-pageY / tileDevice));
-      const lastRow = Math.min(rows - 1, Math.floor((viewHeight - 1 - pageY) / tileDevice));
+      const columns = tileCount(rawWidthPt, target);
+      const rows = tileCount(rawHeightPt, target);
+      const firstColumn = Math.max(
+        0,
+        Math.floor(-originX / tileDevice),
+        Math.floor(cropLeftPt / span),
+      );
+      const lastColumn = Math.min(
+        columns - 1,
+        Math.floor((viewWidth - 1 - originX) / tileDevice),
+        Math.ceil(cropRightPt / span) - 1,
+      );
+      const firstRow = Math.max(
+        0,
+        Math.floor(-originY / tileDevice),
+        Math.floor(cropTopPt / span),
+      );
+      const lastRow = Math.min(
+        rows - 1,
+        Math.floor((viewHeight - 1 - originY) / tileDevice),
+        Math.ceil(cropBottomPt / span) - 1,
+      );
       for (let y = firstRow; y <= lastRow; y++) {
+        const top = Math.max(cropTopPt, y * span);
+        const bottom = Math.min(cropBottomPt, Math.min(rawHeightPt, (y + 1) * span));
+        if (bottom - top <= 1e-4) {
+          continue;
+        }
         for (let x = firstColumn; x <= lastColumn; x++) {
+          const left = Math.max(cropLeftPt, x * span);
+          const right = Math.min(cropRightPt, Math.min(rawWidthPt, (x + 1) * span));
+          if (right - left <= 1e-4) {
+            continue;
+          }
           totalCells++;
           if (this.cache.find(page, target, x, y) >= 0) {
             continue;
           }
-          const middleX = pageX + (x + 0.5) * tileDevice;
-          const middleY = pageY + (y + 0.5) * tileDevice;
+          const middleX = originX + (left + right) * 0.5 * scale;
+          const middleY = originY + (top + bottom) * 0.5 * scale;
           out.add(
             page,
             target,
@@ -401,7 +499,7 @@ export class FramePlanner {
   /**
    * Emits a single page's paper plate and best resident tiles (exact scale first, then finer or
    * coarser fallback) in local `[0, 0, widthPx, heightPx]` coordinates for offscreen FBO capture,
-   * without mutating the main frame's `counters` or `missingPlaceholders`.
+   * clipped to `cropOf(page)` without mutating the main frame's `counters` or `missingPlaceholders`.
    */
   renderPageLocal(
     frame: number,
@@ -414,15 +512,26 @@ export class FramePlanner {
     if (page < 0 || page >= this.widths.length || widthPx <= 0 || heightPx <= 0) {
       return { exact: 0, fallback: 0, uncovered: 0 };
     }
-    const widthPt = Math.max(1, this.widths[page]);
-    const heightPt = Math.max(1, this.heights[page]);
-    const scaleX = widthPx / widthPt;
-    const scaleY = heightPx / heightPt;
+    const rawWidthPt = Math.max(1, this.widths[page]);
+    const rawHeightPt = Math.max(1, this.heights[page]);
+    const crop = this.cropOf(page);
+    const cropLeftPt = crop.left * rawWidthPt;
+    const cropTopPt = crop.top * rawHeightPt;
+    const cropRightPt = crop.right * rawWidthPt;
+    const cropBottomPt = crop.bottom * rawHeightPt;
+    const cropWidthPt = Math.max(1e-3, cropRightPt - cropLeftPt);
+    const cropHeightPt = Math.max(1e-3, cropBottomPt - cropTopPt);
+    const scaleX = widthPx / cropWidthPt;
+    const scaleY = heightPx / cropHeightPt;
     const pixelsPerPoint = sourceScale !== undefined && sourceScale > 0 ? sourceScale : scaleX;
-    const target = wantedScale(pixelsPerPoint, widthPt, heightPt);
+    const target = wantedScale(pixelsPerPoint, rawWidthPt, rawHeightPt);
     const span = TILE_SIZE / scaleFactor(target);
-    const columns = tileCount(widthPt, target);
-    const rows = tileCount(heightPt, target);
+    const columns = tileCount(rawWidthPt, target);
+    const rows = tileCount(rawHeightPt, target);
+    const firstColumn = Math.max(0, Math.min(columns - 1, Math.floor(cropLeftPt / span)));
+    const lastColumn = Math.min(columns - 1, Math.ceil(cropRightPt / span) - 1);
+    const firstRow = Math.max(0, Math.min(rows - 1, Math.floor(cropTopPt / span)));
+    const lastRow = Math.min(rows - 1, Math.ceil(cropBottomPt / span) - 1);
     const scales = this.cache.scalesOf(page);
 
     sink.plate(0, 0, widthPx, heightPx);
@@ -431,30 +540,56 @@ export class FramePlanner {
     let fallback = 0;
     let uncovered = 0;
 
-    for (let y = 0; y < rows; y++) {
-      const top = y * span;
-      const bottom = Math.min(heightPt, top + span);
-      for (let x = 0; x < columns; x++) {
-        const left = x * span;
-        const right = Math.min(widthPt, left + span);
+    for (let y = firstRow; y <= lastRow; y++) {
+      const rawTileTop = y * span;
+      const rawTileBottom = Math.min(rawHeightPt, rawTileTop + span);
+      const top = Math.max(cropTopPt, rawTileTop);
+      const bottom = Math.min(cropBottomPt, rawTileBottom);
+      if (bottom - top <= 1e-4) {
+        continue;
+      }
+      for (let x = firstColumn; x <= lastColumn; x++) {
+        const rawTileLeft = x * span;
+        const rawTileRight = Math.min(rawWidthPt, rawTileLeft + span);
+        const left = Math.max(cropLeftPt, rawTileLeft);
+        const right = Math.min(cropRightPt, rawTileRight);
+        if (right - left <= 1e-4) {
+          continue;
+        }
         const layer = this.cache.find(page, target, x, y);
         if (layer >= 0) {
           this.cache.touch(layer, frame);
           sink.tile(
-            left * scaleX,
-            top * scaleY,
+            (left - cropLeftPt) * scaleX,
+            (top - cropTopPt) * scaleY,
             (right - left) * scaleX,
             (bottom - top) * scaleY,
-            0,
-            0,
-            (right - left) / span,
-            (bottom - top) / span,
+            (left - rawTileLeft) / span,
+            (top - rawTileTop) / span,
+            (right - rawTileLeft) / span,
+            (bottom - rawTileTop) / span,
             layer,
           );
           exact++;
           continue;
         }
-        if (this.drawLocalFallback(frame, page, scales, target, left, top, right, bottom, scaleX, scaleY, sink)) {
+        if (
+          this.drawLocalFallback(
+            frame,
+            page,
+            scales,
+            target,
+            left,
+            top,
+            right,
+            bottom,
+            cropLeftPt,
+            cropTopPt,
+            scaleX,
+            scaleY,
+            sink,
+          )
+        ) {
           fallback++;
         } else {
           uncovered++;
@@ -474,6 +609,8 @@ export class FramePlanner {
     top: number,
     right: number,
     bottom: number,
+    cropLeftPt: number,
+    cropTopPt: number,
     scaleX: number,
     scaleY: number,
     sink: QuadSink,
@@ -486,7 +623,22 @@ export class FramePlanner {
       if (scales[at] > target * MAX_FINER_RATIO) {
         break;
       }
-      if (this.coverLocal(frame, page, scales[at], left, top, right, bottom, scaleX, scaleY, sink)) {
+      if (
+        this.coverLocal(
+          frame,
+          page,
+          scales[at],
+          left,
+          top,
+          right,
+          bottom,
+          cropLeftPt,
+          cropTopPt,
+          scaleX,
+          scaleY,
+          sink,
+        )
+      ) {
         return true;
       }
     }
@@ -494,7 +646,20 @@ export class FramePlanner {
       const source = scales[at];
       if (
         source !== target &&
-        this.coverLocal(frame, page, source, left, top, right, bottom, scaleX, scaleY, sink)
+        this.coverLocal(
+          frame,
+          page,
+          source,
+          left,
+          top,
+          right,
+          bottom,
+          cropLeftPt,
+          cropTopPt,
+          scaleX,
+          scaleY,
+          sink,
+        )
       ) {
         return true;
       }
@@ -510,6 +675,8 @@ export class FramePlanner {
     top: number,
     right: number,
     bottom: number,
+    cropLeftPt: number,
+    cropTopPt: number,
     scaleX: number,
     scaleY: number,
     sink: QuadSink,
@@ -537,8 +704,8 @@ export class FramePlanner {
         const cutRight = Math.min(right, (x + 1) * span);
         const cutBottom = Math.min(bottom, (y + 1) * span);
         sink.tile(
-          cutLeft * scaleX,
-          cutTop * scaleY,
+          (cutLeft - cropLeftPt) * scaleX,
+          (cutTop - cropTopPt) * scaleY,
           (cutRight - cutLeft) * scaleX,
           (cutBottom - cutTop) * scaleY,
           (cutLeft - x * span) / span,

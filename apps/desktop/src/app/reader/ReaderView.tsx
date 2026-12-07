@@ -93,6 +93,7 @@ import { isMotionReduced, onMotionChange, usePreferences } from '../preferences/
 import type { ExchangeAction, ExchangeOutcome } from '../exchange';
 import {
   deriveFixedFitMode,
+  deriveTabAutoCrop,
   deriveTabColorSettings,
   deriveTabPageTurn,
   type PageColorOverrides,
@@ -169,6 +170,7 @@ function statusFromSnapshot(
     animating: effectiveStyle !== 'none',
     animationPreference: res.animationPreference,
     pageTurnStyle: effectiveStyle,
+    ...(snapshot?.autoCrop !== undefined ? { autoCrop: snapshot.autoCrop } : {}),
     spreads: state.spreads,
     zoom: state.zoom,
     page: state.page,
@@ -625,9 +627,15 @@ export function ReaderView({
     prefsView?.preferences.pageContrast ?? snapshot?.pageContrast ?? PAGE_CONTRAST_DEFAULT;
   const globalScanGamma: number =
     prefsView?.preferences.scanGamma ?? snapshot?.scanGamma ?? SCAN_GAMMA_DEFAULT;
+  const globalAutoCrop: boolean =
+    prefsView?.preferences.autoCrop ??
+    (snapshot?.autoCrop !== undefined ? snapshot.autoCrop : false);
   const [, setMotionTick] = useState(0);
   const [tabTurnOverride, setTabTurnOverride] = useState<boolean | null>(
     () => snapshot?.pageTurnOverride ?? null,
+  );
+  const [tabAutoCropOverride, setTabAutoCropOverrideState] = useState<boolean | null>(
+    () => snapshot?.autoCropOverride ?? null,
   );
   const [tabColorOverrides, setTabColorOverridesState] = useState<PageColorOverrides>(() => ({
     ...(snapshot?.pageColorFilterOverride !== undefined
@@ -652,6 +660,14 @@ export function ReaderView({
       }),
     [globalColorFilter, globalPageContrast, globalScanGamma, tabColorOverrides],
   );
+  const effectiveAutoCrop = useMemo(
+    () =>
+      deriveTabAutoCrop({
+        globalAutoCrop,
+        tabOverride: tabAutoCropOverride,
+      }),
+    [globalAutoCrop, tabAutoCropOverride],
+  );
   const liveTurnRef = useRef({ globalTurnStyle, tabTurnOverride });
   liveTurnRef.current = { globalTurnStyle, tabTurnOverride };
   const liveColorRef = useRef({
@@ -669,6 +685,18 @@ export function ReaderView({
     globalScanGamma,
     tabColorOverrides,
     effectiveColor,
+  };
+  const liveAutoCropRef = useRef({
+    hasGlobalPrefs,
+    globalAutoCrop,
+    tabAutoCropOverride,
+    effectiveAutoCrop,
+  });
+  liveAutoCropRef.current = {
+    hasGlobalPrefs,
+    globalAutoCrop,
+    tabAutoCropOverride,
+    effectiveAutoCrop,
   };
   const kind = book.layout;
   const initialSnapshotRef = useRef<ReaderTabSnapshot | undefined>(snapshot);
@@ -986,14 +1014,47 @@ export function ReaderView({
     }
   }, [hasGlobalPrefs, globalColorFilter, globalPageContrast, globalScanGamma, kind]);
 
+  // Changing `autoCrop` in Preferences updates open fixed-layout tabs live (clearing any per-tab override).
+  const prevGlobalAutoCropRef = useRef({
+    hasGlobalPrefs,
+    autoCrop: globalAutoCrop,
+  });
+  useEffect(() => {
+    const prev = prevGlobalAutoCropRef.current;
+    const autoCropChanged = prev.autoCrop !== globalAutoCrop;
+    const prefsJustLoaded = !prev.hasGlobalPrefs && hasGlobalPrefs;
+    if (!autoCropChanged && !prefsJustLoaded) {
+      return;
+    }
+    prevGlobalAutoCropRef.current = {
+      hasGlobalPrefs,
+      autoCrop: globalAutoCrop,
+    };
+
+    const nextOverride =
+      prev.hasGlobalPrefs && autoCropChanged
+        ? null
+        : liveAutoCropRef.current.tabAutoCropOverride;
+    if (prev.hasGlobalPrefs && autoCropChanged) {
+      setTabAutoCropOverrideState(null);
+    }
+    const nextRes = deriveTabAutoCrop({
+      globalAutoCrop,
+      tabOverride: nextOverride,
+    });
+    fixed.current?.setAutoCrop?.(nextRes.autoCrop);
+  }, [hasGlobalPrefs, globalAutoCrop]);
+
   const buildCurrentSnapshot = useCallback((): ReaderTabSnapshot | undefined => {
     const ui = liveUiRef.current;
     const turn = liveTurnRef.current;
     const color = liveColorRef.current.effectiveColor;
+    const crop = liveAutoCropRef.current.effectiveAutoCrop;
     const hasColorOverride =
       color.overrides.pageColorFilter !== undefined ||
       color.overrides.pageContrast !== undefined ||
       color.overrides.scanGamma !== undefined;
+    const hasAutoCropOverride = crop.override !== undefined;
     const colorFields = {
       pageColorFilter: color.pageColorFilter,
       pageContrast: color.pageContrast,
@@ -1008,9 +1069,14 @@ export function ReaderView({
         ? { scanGammaOverride: color.overrides.scanGamma }
         : {}),
     };
+    const autoCropFields = {
+      autoCrop: crop.autoCrop,
+      ...(crop.override !== undefined ? { autoCropOverride: crop.override } : {}),
+    };
     const filter = annotFilterRef.current;
     const panelFields = {
       ...colorFields,
+      ...autoCropFields,
       tocOpen: ui.tocOpen,
       bookmarksOpen: ui.bookmarksOpen,
       annotationsOpen: ui.panelOpen,
@@ -1030,6 +1096,7 @@ export function ReaderView({
           pageColorFilterOverride: _pf,
           pageContrastOverride: _pc,
           scanGammaOverride: _pg,
+          autoCropOverride: _pa,
           ...restPrior
         } = prior;
         return {
@@ -1045,6 +1112,7 @@ export function ReaderView({
         ui.panelOpen ||
         turn.tabTurnOverride !== null ||
         hasColorOverride ||
+        hasAutoCropOverride ||
         filter.query !== '' ||
         filter.colors.length > 0 ||
         filter.kind !== 'all' ||
@@ -1345,6 +1413,7 @@ export function ReaderView({
       container.append(canvas);
       const initialFixed = fixedStateFromSnapshot(snapAtOpen);
       const initialColors: PageColorSettings = liveColorRef.current.effectiveColor;
+      const initialAutoCrop: boolean = liveAutoCropRef.current.effectiveAutoCrop.autoCrop;
       FixedReader.open({
         options,
         canvas,
@@ -1355,6 +1424,7 @@ export function ReaderView({
         pageTurnStyle: openTurn.effectiveStyle,
         animationPreference: openTurn.animationPreference,
         colorSettings: initialColors,
+        autoCrop: initialAutoCrop,
         shortcuts: false,
         bench: null,
         signal: abort.signal,
@@ -1458,6 +1528,10 @@ export function ReaderView({
               Math.abs(latestColors.scanGamma - initialColors.scanGamma) > 1e-6
             ) {
               reader.setColorSettings(latestColors);
+            }
+            const latestAutoCrop = liveAutoCropRef.current.effectiveAutoCrop.autoCrop;
+            if (latestAutoCrop !== initialAutoCrop) {
+              reader.setAutoCrop?.(latestAutoCrop);
             }
             if (!isEphemeral) {
               api

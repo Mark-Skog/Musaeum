@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedReading {
-    page: u32,
+    pub(crate) page: u32,
     u: f64,
     v: f64,
     progress: f64,

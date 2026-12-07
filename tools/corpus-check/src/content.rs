@@ -82,6 +82,7 @@ pub fn classify(
     let started = Instant::now();
     pool.start_background(
         BackgroundWork {
+            crops: Vec::new(),
             analyze: (0..count).collect(),
             thumbnails: if thumbnails {
                 (0..count).collect()
@@ -138,7 +139,7 @@ pub fn classify(
                 run.thumbnail_bytes += jpeg.len() as u64;
             }
             BackgroundResult::Failed { .. } => run.failed += 1,
-            BackgroundResult::Lines { .. } => {}
+            BackgroundResult::Crop { .. } | BackgroundResult::Lines { .. } => {}
             BackgroundResult::Finished => break,
         }
     }

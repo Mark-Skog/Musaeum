@@ -37,6 +37,8 @@ pub enum Work {
     Tile(TileKey),
     /// A page's thumbnail: the one tile at the page's thumbnail scale. Background work.
     Thumbnail(TileKey),
+    /// A page's grayscale crop sample: one tile at `TILE_SIZE` fit scale. Background work.
+    Crop(TileKey),
     /// One tile of the picture of a page the line detector looks at. Background work.
     Lines(TileKey),
     /// Measures what a page is made of. Background work.
@@ -51,7 +53,10 @@ impl Work {
     }
 
     fn is_background(self) -> bool {
-        matches!(self, Self::Thumbnail(_) | Self::Lines(_) | Self::Analyze(_))
+        matches!(
+            self,
+            Self::Thumbnail(_) | Self::Crop(_) | Self::Lines(_) | Self::Analyze(_)
+        )
     }
 }
 
@@ -100,6 +105,13 @@ pub enum SideResult {
         /// Slot holding the pixels.
         slot: u32,
         /// The thumbnail's tile.
+        tile: TileKey,
+    },
+    /// The slot holds a page's crop sample tile. It stays taken until [`Scheduler::release_side_slot`].
+    Crop {
+        /// Slot holding the pixels.
+        slot: u32,
+        /// The crop sample's tile.
         tile: TileKey,
     },
     /// The slot holds one tile of the picture of a page for the line detector. It stays taken
@@ -401,16 +413,15 @@ impl Scheduler {
         }
         let tile = match job.work {
             Work::Tile(tile) => tile,
-            Work::Thumbnail(tile) | Work::Lines(tile) => {
+            Work::Thumbnail(tile) | Work::Crop(tile) | Work::Lines(tile) => {
                 self.workers[worker] = WorkerState::Idle;
                 match outcome {
                     TileOutcome::Done { .. } => {
-                        self.side_ready
-                            .push_back(if matches!(job.work, Work::Lines(_)) {
-                                SideResult::Lines { slot, tile }
-                            } else {
-                                SideResult::Thumbnail { slot, tile }
-                            });
+                        self.side_ready.push_back(match job.work {
+                            Work::Lines(_) => SideResult::Lines { slot, tile },
+                            Work::Crop(_) => SideResult::Crop { slot, tile },
+                            _ => SideResult::Thumbnail { slot, tile },
+                        });
                     }
                     // Preempted for a wanted tile; it is still wanted later.
                     TileOutcome::Cancelled => {
@@ -590,7 +601,10 @@ impl Scheduler {
                 break;
             }
             if let WorkerState::Busy(job) = state
-                && matches!(job.work, Work::Thumbnail(_) | Work::Lines(_))
+                && matches!(
+                    job.work,
+                    Work::Thumbnail(_) | Work::Crop(_) | Work::Lines(_)
+                )
                 && !job.cancelled
             {
                 job.cancelled = true;
@@ -693,6 +707,7 @@ impl Scheduler {
     pub fn next_side_result(&mut self) -> Option<SideResult> {
         let result = self.side_ready.pop_front()?;
         if let SideResult::Thumbnail { slot, .. }
+        | SideResult::Crop { slot, .. }
         | SideResult::Lines { slot, .. }
         | SideResult::Text { slot, .. } = result
         {
@@ -775,6 +790,7 @@ mod tests {
             .iter()
             .filter_map(|result| match result {
                 SideResult::Thumbnail { slot, .. }
+                | SideResult::Crop { slot, .. }
                 | SideResult::Lines { slot, .. }
                 | SideResult::Text { slot, .. } => Some(*slot),
                 _ => None,
@@ -1486,7 +1502,7 @@ mod tests {
                             Work::Text(_) => s
                                 .on_outcome(job.worker, job.job_seq, job.slot, TileOutcome::Failed)
                                 .unwrap(),
-                            Work::Tile(_) | Work::Thumbnail(_) | Work::Lines(_) => {
+                            Work::Tile(_) | Work::Thumbnail(_) | Work::Crop(_) | Work::Lines(_) => {
                                 let outcome = match rng.below(4) {
                                     0 if state.cancelled => TileOutcome::Cancelled,
                                     1 => TileOutcome::Failed,
@@ -1503,6 +1519,7 @@ mod tests {
                         }
                         if let Some(
                             SideResult::Thumbnail { slot, .. }
+                            | SideResult::Crop { slot, .. }
                             | SideResult::Lines { slot, .. }
                             | SideResult::Text { slot, .. },
                         ) = s.next_side_result()

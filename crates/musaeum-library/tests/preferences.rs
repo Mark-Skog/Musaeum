@@ -29,6 +29,7 @@ fn nothing_chosen_is_every_default_and_writes_nothing() {
     assert_eq!(preferences.page_color_filter, PageColorFilter::None);
     assert_eq!(preferences.page_contrast, PAGE_CONTRAST_DEFAULT);
     assert_eq!(preferences.scan_gamma, SCAN_GAMMA_DEFAULT);
+    assert!(!preferences.auto_crop);
     assert_eq!(preferences.annotation_author, "");
     assert_eq!(preferences.ocr_languages, ["por", "eng"]);
     assert_eq!(preferences.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
@@ -53,6 +54,7 @@ fn what_is_chosen_is_kept_and_read_again_after_reopening() {
             page_color_filter: Some("sepia".to_owned()),
             page_contrast: Some(1.25),
             scan_gamma: Some(1.15),
+            auto_crop: Some(true),
             annotation_author: Some("  Ana Leitora  ".to_owned()),
             ocr_languages: Some(vec!["eng".to_owned(), "por".to_owned(), "eng".to_owned()]),
             sidebar_width: Some(312),
@@ -68,6 +70,7 @@ fn what_is_chosen_is_kept_and_read_again_after_reopening() {
     assert_eq!(after.page_color_filter, PageColorFilter::Sepia);
     assert_eq!(after.page_contrast, 1.25);
     assert_eq!(after.scan_gamma, 1.15);
+    assert!(after.auto_crop);
     assert_eq!(after.annotation_author, "Ana Leitora", "trimmed");
     assert_eq!(after.ocr_languages, ["eng", "por"], "each once, in order");
     assert_eq!(after.sidebar_width, 312);
@@ -665,4 +668,101 @@ fn reading_color_filters_persist_clamp_reject_avoid_noop_writes_and_migrate_v1_3
     let disk_fallback = PreferencesStore::open(&v1_3_path).unwrap().load().unwrap();
     assert_eq!(disk_fallback.page_contrast, PAGE_CONTRAST_DEFAULT);
     assert_eq!(disk_fallback.scan_gamma, SCAN_GAMMA_DEFAULT);
+}
+
+#[test]
+fn auto_crop_preference_persists_avoids_noop_writes_and_migrates_legacy_databases() {
+    let dir = TempDir::new();
+
+    // 1. Default `autoCrop` is false, and saving `false` on an untouched store writes nothing.
+    let untouched_path = dir.0.join("untouched-auto-crop.db");
+    let untouched = PreferencesStore::open(&untouched_path).unwrap();
+    assert!(!untouched.load().unwrap().auto_crop);
+    let unchanged = untouched
+        .update(&PreferencesPatch {
+            auto_crop: Some(false),
+            ..patch()
+        })
+        .unwrap();
+    assert!(!unchanged.auto_crop);
+    assert!(
+        !untouched_path.exists(),
+        "default autoCrop=false must not create preferences.db"
+    );
+
+    // 2. Simulate a Block 4B-1 preferences.db (has `pageColorFilter`, `pageContrast`, `scanGamma`,
+    //    but predates `autoCrop`).
+    let legacy_path = dir.0.join("legacy-4b1-preferences.db");
+    {
+        let connection = rusqlite::Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                r#"PRAGMA application_id = 0x4D555350;
+                   PRAGMA user_version = 1;
+                   CREATE TABLE preference (
+                       key TEXT PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
+                       value TEXT NOT NULL CHECK (json_valid(value) AND length(value) <= 4096),
+                       updated_at INTEGER NOT NULL
+                   ) STRICT, WITHOUT ROWID;
+                   INSERT INTO preference VALUES ('pageColorFilter', '"sepia"', 1700000000000);
+                   INSERT INTO preference VALUES ('pageContrast', '1.2', 1700000000000);"#,
+            )
+            .unwrap();
+    }
+
+    let store = PreferencesStore::open(&legacy_path).unwrap();
+    let migrated = store.load().unwrap();
+    assert_eq!(migrated.page_color_filter, PageColorFilter::Sepia);
+    assert_eq!(migrated.page_contrast, 1.2);
+    assert!(!migrated.auto_crop);
+    assert!(store.chosen_at("autoCrop").unwrap().is_none());
+
+    // Saving `false` against legacy DB writes nothing.
+    store
+        .update(&PreferencesPatch {
+            auto_crop: Some(false),
+            ..patch()
+        })
+        .unwrap();
+    assert!(store.chosen_at("autoCrop").unwrap().is_none());
+
+    // 3. Enabling `autoCrop` persists across reopen and serializes as camelCase `"autoCrop"`.
+    let enabled = store
+        .update(&PreferencesPatch {
+            auto_crop: Some(true),
+            ..patch()
+        })
+        .unwrap();
+    assert!(enabled.auto_crop);
+    let json = serde_json::to_value(&enabled).unwrap();
+    assert_eq!(json["autoCrop"], true);
+    let chosen_at = store.chosen_at("autoCrop").unwrap().unwrap();
+
+    // Repeating `true` does not rewrite `updated_at`.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store
+        .update(&PreferencesPatch {
+            auto_crop: Some(true),
+            ..patch()
+        })
+        .unwrap();
+    assert_eq!(store.chosen_at("autoCrop").unwrap().unwrap(), chosen_at);
+    drop(store);
+
+    let reopened = PreferencesStore::open(&legacy_path).unwrap();
+    assert!(reopened.load().unwrap().auto_crop);
+    drop(reopened);
+
+    // 4. Corrupted non-boolean JSON value on disk falls back safely to `false`.
+    {
+        let connection = rusqlite::Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch("UPDATE preference SET value = '\"invalid\"' WHERE key = 'autoCrop';")
+            .unwrap();
+    }
+    let fallback = PreferencesStore::open(&legacy_path)
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(!fallback.auto_crop);
 }

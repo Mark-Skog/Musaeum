@@ -43,6 +43,8 @@ export const preferences: Record<keyof typeof pt, string> = {
   'prefs.scanGamma.value': '{gamma}',
   'prefs.scanGamma.hint': 'Darkens faded gray scan ink without clipping clean paper highlights.',
   'prefs.readingTone.reset': 'Reset contrast and gamma',
+  'prefs.autoCrop.label': 'Smart auto-crop margins',
+  'prefs.autoCrop.hint': 'Trims wide margins and scanner borders non-destructively on PDF, comic and DjVu pages while keeping annotations and page numbers intact.',
 
   'prefs.sidebar.heading': 'Sidebar',
   'prefs.sidebar.showEmpty': 'Show empty sections in sidebar',

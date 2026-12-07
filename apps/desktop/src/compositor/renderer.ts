@@ -406,6 +406,21 @@ export class TileRenderer implements QuadSink {
     return true;
   }
 
+  /**
+   * Invalidates cached page FBO slots (either specific `pages` whose `CropBox` updated or all slots
+   * when `pages` is omitted) without leaking WebGL2 textures or framebuffers.
+   */
+  invalidatePageFbos(pages?: Iterable<number>): void {
+    if (this.destroyed) {
+      return;
+    }
+    if (pages === undefined) {
+      this.pageFboPool.invalidateAll();
+    } else {
+      this.pageFboPool.invalidatePages(pages);
+    }
+  }
+
   resize(width: number, height: number): void {
     if (this.destroyed) {
       return;

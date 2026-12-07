@@ -18,6 +18,7 @@ pub mod calibre;
 pub mod catalog;
 mod content;
 mod content_kind;
+mod crops;
 mod db;
 mod error;
 pub mod exchange;
@@ -62,6 +63,7 @@ pub use calibre::{
 };
 pub use catalog::{BookFile, BookRow, BrowsePage, BrowseQuery, FolderEntry, MAX_BROWSE};
 pub use content::ContentReport;
+pub use crops::PageCropRecord;
 pub use db::backup::{BackupInfo, BackupPolicy};
 pub use error::{Error, Result};
 pub use exchange::{

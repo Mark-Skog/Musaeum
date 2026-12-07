@@ -6,8 +6,8 @@ mod common;
 use common::{Fixture, TempDir, anchored_highlight, options, pdf, pdf_with_id};
 use musaeum_library::{
     DocumentGeometry, Error, Library, LibraryPaths, LineModelRecord, OcrLineRecord, OcrReading,
-    PageContentClass, PageContentRecord, PageOrientation, PageRecord, ReadingMode, ReadingState,
-    Spreads,
+    PageContentClass, PageContentRecord, PageCropRecord, PageOrientation, PageRecord, ReadingMode,
+    ReadingState, Spreads,
 };
 
 fn state(page: u32) -> ReadingState {
@@ -717,4 +717,147 @@ fn clearing_the_lines_and_the_ocr_forgets_them_and_keeps_every_annotation() {
     assert_eq!(again, &made);
     // Cleared again: nothing to forget.
     assert_eq!(library.clear_lines_and_ocr().unwrap(), (0, 0));
+}
+
+#[test]
+fn page_crops_persist_by_blake3_and_version_and_upgrade_v7_cache_cleanly() {
+    let directory = TempDir::new();
+    let paths = LibraryPaths::in_directory(&directory.0.join("library"));
+    std::fs::create_dir_all(&paths.cache_dir).unwrap();
+
+    // Build a v7 `cache.db` (Block 4B-1 / v1.3.0) with existing `page_geometry` data.
+    let hash = [0x42u8; 32];
+    {
+        let connection = rusqlite::Connection::open(paths.cache_db()).unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/cache/0001_initial.sql"))
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/cache/0002_page_geometry.sql"))
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/cache/0003_page_content.sql"))
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/cache/0004_line_model.sql"))
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/cache/0005_ocr_line.sql"))
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/cache/0006_fulltext.sql"))
+            .unwrap();
+        connection
+            .execute_batch(include_str!(
+                "../migrations/cache/0007_fulltext_ocr_again.sql"
+            ))
+            .unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA application_id = 0x4D555343;
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO document_geometry
+                     (blake3, page_count, summary, portrait, landscape, square, created_at)
+                 VALUES (?1, 3, 'portrait', 3, 0, 0, 100)",
+                [hash.as_slice()],
+            )
+            .unwrap();
+        for p in 0..3 {
+            connection
+                .execute(
+                    "INSERT INTO page_geometry (blake3, page, width_pt, height_pt, orientation)
+                     VALUES (?1, ?2, 600.0, 800.0, 'portrait')",
+                    rusqlite::params![hash.as_slice(), p],
+                )
+                .unwrap();
+        }
+    }
+
+    // Opening the library upgrades `cache.db` from v7 -> v8 without losing `page_geometry`.
+    let library = Library::open(paths.clone(), options()).unwrap();
+    assert_eq!(
+        library.page_geometry(&hash).unwrap().unwrap().pages.len(),
+        3
+    );
+    assert!(library.page_crops(&hash, 1).unwrap().is_empty());
+    assert_eq!(
+        library.pages_without_crop(&hash, 3, 1).unwrap(),
+        vec![0, 1, 2]
+    );
+
+    // Store crops for pages 0 and 2 (including a full crop on page 2, e.g. blank page).
+    let stored = [
+        PageCropRecord {
+            page: 0,
+            version: 1,
+            left: 0.125,
+            top: 0.10,
+            right: 0.875,
+            bottom: 0.91,
+        },
+        PageCropRecord {
+            page: 2,
+            version: 1,
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        },
+    ];
+    library.store_page_crops(&hash, &stored).unwrap();
+    assert_eq!(library.pages_without_crop(&hash, 3, 1).unwrap(), vec![1]);
+    // Asking for a newer detector version treats v1 records as missing.
+    assert_eq!(
+        library.pages_without_crop(&hash, 3, 2).unwrap(),
+        vec![0, 1, 2]
+    );
+
+    // Invalid crop bounds are strictly refused.
+    assert!(matches!(
+        library.store_page_crops(
+            &hash,
+            &[PageCropRecord {
+                page: 1,
+                version: 1,
+                left: 0.8,
+                top: 0.1,
+                right: 0.2,
+                bottom: 0.9,
+            }],
+        ),
+        Err(Error::Refused(_))
+    ));
+
+    drop(library);
+
+    // Reopen returns cached crops immediately.
+    let reopened = Library::open(paths, options()).unwrap();
+    let loaded = reopened.page_crops(&hash, 1).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].page, 0);
+    assert!((loaded[0].left - 0.125).abs() < 1e-6);
+    assert!((loaded[0].bottom - 0.91).abs() < 1e-6);
+    assert_eq!(loaded[1].page, 2);
+    assert_eq!((loaded[1].left, loaded[1].right), (0.0, 1.0));
+
+    //Standalone / ephemeral file hash (with no `document` or `page_geometry` row) also works!
+    let standalone_hash = [0x99u8; 32];
+    reopened
+        .store_page_crops(
+            &standalone_hash,
+            &[PageCropRecord {
+                page: 0,
+                version: 1,
+                left: 0.15,
+                top: 0.12,
+                right: 0.85,
+                bottom: 0.88,
+            }],
+        )
+        .unwrap();
+    assert_eq!(reopened.page_crops(&standalone_hash, 1).unwrap().len(), 1);
 }

@@ -64,6 +64,9 @@ export interface ReaderTabSnapshot {
   readonly pageColorFilterOverride?: PageColorFilter;
   readonly pageContrastOverride?: number;
   readonly scanGammaOverride?: number;
+  // Non-destructive Smart Auto-Crop state & optional per-tab override (Block 4B-2 / 4C)
+  readonly autoCrop?: boolean;
+  readonly autoCropOverride?: boolean;
   // Fixed-layout state (PDF / DjVu / CBZ / CBR / images)
   readonly page?: number;
   readonly pageCount?: number;
@@ -192,6 +195,27 @@ export function deriveTabColorSettings(params: {
   };
 
   return { pageColorFilter, pageContrast, scanGamma, overrides };
+}
+
+export interface TabAutoCropResolution {
+  readonly autoCrop: boolean;
+  readonly override?: boolean;
+}
+
+/**
+ * Resolves the effective `autoCrop` flag for a tab by layering any per-tab boolean override on top
+ * of global `Preferences.autoCrop` (defaulting to `false`).
+ */
+export function deriveTabAutoCrop(params: {
+  globalAutoCrop?: boolean | null;
+  tabOverride?: boolean | null;
+}): TabAutoCropResolution {
+  const base = params.globalAutoCrop === true;
+  const override = typeof params.tabOverride === 'boolean' ? params.tabOverride : null;
+  return {
+    autoCrop: override ?? base,
+    ...(override !== null ? { override } : {}),
+  };
 }
 
 /** Resolves the numeric zoom factor to restore for a fixed-layout tab snapshot. */
@@ -981,6 +1005,39 @@ export function setTabColorOverrides(
     ...(resolved.overrides.scanGamma !== undefined
       ? { scanGammaOverride: resolved.overrides.scanGamma }
       : {}),
+  };
+
+  return setTabSnapshot(state, tabId, nextSnapshot);
+}
+
+/**
+ * Updates or clears a per-tab `autoCrop` override inside a tab's `ReaderTabSnapshot` (creating a
+ * minimal layout snapshot if the tab was not yet snapshotted) without losing any existing fields.
+ */
+export function setTabAutoCropOverride(
+  state: TabsState,
+  tabId: string,
+  override: boolean | null,
+  globalAutoCrop?: boolean,
+): TabsState {
+  const idx = state.bookTabs.findIndex((tab) => tab.id === tabId);
+  if (idx < 0) {
+    return state;
+  }
+  const current = state.bookTabs[idx];
+  const layout = current.snapshot?.layout ?? current.book?.layout ?? 'fixed';
+  const resolved = deriveTabAutoCrop({
+    globalAutoCrop: globalAutoCrop ?? current.snapshot?.autoCrop ?? false,
+    tabOverride: override,
+  });
+
+  const baseSnap = current.snapshot ?? { layout };
+  const { autoCropOverride: _prevOverride, ...restSnap } = baseSnap;
+
+  const nextSnapshot: ReaderTabSnapshot = {
+    ...restSnap,
+    autoCrop: resolved.autoCrop,
+    ...(resolved.override !== undefined ? { autoCropOverride: resolved.override } : {}),
   };
 
   return setTabSnapshot(state, tabId, nextSnapshot);

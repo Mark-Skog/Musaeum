@@ -6,7 +6,7 @@
 //! things it writes to are small messages on pipes whose peers have at most one job at
 //! a time, and atomics in shared memory.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::mem::take;
@@ -65,6 +65,8 @@ pub type Poller = Box<dyn FnOnce(Vec<u8>) + Send + 'static>;
 /// Work done at the scheduler's lowest priority, when nobody is waiting for a tile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackgroundWork {
+    /// Pages to render a single-tile grayscale crop sample of, in this order.
+    pub crops: Vec<u32>,
     /// Pages to classify, in this order.
     pub analyze: Vec<u32>,
     /// Pages to render a thumbnail of, in this order.
@@ -77,6 +79,8 @@ pub struct BackgroundWork {
 /// One of the things background work does to a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundTask {
+    /// Drawing a page's single-tile sample for Smart Auto-Crop.
+    Crop,
     /// Measuring what the page is made of.
     Classify,
     /// Drawing its thumbnail.
@@ -88,6 +92,18 @@ pub enum BackgroundTask {
 /// What background work produced, one result at a time.
 #[derive(Debug, PartialEq)]
 pub enum BackgroundResult {
+    /// A page's grayscale sample for Smart Auto-Crop: one byte per pixel, rows packed, 0 black and
+    /// 255 white, at most [`TILE_SIZE`] pixels a side, with `/Rotate` applied.
+    Crop {
+        /// The page.
+        page: u32,
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+        /// Grayscale pixels.
+        gray: Vec<u8>,
+    },
     /// What a page is made of.
     Content {
         /// The page.
@@ -418,6 +434,7 @@ impl RenderPool {
             background: None,
             text_waiters: HashMap::new(),
             chars_waiters: HashMap::new(),
+            crops_in_flight: HashSet::new(),
             lines: HashMap::new(),
             regions: Vec::new(),
         };
@@ -990,6 +1007,8 @@ struct EventLoop {
     /// Who is waiting for each page's text layer.
     text_waiters: HashMap<u32, Vec<TextReply>>,
     chars_waiters: HashMap<u32, Vec<CharsReply>>,
+    /// Pages whose single-tile crop sample is currently queued or running.
+    crops_in_flight: HashSet<u32>,
     /// The pictures for the line detector being put together from their tiles, by page.
     lines: HashMap<u32, LinesAssembly>,
     /// Regions asked for, being put together from their tiles.
@@ -1216,6 +1235,27 @@ impl EventLoop {
 
     fn queue_background(&mut self, work: BackgroundWork, first: bool) {
         let pages = &self.pages;
+        let mut crops = Vec::new();
+        for page in work.crops {
+            let Some(&size) = pages.get(page as usize) else {
+                continue;
+            };
+            if self.crops_in_flight.contains(&page) {
+                if first {
+                    self.scheduler.promote_background(
+                        |queued| matches!(queued, Work::Crop(tile) if tile.page == page),
+                    );
+                }
+                continue;
+            }
+            self.crops_in_flight.insert(page);
+            crops.push(Work::Crop(TileKey {
+                page,
+                scale: thumbnail_scale(size, TILE_SIZE),
+                x: 0,
+                y: 0,
+            }));
+        }
         let analyze = work
             .analyze
             .into_iter()
@@ -1277,7 +1317,11 @@ impl EventLoop {
                 }
             }
         }
-        let work = analyze.chain(thumbnails).chain(lines);
+        let work = crops
+            .into_iter()
+            .chain(analyze)
+            .chain(thumbnails)
+            .chain(lines);
         if first {
             self.scheduler.add_background_first(work);
         } else {
@@ -1480,7 +1524,9 @@ impl EventLoop {
                 // Pairs with the worker's release fence: its pixel writes are visible now.
                 fence(Ordering::Acquire);
                 match self.scheduler.job_work(worker, job_seq) {
-                    Some(Work::Thumbnail(_)) => self.stats.thumbnail_done(render_us),
+                    Some(Work::Thumbnail(_)) | Some(Work::Crop(_)) => {
+                        self.stats.thumbnail_done(render_us)
+                    }
                     Some(Work::Lines(_)) => self.stats.lines_tile_done(render_us),
                     _ => self.stats.tile_done(render_us, load_us),
                 }
@@ -1634,6 +1680,38 @@ impl EventLoop {
                         });
                     }
                 }
+                SideResult::Crop { slot, tile } => {
+                    self.crops_in_flight.remove(&tile.page);
+                    let size = self.pages[tile.page as usize];
+                    let width = (page_pixels(size.width_pt, tile.scale) as u32).min(TILE_SIZE);
+                    let height = (page_pixels(size.height_pt, tile.scale) as u32).min(TILE_SIZE);
+                    let pixels = self.slab.copy_slot_rect(slot, width, height);
+                    self.release_side_slot(slot);
+                    if let Ok(pixels) = pixels {
+                        let gray: Vec<u8> = pixels
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|px| {
+                                ((77 * u32::from(px[0])
+                                    + 150 * u32::from(px[1])
+                                    + 29 * u32::from(px[2]))
+                                    >> 8) as u8
+                            })
+                            .collect();
+                        self.send_background(BackgroundResult::Crop {
+                            page: tile.page,
+                            width,
+                            height,
+                            gray,
+                        });
+                    } else {
+                        self.send_background(BackgroundResult::Failed {
+                            page: tile.page,
+                            task: BackgroundTask::Crop,
+                        });
+                    }
+                }
                 SideResult::Lines { slot, tile } => self.on_lines_tile(slot, tile),
                 SideResult::Text { slot, page, len } if chars_page(page).is_some() => {
                     let bytes = self.slab.copy_slot_prefix(slot, len as usize);
@@ -1663,6 +1741,13 @@ impl EventLoop {
                         page: tile.page,
                         task: BackgroundTask::Thumbnail,
                     }),
+                    Work::Crop(tile) => {
+                        self.crops_in_flight.remove(&tile.page);
+                        self.send_background(BackgroundResult::Failed {
+                            page: tile.page,
+                            task: BackgroundTask::Crop,
+                        });
+                    }
                     Work::Lines(tile) => self.fail_lines(tile),
                     Work::Analyze(page) => self.send_background(BackgroundResult::Failed {
                         page,
@@ -1800,7 +1885,7 @@ impl EventLoop {
                 continue;
             };
             let job = match order.work {
-                Work::Tile(tile) | Work::Thumbnail(tile) | Work::Lines(tile) => {
+                Work::Tile(tile) | Work::Thumbnail(tile) | Work::Crop(tile) | Work::Lines(tile) => {
                     HostMessage::Render(RenderJob {
                         job_seq: order.job_seq,
                         slot: order.slot,

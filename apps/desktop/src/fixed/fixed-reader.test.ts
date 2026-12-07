@@ -6,6 +6,8 @@ import {
   PROBE_MAGIC,
   PROBE_SCRIPT_WORD,
   RING_MAGIC,
+  SESSION_CROPS_EVENT,
+  type SessionCropsPayload,
   type SessionInfo,
   SLAB_MAGIC,
   type StartupOptions,
@@ -13,9 +15,26 @@ import {
 import type { WebviewSharedBufferEvent } from '../shared-buffer-inbox';
 
 const invokeMock = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>();
+const eventListeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
+let unlistenCalls = 0;
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: Record<string, unknown>) => invokeMock(cmd, args),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (eventName: string, handler: (event: { payload: unknown }) => void) => {
+    let set = eventListeners.get(eventName);
+    if (set === undefined) {
+      set = new Set();
+      eventListeners.set(eventName, set);
+    }
+    set.add(handler);
+    return () => {
+      unlistenCalls++;
+      set?.delete(handler);
+    };
+  }),
 }));
 
 vi.mock('../app/preferences/store', () => ({
@@ -98,6 +117,8 @@ describe('FixedReader session lifecycle and shared-buffer serialization', () => 
   beforeEach(() => {
     vi.resetModules();
     invokeMock.mockReset();
+    eventListeners.clear();
+    unlistenCalls = 0;
     probeRegions = [];
     inits = [];
     terminatedWorkers = 0;
@@ -734,6 +755,92 @@ describe('FixedReader session lifecycle and shared-buffer serialization', () => 
     ]);
 
     await reader.close();
+  });
+
+  it('streams initial autoCrop & cached crops, forwards matching session-crops events, and unlistens deterministically on close', async () => {
+    installDefaultHostMock();
+    const sentToWorker: ToWorker[] = [];
+
+    class CropSpyWorker {
+      private readonly listeners = new Set<(event: MessageEvent<FromWorker>) => void>();
+      addEventListener(type: string, cb: EventListenerOrEventListenerObject): void {
+        if (type === 'message' && typeof cb === 'function') {
+          this.listeners.add(cb as (event: MessageEvent<FromWorker>) => void);
+        }
+      }
+      removeEventListener(type: string, cb: EventListenerOrEventListenerObject): void {
+        if (type === 'message' && typeof cb === 'function') {
+          this.listeners.delete(cb as (event: MessageEvent<FromWorker>) => void);
+        }
+      }
+      terminate(): void {
+        this.listeners.clear();
+      }
+      postMessage(raw: ToWorker): void {
+        sentToWorker.push(raw);
+        queueMicrotask(() => {
+          if (raw.type === 'init') {
+            for (const fn of [...this.listeners]) {
+              fn({
+                data: { type: 'ready', gpu: 'mock', pageCount: 10, clockRttMs: 0.1 },
+              } as MessageEvent<FromWorker>);
+            }
+          } else if (raw.type === 'flush') {
+            for (const fn of [...this.listeners]) {
+              fn({ data: { type: 'flushed' } } as MessageEvent<FromWorker>);
+            }
+          }
+        });
+      }
+    }
+
+    (globalThis as Record<string, unknown>).Worker = CropSpyWorker;
+
+    const { FixedReader } = await import('./fixed-reader');
+    const reader = await FixedReader.open({
+      options: { ...makeOptions(), delivery: 'a' },
+      canvas: makeCanvas(),
+      document: 'auto-crop.pdf',
+      autoCrop: true,
+      shortcuts: false,
+      bench: null,
+    });
+    await reader.ready();
+
+    const initMsg = sentToWorker.find((m) => m.type === 'init');
+    expect(initMsg?.type === 'init' && initMsg.autoCrop).toBe(true);
+    expect(eventListeners.get(SESSION_CROPS_EVENT)?.size).toBe(1);
+
+    // Emit stale session id (999) -> ignored; emit active session id (1) -> forwarded to worker
+    const emitCrops = (payload: SessionCropsPayload): void => {
+      for (const fn of [...(eventListeners.get(SESSION_CROPS_EVENT) ?? [])]) {
+        fn({ payload });
+      }
+    };
+    emitCrops({
+      session: 999,
+      crops: [{ page: 0, left: 0.1, top: 0.1, right: 0.9, bottom: 0.9 }],
+    });
+    emitCrops({
+      session: reader.session!.id,
+      crops: [{ page: 2, left: 0.12, top: 0.08, right: 0.88, bottom: 0.92 }],
+    });
+
+    reader.setAutoCrop(false);
+
+    expect(sentToWorker.filter((m) => m.type === 'session-crops')).toEqual([
+      {
+        type: 'session-crops',
+        crops: [{ page: 2, left: 0.12, top: 0.08, right: 0.88, bottom: 0.92 }],
+      },
+    ]);
+    expect(sentToWorker.filter((m) => m.type === 'set-auto-crop')).toEqual([
+      { type: 'set-auto-crop', autoCrop: false },
+    ]);
+
+    await reader.close();
+    expect(eventListeners.get(SESSION_CROPS_EVENT)?.size ?? 0).toBe(0);
+    expect(unlistenCalls).toBe(1);
   });
 });
 
