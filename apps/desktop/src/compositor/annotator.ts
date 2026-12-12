@@ -930,6 +930,8 @@ export class Annotator {
     page: number,
     width: number,
     height: number,
+    offsetX = 0,
+    offsetY = 0,
   ): void {
     if (!(width > 0) || !(height > 0)) {
       return;
@@ -942,8 +944,8 @@ export class Annotator {
     this.emitPageMarks(
       sink,
       page,
-      0,
-      0,
+      offsetX,
+      offsetY,
       width,
       height,
       this.cropOf(page),

@@ -874,7 +874,7 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
 
     // 2. Toggle `autoCrop = true`: invalidates FBO slots cleanly and captures cropped dimensions matching flat placement (0 px jump)
     const changedOnEnable = reader.setAutoCrop(true);
-    expect(changedOnEnable).toEqual([1, 2, 3, 4]);
+    expect(changedOnEnable).toEqual([0, 1, 2, 3, 4, 5]);
     renderer.invalidatePageFbos();
 
     const croppedFbos = renderer.captureSpreadFbos(
@@ -920,9 +920,30 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
       croppedFbos.currRight!.viewportRect.height,
     ]);
 
-    // 3. Incremental CropBox update on page 3 (`nextLeft`) with wider ink/footnotes also rebalances partner page 4 (`nextRight`) while leaving pages 1 & 2 cached!
+    // 3. Incremental CropBox update on page 3 (`nextLeft`) with oversized full-bleed ink once book envelope has >= 6 samples
+    // expands partner page 4 (`nextRight`) to matching height while leaving spread 1 (pages 1 & 2) cached and locking nextSpread FBO rects to currSpread's unified curl frame!
+    reader.updatePageCrops([
+      { page: 0, left: 0.08, top: 0.1, right: 0.88, bottom: 0.9 },
+      { page: 5, left: 0.12, top: 0.1, right: 0.92, bottom: 0.9 },
+    ]);
+    renderer.invalidatePageFbos();
+    renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 3,
+        nowMs: 140,
+      },
+      1,
+      2,
+    );
+
     const changedIncremental = reader.updatePageCrops([
-      { page: 3, left: 0.06, top: 0.07, right: 0.94, bottom: 0.93 },
+      { page: 3, left: 0.04, top: 0.03, right: 0.96, bottom: 0.97 },
     ]);
     expect(changedIncremental).toEqual([3, 4]);
     renderer.invalidatePageFbos(changedIncremental);
@@ -945,6 +966,12 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
     expect(afterCropUpdate.currRight?.rerendered).toBe(false);
     expect(afterCropUpdate.nextLeft?.rerendered).toBe(true);
     expect(afterCropUpdate.nextRight?.rerendered).toBe(true);
+    // Even though Spread 2 ([3, 4]) expanded to full-bleed height/width, during a curl from Spread 1 -> Spread 2
+    // its captured FBO slot rects are strictly locked to Spread 1's unified slot rect & height (0 px overflow)!
+    expect(afterCropUpdate.nextLeft!.viewportRect).toEqual(afterCropUpdate.currLeft!.viewportRect);
+    expect(afterCropUpdate.nextRight!.viewportRect).toEqual(
+      afterCropUpdate.currRight!.viewportRect,
+    );
 
     // 4. Verify compatibility across `'none'`, `'dark'`, and `'sepia'` filters while `autoCrop = true`
     for (const filter of ['dark', 'sepia', 'none'] as const) {
@@ -975,6 +1002,182 @@ describe('PageFboPool & TileRenderer offscreen page composition and zero-leak VR
 
     // 5. Idle VRAM timer releases 100% of page FBOs to strictly 0 bytes, and destroy() leaks 0 WebGL2 objects
     expect(renderer.releaseIdlePageFbos(200 + DEFAULT_PAGE_FBO_IDLE_MS)).toBe(4);
+    expect(renderer.pageFboPool.activeSlotCount).toBe(0);
+    expect(renderer.pageFboPool.allocatedBytes).toBe(0);
+
+    renderer.destroy();
+    expect(audit.liveTextureIds()).toEqual([]);
+    expect(audit.liveFboIds()).toEqual([]);
+  });
+
+  it('enforces strict curl height & slot-rect lock across blank facing pages, full-bleed spreads, and portrait <-> landscape transitions while preserving 0-byte idle VRAM', () => {
+    const uniform4fCalls: number[][] = [];
+    const audit = createAuditedMockGl({ canvasWidth: 1400, canvasHeight: 900 });
+    (audit.gl as unknown as { uniform4f: (_loc: unknown, x: number, y: number, z: number, w: number) => void }).uniform4f = (
+      _loc,
+      x,
+      y,
+      z,
+      w,
+    ) => {
+      uniform4fCalls.push([x, y, z, w]);
+    };
+
+    // Pages 0..4 are 600x800 portrait (page 2 is blank FULL_CROP_BOX; page 3 is full-bleed); page 5 is a 1200x800 landscape plate!
+    const rawWidths = new Float32Array([600, 600, 600, 600, 600, 1200]);
+    const rawHeights = new Float32Array([800, 800, 800, 800, 800, 800]);
+    const reader = new Reader(
+      {
+        widths: rawWidths,
+        heights: rawHeights,
+        pageLayout: 'TwoPageRight',
+        direction: 'L2R',
+        crops: [
+          { page: 0, left: 0.1, top: 0.12, right: 0.86, bottom: 0.88 },
+          { page: 1, left: 0.14, top: 0.12, right: 0.9, bottom: 0.88 },
+          { page: 2, left: 0, top: 0, right: 1, bottom: 1 }, // Blank facing page!
+          { page: 3, left: 0.02, top: 0.02, right: 0.98, bottom: 0.96 }, // Full-bleed oversized spread!
+          { page: 4, left: 0.1, top: 0.12, right: 0.86, bottom: 0.88 },
+          { page: 5, left: 0.05, top: 0.08, right: 0.95, bottom: 0.92 }, // Landscape fold-out plate!
+        ],
+      },
+      {
+        devicePixelRatio: 1,
+        comfortableScale: 1.5,
+        prefersReducedMotion: false,
+        pageTurnStyle: 'curl',
+        autoCrop: true,
+      },
+      null,
+    );
+    reader.resize(1400, 900);
+    reader.goToPage(1); // Spread 1: [1 (cropped), 2 (blank)]
+
+    const renderer = new TileRenderer(audit.canvas, 64 * 1024 * 1024, () => {}, () => {});
+    const cache = new TileCache(renderer.layers);
+    const cropOf = (p: number) => reader.cropLayout.effectiveCrop(p);
+    const planner = new FramePlanner(rawWidths, rawHeights, cache, cropOf);
+    const annotator = new Annotator(rawWidths, rawHeights, () => {}, null, cropOf);
+
+    // 1. Curl from Spread 1 ([1, 2] with blank right page) -> Spread 2 ([3, 4] with full-bleed page 3)
+    const spread1To2 = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 1,
+        nowMs: 500,
+      },
+      1,
+      2,
+    );
+    expect(spread1To2.currLeft).not.toBeNull();
+    expect(spread1To2.currRight).not.toBeNull();
+    expect(spread1To2.nextLeft).not.toBeNull();
+    expect(spread1To2.nextRight).not.toBeNull();
+
+    // Blank facing page 2 matches page 1's exact height & topY, and nextSpread ([3, 4]) is locked to the exact same slot rects & height!
+    const leftRect = spread1To2.currLeft!.viewportRect;
+    const rightRect = spread1To2.currRight!.viewportRect;
+    expect(leftRect.y).toBe(rightRect.y);
+    expect(leftRect.height).toBe(rightRect.height);
+    expect(leftRect.width).toBeCloseTo(rightRect.width, 5);
+    expect(spread1To2.nextLeft!.viewportRect).toEqual(leftRect);
+    expect(spread1To2.nextRight!.viewportRect).toEqual(rightRect);
+    expect(spread1To2.nextLeft!.slot.height).toBe(spread1To2.currLeft!.slot.height);
+    expect(spread1To2.nextRight!.slot.height).toBe(spread1To2.currRight!.slot.height);
+
+    uniform4fCalls.length = 0;
+    const dragGeom = evaluateProgrammaticCurl(
+      0.35,
+      rightRect.width / rightRect.height,
+      true,
+      'forward',
+      false,
+    );
+    renderer.renderCurlFrame(spread1To2, dragGeom);
+    // CurlShaderPipeline uploads [uActiveRect, uUnderRect, uStaticOppositeRect] with identical topY and height!
+    expect(uniform4fCalls).toHaveLength(3);
+    const [uActive, uUnder, uOpp] = uniform4fCalls;
+    expect(uUnder[1]).toBe(uActive[1]);
+    expect(uUnder[3]).toBe(uActive[3]);
+    expect(uOpp[1]).toBe(uActive[1]);
+    expect(uOpp[3]).toBe(uActive[3]);
+
+    // 2. Curl from Spread 2 ([3, 4] portrait spread) -> Screen 3 ([5] solo landscape plate) and back!
+    const portraitToLandscape = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 2,
+        nowMs: 520,
+      },
+      2,
+      3,
+    );
+    expect(portraitToLandscape.nextRight).not.toBeNull();
+    expect(portraitToLandscape.nextRight!.viewportRect).toEqual(
+      portraitToLandscape.currRight!.viewportRect,
+    );
+
+    const landscapeToPortrait = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 3,
+        nowMs: 540,
+      },
+      3,
+      2,
+    );
+    expect(landscapeToPortrait.currSoloSheet).toBe(true);
+    expect(landscapeToPortrait.currLeft).not.toBeNull();
+    expect(landscapeToPortrait.nextLeft).not.toBeNull();
+    expect(landscapeToPortrait.nextLeft!.viewportRect).toEqual(
+      landscapeToPortrait.currLeft!.viewportRect,
+    );
+    const backGeom = evaluateProgrammaticCurl(0.4, 1.5, false, 'backward', false);
+    const resolvedSoloBack = resolveCurlSheets(landscapeToPortrait, backGeom, 1400, 900);
+    expect(resolvedSoloBack.effectiveSpread).toBe(false);
+    expect(resolvedSoloBack.front?.pageIndex).toBe(5);
+    expect(resolvedSoloBack.under).not.toBeNull();
+
+    // Single-page mode cross-class curl (cropped 600x800 portrait page 4 -> 1200x800 landscape page 5) also locks `next` to `curr`'s exact rect!
+    reader.setSpreads('single');
+    renderer.invalidatePageFbos();
+    const singleCrossClass = renderer.captureSpreadFbos(
+      {
+        reader,
+        widths: reader.cropLayout.widths,
+        heights: reader.cropLayout.heights,
+        cache,
+        planner,
+        annotator,
+        frameNumber: 4,
+        nowMs: 560,
+      },
+      4,
+      5,
+    );
+    expect(singleCrossClass.doubleSpread).toBe(false);
+    expect(singleCrossClass.curr).not.toBeNull();
+    expect(singleCrossClass.next).not.toBeNull();
+    expect(singleCrossClass.next!.viewportRect).toEqual(singleCrossClass.curr!.viewportRect);
+    expect(singleCrossClass.next!.slot.height).toBe(singleCrossClass.curr!.slot.height);
+
+    // 3. Idle release returns PageFboPool to strictly 0 bytes VRAM, and destroy() leaks 0 WebGL2 objects
+    expect(renderer.releaseIdlePageFbos(560 + DEFAULT_PAGE_FBO_IDLE_MS)).toBeGreaterThan(0);
     expect(renderer.pageFboPool.activeSlotCount).toBe(0);
     expect(renderer.pageFboPool.allocatedBytes).toBe(0);
 

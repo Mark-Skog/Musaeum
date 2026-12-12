@@ -5,13 +5,17 @@ import { CHARS_MAGIC, CHARS_VERSION, GENERATED, LINE_END } from './chars';
 import {
   balanceSpreadCrops,
   clipQuadToRect,
+  computeRobustCropEnvelope,
   type CropBox,
   cropBoxesEqual,
   croppedUvToPageUv,
   FULL_CROP_BOX,
+  harmonizeParityEnvelopes,
   isFullCropBox,
+  mirrorCropBoxHorizontally,
   pageUvToCroppedUv,
   sanitizeCropBox,
+  slideWindowToContainInk,
 } from './crop';
 import { PageCropLayout } from './layout';
 import { encodeLines } from './lines-fixture';
@@ -132,8 +136,71 @@ describe('Smart Auto-Crop pure math, spread balancing, and Sutherland-Hodgman qu
     expect(balancedR.left).toBeLessThanOrEqual(rightRaw.left + 1e-6);
     expect(balancedR.right).toBeGreaterThanOrEqual(rightRaw.right - 1e-6);
 
-    // Full crop partner stays uncropped without distortion
-    expect(balanceSpreadCrops(FULL_CROP_BOX, rightRaw)).toEqual([FULL_CROP_BOX, rightRaw]);
+    // Blank / FULL_CROP_BOX partner inherits mirrored horizontal bounds and identical top/bottom
+    const [mirroredFromRight, keptRight] = balanceSpreadCrops(FULL_CROP_BOX, rightRaw);
+    expect(keptRight).toEqual(rightRaw);
+    expect(mirroredFromRight.left).toBeCloseTo(1 - rightRaw.right, 6);
+    expect(mirroredFromRight.right).toBeCloseTo(1 - rightRaw.left, 6);
+    expect(mirroredFromRight.top).toBeCloseTo(rightRaw.top, 6);
+    expect(mirroredFromRight.bottom).toBeCloseTo(rightRaw.bottom, 6);
+    expect(mirroredFromRight.right - mirroredFromRight.left).toBeCloseTo(
+      rightRaw.right - rightRaw.left,
+      6,
+    );
+
+    const [keptLeft, mirroredFromLeft] = balanceSpreadCrops(leftRaw, FULL_CROP_BOX);
+    expect(keptLeft).toEqual(leftRaw);
+    expect(mirroredFromLeft).toEqual(mirrorCropBoxHorizontally(leftRaw));
+    expect(balanceSpreadCrops(FULL_CROP_BOX, FULL_CROP_BOX)).toEqual([
+      FULL_CROP_BOX,
+      FULL_CROP_BOX,
+    ]);
+  });
+
+  it('computes outlier-resistant outer quantile parity envelopes and slides uniform windows without clipping', () => {
+    const normalVerso: CropBox = { left: 0.15, top: 0.1, right: 0.91, bottom: 0.9 };
+    const headerVerso: CropBox = { left: 0.15, top: 0.08, right: 0.91, bottom: 0.9 };
+    const smudgeOutlier: CropBox = { left: 0.005, top: 0.004, right: 0.91, bottom: 0.996 };
+
+    const samples: CropBox[] = [
+      normalVerso,
+      headerVerso,
+      normalVerso,
+      headerVerso,
+      normalVerso,
+      normalVerso,
+      headerVerso,
+      smudgeOutlier,
+    ];
+    const env = computeRobustCropEnvelope(samples);
+    // Rejects the single edge-smudge outlier while preserving the 0.08 running headers!
+    expect(env.left).toBeCloseTo(0.15, 6);
+    expect(env.top).toBeCloseTo(0.08, 6);
+    expect(env.right).toBeCloseTo(0.91, 6);
+    expect(env.bottom).toBeCloseTo(0.9, 6);
+
+    const harmonized = harmonizeParityEnvelopes(env, {
+      left: 0.09,
+      top: 0.09,
+      right: 0.85,
+      bottom: 0.91,
+    });
+    expect(harmonized.verso.bottom - harmonized.verso.top).toBeCloseTo(
+      harmonized.recto.bottom - harmonized.recto.top,
+      6,
+    );
+    expect(harmonized.verso.right - harmonized.verso.left).toBeCloseTo(
+      harmonized.recto.right - harmonized.recto.left,
+      6,
+    );
+
+    // Interior short chapter-end page does not shift baseline; shifted scan slides keeping exact span
+    expect(slideWindowToContainInk(0.1, 0.9, 0.1, 0.32, 0.8)).toEqual([0.1, 0.9]);
+    const [slidL, slidR] = slideWindowToContainInk(0.12, 0.88, 0.07, 0.81, 0.76);
+    expect(slidL).toBeCloseTo(0.07, 6);
+    expect(slidR - slidL).toBeCloseTo(0.76, 6);
+    // Oversized full-bleed ink expands beyond targetSpan without clipping
+    expect(slideWindowToContainInk(0.12, 0.88, 0.03, 0.95, 0.76)).toEqual([0.03, 0.95]);
   });
 
   it('clips convex quads cleanly against the cropped rectangle via clipQuadToRect', () => {
@@ -465,7 +532,8 @@ describe('Canonical [0, 1] UV coordinate invariance across autoCrop = true <-> f
         bottom: 0.88,
       })),
     );
-    expect(changed.length).toBe(9);
+    // All 12 pages in the uniform 600x800 size class (including not-yet-cropped pages 9..11) inherit the uniform envelope!
+    expect(changed.length).toBe(12);
     // Reader never jumps back to page 0 and keeps canonical `(page: 7, v: 0.48)` within < 1e-5!
     const afterLazySnap = reader.snapshot();
     expect(afterLazySnap.page).toBe(7);

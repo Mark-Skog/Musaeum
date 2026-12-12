@@ -508,6 +508,8 @@ export class FramePlanner {
     heightPx: number,
     sink: QuadSink,
     sourceScale?: number,
+    offsetX = 0,
+    offsetY = 0,
   ): { exact: number; fallback: number; uncovered: number } {
     if (page < 0 || page >= this.widths.length || widthPx <= 0 || heightPx <= 0) {
       return { exact: 0, fallback: 0, uncovered: 0 };
@@ -534,7 +536,7 @@ export class FramePlanner {
     const lastRow = Math.min(rows - 1, Math.ceil(cropBottomPt / span) - 1);
     const scales = this.cache.scalesOf(page);
 
-    sink.plate(0, 0, widthPx, heightPx);
+    sink.plate(offsetX, offsetY, widthPx, heightPx);
 
     let exact = 0;
     let fallback = 0;
@@ -560,8 +562,8 @@ export class FramePlanner {
         if (layer >= 0) {
           this.cache.touch(layer, frame);
           sink.tile(
-            (left - cropLeftPt) * scaleX,
-            (top - cropTopPt) * scaleY,
+            offsetX + (left - cropLeftPt) * scaleX,
+            offsetY + (top - cropTopPt) * scaleY,
             (right - left) * scaleX,
             (bottom - top) * scaleY,
             (left - rawTileLeft) / span,
@@ -587,6 +589,8 @@ export class FramePlanner {
             cropTopPt,
             scaleX,
             scaleY,
+            offsetX,
+            offsetY,
             sink,
           )
         ) {
@@ -613,6 +617,8 @@ export class FramePlanner {
     cropTopPt: number,
     scaleX: number,
     scaleY: number,
+    offsetX: number,
+    offsetY: number,
     sink: QuadSink,
   ): boolean {
     let split = scales.length;
@@ -636,6 +642,8 @@ export class FramePlanner {
           cropTopPt,
           scaleX,
           scaleY,
+          offsetX,
+          offsetY,
           sink,
         )
       ) {
@@ -658,6 +666,8 @@ export class FramePlanner {
           cropTopPt,
           scaleX,
           scaleY,
+          offsetX,
+          offsetY,
           sink,
         )
       ) {
@@ -679,6 +689,8 @@ export class FramePlanner {
     cropTopPt: number,
     scaleX: number,
     scaleY: number,
+    offsetX: number,
+    offsetY: number,
     sink: QuadSink,
   ): boolean {
     const span = TILE_SIZE / scaleFactor(source);
@@ -704,8 +716,8 @@ export class FramePlanner {
         const cutRight = Math.min(right, (x + 1) * span);
         const cutBottom = Math.min(bottom, (y + 1) * span);
         sink.tile(
-          (cutLeft - cropLeftPt) * scaleX,
-          (cutTop - cropTopPt) * scaleY,
+          offsetX + (cutLeft - cropLeftPt) * scaleX,
+          offsetY + (cutTop - cropTopPt) * scaleY,
           (cutRight - cutLeft) * scaleX,
           (cutBottom - cutTop) * scaleY,
           (cutLeft - x * span) / span,

@@ -118,15 +118,209 @@ export function pageUvToCroppedUv(
 }
 
 /**
+ * Mirrors a `CropBox` horizontally across the spine (`left' = 1 - right`, `right' = 1 - left`)
+ * while preserving `top`, `bottom`, and exact width/height spans.
+ */
+export function mirrorCropBoxHorizontally(box: CropBox): CropBox {
+  if (isFullCropBox(box)) {
+    return FULL_CROP_BOX;
+  }
+  const left = Math.min(1, Math.max(0, 1 - box.right));
+  const right = Math.min(1, Math.max(0, 1 - box.left));
+  const top = Math.min(1, Math.max(0, box.top));
+  const bottom = Math.min(1, Math.max(0, box.bottom));
+  if (right - left < MIN_VALID_SPAN || bottom - top < MIN_VALID_SPAN) {
+    return FULL_CROP_BOX;
+  }
+  return { left, top, right, bottom };
+}
+
+/**
+ * Expands `[minVal, maxVal]` symmetrically around its midpoint to `targetSpan`, clamped cleanly
+ * within `[0, 1]` without ever shrinking below `[minVal, maxVal]`.
+ */
+export function expandIntervalWithinUnit(
+  minVal: number,
+  maxVal: number,
+  targetSpan: number,
+): [number, number] {
+  const lo = Math.min(1, Math.max(0, minVal));
+  const hi = Math.min(1, Math.max(lo, maxVal));
+  if (targetSpan <= hi - lo + 1e-12) {
+    return [lo, hi];
+  }
+  const span = Math.min(1, targetSpan);
+  const mid = 0.5 * (lo + hi);
+  let start = mid - 0.5 * span;
+  let end = start + span;
+  if (start < 0) {
+    start = 0;
+    end = span;
+  }
+  if (end > 1) {
+    end = 1;
+    start = Math.max(0, 1 - span);
+  }
+  return [start, end];
+}
+
+/**
+ * Slides a uniform envelope window `[envMin, envMax]` (adjusted to `targetSpan`) within `[0, 1]`
+ * to frame `[rawMin, rawMax]` while holding exact span `targetSpan` constant:
+ * - If `[rawMin, rawMax]` already lies inside the envelope window (including short chapter-end or
+ *   chapter-opening pages), keeps the envelope window fixed with zero baseline shift.
+ * - If `[rawMin, rawMax]` is slightly shifted outside the window (off-center scan) while its span
+ *   fits within `targetSpan`, slides the window minimally to contain it without changing span.
+ * - Only if `rawMax - rawMin` strictly exceeds `targetSpan` (genuine full-bleed / oversized content),
+ *   expands the returned interval to `[rawMin, rawMax]` so zero ink is clipped.
+ */
+export function slideWindowToContainInk(
+  envMin: number,
+  envMax: number,
+  rawMin: number,
+  rawMax: number,
+  targetSpan: number,
+): [number, number] {
+  const lo = Math.min(1, Math.max(0, rawMin));
+  const hi = Math.min(1, Math.max(lo, rawMax));
+  const span = Math.min(1, Math.max(0, targetSpan));
+  const rawSpan = hi - lo;
+  if (rawSpan > span + 1e-6) {
+    return [lo, hi];
+  }
+  const [winMin, winMax] =
+    Math.abs(envMax - envMin - span) <= 1e-7
+      ? [Math.min(1 - span, Math.max(0, envMin)), Math.min(1 - span, Math.max(0, envMin)) + span]
+      : expandIntervalWithinUnit(envMin, envMax, span);
+
+  if (lo >= winMin - 1e-7 && hi <= winMax + 1e-7) {
+    return [winMin, winMax];
+  }
+  if (lo < winMin) {
+    const start = Math.max(0, Math.min(1 - span, lo));
+    return [start, start + span];
+  }
+  const end = Math.min(1, Math.max(span, hi));
+  return [end - span, end];
+}
+
+/**
+ * Computes a robust outer `CropBox` envelope across known non-full `samples`.
+ * Uses outer `~5th` / `~95th` order-statistic quantiles once sufficient samples exist (`>= 6` by
+ * default, or `>= 3` in a parity slot when `allowQuantileTrim === true` for a class with `>= 6`
+ * total samples) so headers, footers, and page numbers are preserved while 1–2 rare edge-smudge
+ * outlier pages cannot blow up the book's crop; uses exact `min`/`max` for smaller sample counts.
+ */
+export function computeRobustCropEnvelope(
+  samples: readonly CropBox[],
+  allowQuantileTrim?: boolean,
+): CropBox {
+  const valid: CropBox[] = [];
+  for (const box of samples) {
+    const s = sanitizeCropBox(box);
+    if (!isFullCropBox(s)) {
+      valid.push(s);
+    }
+  }
+  const n = valid.length;
+  if (n === 0) {
+    return FULL_CROP_BOX;
+  }
+
+  const useQuantile = allowQuantileTrim !== undefined ? allowQuantileTrim && n >= 3 : n >= 6;
+  const trimIdx = useQuantile
+    ? Math.min(Math.floor((n - 1) / 2), Math.max(1, Math.round(n * 0.05)))
+    : 0;
+
+  const lefts = valid.map((b) => b.left).sort((a, b) => a - b);
+  const tops = valid.map((b) => b.top).sort((a, b) => a - b);
+  const rights = valid.map((b) => b.right).sort((a, b) => a - b);
+  const bottoms = valid.map((b) => b.bottom).sort((a, b) => a - b);
+
+  let left = lefts[trimIdx];
+  let top = tops[trimIdx];
+  let right = rights[n - 1 - trimIdx];
+  let bottom = bottoms[n - 1 - trimIdx];
+
+  if (right - left < MIN_VALID_SPAN) {
+    left = lefts[0];
+    right = rights[n - 1];
+  }
+  if (bottom - top < MIN_VALID_SPAN) {
+    top = tops[0];
+    bottom = bottoms[n - 1];
+  }
+
+  return sanitizeCropBox({ left, top, right, bottom });
+}
+
+/**
+ * Harmonizes left/verso and right/recto parity envelopes within a size class so both parities share
+ * identical vertical bounds (`top`, `bottom`), identical horizontal span `(right - left)`, and
+ * mirror across the spine whenever only one parity has non-full samples.
+ */
+export function harmonizeParityEnvelopes(
+  versoRaw: CropBox | null,
+  rectoRaw: CropBox | null,
+): { verso: CropBox; recto: CropBox } {
+  const vValid = versoRaw !== null && !isFullCropBox(versoRaw) ? sanitizeCropBox(versoRaw) : null;
+  const rValid = rectoRaw !== null && !isFullCropBox(rectoRaw) ? sanitizeCropBox(rectoRaw) : null;
+  const vOk = vValid !== null && !isFullCropBox(vValid) ? vValid : null;
+  const rOk = rValid !== null && !isFullCropBox(rValid) ? rValid : null;
+
+  if (vOk === null && rOk === null) {
+    return { verso: FULL_CROP_BOX, recto: FULL_CROP_BOX };
+  }
+  if (vOk === null && rOk !== null) {
+    return { verso: sanitizeCropBox(mirrorCropBoxHorizontally(rOk)), recto: rOk };
+  }
+  if (rOk === null && vOk !== null) {
+    return { verso: vOk, recto: sanitizeCropBox(mirrorCropBoxHorizontally(vOk)) };
+  }
+
+  const v = vOk!;
+  const r = rOk!;
+  const sharedTop = Math.min(v.top, r.top);
+  const sharedBottom = Math.max(v.bottom, r.bottom);
+  const sharedH = sharedBottom - sharedTop;
+  const sharedW = Math.min(1, Math.max(v.right - v.left, r.right - r.left));
+
+  if (sharedW > NEARLY_FULL_THRESHOLD && sharedH > NEARLY_FULL_THRESHOLD) {
+    return { verso: FULL_CROP_BOX, recto: FULL_CROP_BOX };
+  }
+
+  const [vLeft, vRight] = expandIntervalWithinUnit(v.left, v.right, sharedW);
+  const [rLeft, rRight] = expandIntervalWithinUnit(r.left, r.right, sharedW);
+
+  return {
+    verso: { left: vLeft, top: sharedTop, right: vRight, bottom: sharedBottom },
+    recto: { left: rLeft, top: sharedTop, right: rRight, bottom: sharedBottom },
+  };
+}
+
+/**
  * Harmonizes facing `(left, right)` page crops in double-spread mode so both pages share vertical
  * bounds (`top`/`bottom`), symmetric inner-spine framing (`1 - left.right === right.left`), and
- * balanced outer margins without ever clipping ink on either page.
+ * balanced outer margins without ever clipping ink on either page. If one facing page is
+ * `FULL_CROP_BOX` (e.g. blank or uncropped) and its partner is cropped, the `FULL_CROP_BOX` side
+ * inherits mirrored horizontal bounds (`left2 = 1 - right1, right2 = 1 - left1`) and identical
+ * `top`/`bottom`.
  */
 export function balanceSpreadCrops(left: CropBox, right: CropBox): [CropBox, CropBox] {
   const l = sanitizeCropBox(left);
   const r = sanitizeCropBox(right);
-  if (isFullCropBox(l) || isFullCropBox(r)) {
-    return [l, r];
+  const lFull = isFullCropBox(l);
+  const rFull = isFullCropBox(r);
+  if (lFull && rFull) {
+    return [FULL_CROP_BOX, FULL_CROP_BOX];
+  }
+  if (lFull) {
+    const mirroredLeft = sanitizeCropBox(mirrorCropBoxHorizontally(r));
+    return isFullCropBox(mirroredLeft) ? [FULL_CROP_BOX, FULL_CROP_BOX] : [mirroredLeft, r];
+  }
+  if (rFull) {
+    const mirroredRight = sanitizeCropBox(mirrorCropBoxHorizontally(l));
+    return isFullCropBox(mirroredRight) ? [FULL_CROP_BOX, FULL_CROP_BOX] : [l, mirroredRight];
   }
 
   const sharedTop = Math.min(l.top, r.top);

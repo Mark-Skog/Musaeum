@@ -14,6 +14,7 @@
 
 import { BLANK } from './spreads';
 import type { Annotator } from './annotator';
+import { isCurlMirroredX } from './curl-math';
 import type { FramePlanner } from './frame-planner';
 import type { Reader } from './reader';
 import type { TileRenderer } from './renderer';
@@ -614,6 +615,8 @@ export interface CapturedPageFbo {
 
 export interface CapturedSpreadFbos {
   readonly doubleSpread: boolean;
+  /** True when `currSpreadIndex` is a 1-slot solo sheet (e.g. landscape plate) inside a double-spread book. */
+  readonly currSoloSheet?: boolean;
   readonly currSpreadIndex: number;
   readonly nextSpreadIndex: number | null;
   readonly curr: CapturedPageFbo | null;
@@ -636,6 +639,13 @@ export interface SpreadFboCaptureDeps {
   readonly nowMs?: number;
 }
 
+interface DeviceSlotRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 const OVERLAY_SLOT_IDS: readonly ['overlay0', 'overlay1'] = ['overlay0', 'overlay1'];
 
 const capturePlacedScratch = new PlacedPages(8);
@@ -644,6 +654,12 @@ const capturePlacedScratch = new PlacedPages(8);
  * Captures (or incrementally refreshes) offscreen page FBOs for `currSpreadIndex` and optional
  * `nextSpreadIndex`. Automatically re-renders any slot whose resident `TileCache` revision or
  * `Annotator` overlay revision changed (e.g. when a higher-resolution tile arrives mid-drag).
+ *
+ * Enforces a hard spread-frame lock across all participating FBO sheets (`curr`, `next`,
+ * `currLeft`, `currRight`, `nextLeft`, `nextRight`) so every sheet is captured and rendered against
+ * the active spread's unified slot rect and height, fitting/letterboxing any mismatched page size
+ * class centered with `paperColor` so neither the curling sheet nor the revealed next sheet can
+ * ever protrude above or below the stationary page.
  *
  * When `options?.overlay === true` (Pass 2 upper leaf during 2-leaf riffle), reuses any page
  * already resident in slots `0..5` by `pageIndex` and allocates uncached upper-leaf pages into
@@ -692,29 +708,50 @@ export function captureSpreadFbos(
   const effHeights = reader.cropLayout?.heights ?? heights;
   let overlayCursor = 0;
 
-  const captureSlotForPage = (
-    preferredSlotId: PageFboSlotId,
+  const findPlacedPage = (
     pageIndex: number,
     placed: PlacedPages,
+  ): { rect: DeviceSlotRect; scale: number } | null => {
+    if (pageIndex === BLANK || pageIndex < 0 || pageIndex >= effWidths.length) {
+      return null;
+    }
+    for (let i = 0; i < placed.count; i++) {
+      if (placed.pages[i] === pageIndex) {
+        const scale = placed.scales[i];
+        return {
+          rect: {
+            x: Math.round(placed.x[i]),
+            y: Math.round(placed.y[i]),
+            width: Math.max(1, effWidths[pageIndex] * scale),
+            height: Math.max(1, effHeights[pageIndex] * scale),
+          },
+          scale,
+        };
+      }
+    }
+    return null;
+  };
+
+  const capturePageIntoSlot = (
+    preferredSlotId: PageFboSlotId,
+    pageIndex: number,
+    slotRect: DeviceSlotRect,
+    nativeScale?: number,
   ): CapturedPageFbo | null => {
     if (pageIndex === BLANK || pageIndex < 0 || pageIndex >= effWidths.length) {
       return null;
     }
-    let foundAt = -1;
-    for (let i = 0; i < placed.count; i++) {
-      if (placed.pages[i] === pageIndex) {
-        foundAt = i;
-        break;
-      }
-    }
-    if (foundAt < 0) {
-      return null;
-    }
-    const scale = placed.scales[foundAt];
-    const vpX = Math.round(placed.x[foundAt]);
-    const vpY = Math.round(placed.y[foundAt]);
-    const vpW = effWidths[pageIndex] * scale;
-    const vpH = effHeights[pageIndex] * scale;
+    const vpX = slotRect.x;
+    const vpY = slotRect.y;
+    const vpW = Math.max(1, slotRect.width);
+    const vpH = Math.max(1, slotRect.height);
+    const pageW = Math.max(1e-3, effWidths[pageIndex]);
+    const pageH = Math.max(1e-3, effHeights[pageIndex]);
+    const slotAspect = vpW / vpH;
+    const pageAspect = pageW / pageH;
+    const sameAspect =
+      Math.abs(pageAspect - slotAspect) <= 1e-3 * Math.max(pageAspect, slotAspect, 1e-3);
+
     const pageRectCss: PageRectCss = {
       x: vpX / dpr,
       y: vpY / dpr,
@@ -722,7 +759,8 @@ export function captureSpreadFbos(
       height: vpH / dpr,
     };
     const cropRev = reader.cropLayout?.pageCropRevision(pageIndex) ?? 0;
-    const revisionKey = `${pageIndex}:t${cache.pageRevision(pageIndex)}:a${annotator.pageOverlayRevision(pageIndex)}:c${renderer.colorFilterKey}:k${cropRev}`;
+    const fitSuffix = sameAspect ? '' : `:fit${Math.round(slotAspect * 10000)}`;
+    const revisionKey = `${pageIndex}:t${cache.pageRevision(pageIndex)}:a${annotator.pageOverlayRevision(pageIndex)}:c${renderer.colorFilterKey}:k${cropRev}${fitSuffix}`;
 
     if (overlayMode) {
       const resident = renderer.pageFboPool.findResidentSlot(
@@ -757,15 +795,34 @@ export function captureSpreadFbos(
       dpr,
       (sink, fboW, fboH) => {
         drew = true;
-        const unclamped = Math.abs(fboW - vpW) <= 1.5 && Math.abs(fboH - vpH) <= 1.5;
-        const tileScale = unclamped
-          ? scale
-          : Math.min(
-              fboW / Math.max(1, effWidths[pageIndex]),
-              fboH / Math.max(1, effHeights[pageIndex]),
-            );
-        const stats = planner.renderPageLocal(frameNumber, pageIndex, fboW, fboH, sink, tileScale);
-        annotator.drawPageLocal(sink, pageIndex, fboW, fboH);
+        if (sameAspect) {
+          const baseScale =
+            nativeScale !== undefined && nativeScale > 0 ? nativeScale : vpW / pageW;
+          const unclamped = Math.abs(fboW - vpW) <= 1.5 && Math.abs(fboH - vpH) <= 1.5;
+          const tileScale = unclamped ? baseScale : Math.min(fboW / pageW, fboH / pageH);
+          const stats = planner.renderPageLocal(frameNumber, pageIndex, fboW, fboH, sink, tileScale);
+          annotator.drawPageLocal(sink, pageIndex, fboW, fboH);
+          return stats.exact > 0 || stats.fallback > 0;
+        }
+
+        // Cross-size-class fit/letterbox inside the unified slot FBO centered over `paperColor`.
+        const fitScale = Math.min(fboW / pageW, fboH / pageH);
+        const drawW = Math.max(1, Math.min(fboW, Math.round(pageW * fitScale)));
+        const drawH = Math.max(1, Math.min(fboH, Math.round(pageH * fitScale)));
+        const drawX = Math.floor((fboW - drawW) * 0.5);
+        const drawY = Math.floor((fboH - drawH) * 0.5);
+        sink.plate(0, 0, fboW, fboH);
+        const stats = planner.renderPageLocal(
+          frameNumber,
+          pageIndex,
+          drawW,
+          drawH,
+          sink,
+          fitScale,
+          drawX,
+          drawY,
+        );
+        annotator.drawPageLocal(sink, pageIndex, drawW, drawH, drawX, drawY);
         return stats.exact > 0 || stats.fallback > 0;
       },
       { revisionKey, nowMs, skipIfCurrent: true, preservePages },
@@ -778,18 +835,140 @@ export function captureSpreadFbos(
     };
   };
 
+  const captureCompositeSpreadIntoSlot = (
+    preferredSlotId: PageFboSlotId,
+    leftPage: number,
+    rightPage: number,
+    slotRect: DeviceSlotRect,
+  ): CapturedPageFbo | null => {
+    const vpX = slotRect.x;
+    const vpY = slotRect.y;
+    const vpW = Math.max(1, slotRect.width);
+    const vpH = Math.max(1, slotRect.height);
+    const wL = Math.max(1e-3, effWidths[leftPage]);
+    const hL = Math.max(1e-3, effHeights[leftPage]);
+    const wR = Math.max(1e-3, effWidths[rightPage]);
+    const hR = Math.max(1e-3, effHeights[rightPage]);
+    const totalW = wL + wR;
+    const totalH = Math.max(hL, hR);
+    const pageRectCss: PageRectCss = {
+      x: vpX / dpr,
+      y: vpY / dpr,
+      width: vpW / dpr,
+      height: vpH / dpr,
+    };
+    const cropRevL = reader.cropLayout?.pageCropRevision(leftPage) ?? 0;
+    const cropRevR = reader.cropLayout?.pageCropRevision(rightPage) ?? 0;
+    const revisionKey = `pair:${leftPage}_${rightPage}:t${cache.pageRevision(leftPage)}_${cache.pageRevision(rightPage)}:a${annotator.pageOverlayRevision(leftPage)}_${annotator.pageOverlayRevision(rightPage)}:c${renderer.colorFilterKey}:k${cropRevL}_${cropRevR}:fit${Math.round((vpW / vpH) * 10000)}`;
+
+    if (overlayMode) {
+      const resident = renderer.pageFboPool.findResidentSlot(
+        leftPage,
+        pageRectCss,
+        dpr,
+        revisionKey,
+        nowMs,
+      );
+      if (resident !== null) {
+        return {
+          slot: resident,
+          pageIndex: leftPage,
+          viewportRect: { x: vpX, y: vpY, width: vpW, height: vpH },
+          rerendered: false,
+        };
+      }
+      if (overlayCursor >= OVERLAY_SLOT_IDS.length) {
+        return null;
+      }
+    }
+
+    const targetSlotId: PageFboSlotId = overlayMode
+      ? OVERLAY_SLOT_IDS[overlayCursor++]
+      : preferredSlotId;
+
+    let drew = false;
+    const slot = renderer.renderPageToFbo(
+      targetSlotId,
+      leftPage,
+      pageRectCss,
+      dpr,
+      (sink, fboW, fboH) => {
+        drew = true;
+        const fitScale = Math.min(fboW / totalW, fboH / totalH);
+        const drawLW = Math.max(1, Math.round(wL * fitScale));
+        const drawRW = Math.max(1, Math.round(wR * fitScale));
+        const totalDrawW = Math.min(fboW, drawLW + drawRW);
+        const clampedLW = Math.min(totalDrawW, drawLW);
+        const clampedRW = Math.max(1, totalDrawW - clampedLW);
+        const drawLH = Math.max(1, Math.min(fboH, Math.round(hL * fitScale)));
+        const drawRH = Math.max(1, Math.min(fboH, Math.round(hR * fitScale)));
+        const maxDrawH = Math.max(drawLH, drawRH);
+        const startX = Math.floor((fboW - totalDrawW) * 0.5);
+        const startY = Math.floor((fboH - maxDrawH) * 0.5);
+        const yL = startY + Math.floor((maxDrawH - drawLH) * 0.5);
+        const yR = startY + Math.floor((maxDrawH - drawRH) * 0.5);
+
+        sink.plate(0, 0, fboW, fboH);
+        const sL = planner.renderPageLocal(
+          frameNumber,
+          leftPage,
+          clampedLW,
+          drawLH,
+          sink,
+          fitScale,
+          startX,
+          yL,
+        );
+        annotator.drawPageLocal(sink, leftPage, clampedLW, drawLH, startX, yL);
+        const sR = planner.renderPageLocal(
+          frameNumber,
+          rightPage,
+          clampedRW,
+          drawRH,
+          sink,
+          fitScale,
+          startX + clampedLW,
+          yR,
+        );
+        annotator.drawPageLocal(sink, rightPage, clampedRW, drawRH, startX + clampedLW, yR);
+        return sL.exact + sL.fallback + sR.exact + sR.fallback > 0;
+      },
+      { revisionKey, nowMs, skipIfCurrent: true, preservePages },
+    );
+    return {
+      slot,
+      pageIndex: leftPage,
+      viewportRect: { x: vpX, y: vpY, width: vpW, height: vpH },
+      rerendered: drew,
+    };
+  };
+
   if (!doubleSpread) {
     capturePlacedScratch.clear();
     reader.placeScreenAt(currSpreadIndex, capturePlacedScratch);
-    const curr = captureSlotForPage('curr', currRow.slots[0] ?? BLANK, capturePlacedScratch);
+    const currPage = currRow.slots[0] ?? BLANK;
+    const currPlaced = findPlacedPage(currPage, capturePlacedScratch);
+    const unifiedRect = currPlaced?.rect ?? null;
+    const curr =
+      unifiedRect !== null
+        ? capturePageIntoSlot('curr', currPage, unifiedRect, currPlaced?.scale)
+        : null;
 
-    // Overlay pass in single-page mode never samples uUnderTex; only capture `next` if already
-    // resident or an overlay slot remains free.
+    // Overlay pass in single-page mode never samples uUnderTex; lock `next` strictly to `curr`'s
+    // unified slot rect & height (letterboxing centered over `paperColor` if aspect differs).
     let next: CapturedPageFbo | null = null;
     if (!overlayMode && validNext !== null && nextRow !== null) {
-      capturePlacedScratch.clear();
-      reader.placeScreenAt(validNext, capturePlacedScratch);
-      next = captureSlotForPage('next', nextRow.slots[0] ?? BLANK, capturePlacedScratch);
+      const nextPage = nextRow.slots[0] ?? BLANK;
+      if (unifiedRect !== null) {
+        next = capturePageIntoSlot('next', nextPage, unifiedRect);
+      } else {
+        capturePlacedScratch.clear();
+        reader.placeScreenAt(validNext, capturePlacedScratch);
+        const fallbackPlaced = findPlacedPage(nextPage, capturePlacedScratch);
+        if (fallbackPlaced !== null) {
+          next = capturePageIntoSlot('next', nextPage, fallbackPlaced.rect, fallbackPlaced.scale);
+        }
+      }
     }
 
     return {
@@ -807,25 +986,133 @@ export function captureSpreadFbos(
 
   capturePlacedScratch.clear();
   reader.placeScreenAt(currSpreadIndex, capturePlacedScratch);
-  const currLeft = captureSlotForPage('currLeft', currRow.slots[0] ?? BLANK, capturePlacedScratch);
+
+  // Solo 1-slot row (e.g. landscape plate) inside a double-spread book transitioning to/from a spread.
+  if (currRow.slots.length === 1) {
+    const soloCurrPage = currRow.slots[0] ?? BLANK;
+    const soloPlaced = findPlacedPage(soloCurrPage, capturePlacedScratch);
+    const soloRect = soloPlaced?.rect ?? null;
+    const currLeft =
+      soloRect !== null
+        ? capturePageIntoSlot('currLeft', soloCurrPage, soloRect, soloPlaced?.scale)
+        : null;
+
+    let nextLeft: CapturedPageFbo | null = null;
+    let nextRight: CapturedPageFbo | null = null;
+    if (validNext !== null && nextRow !== null && soloRect !== null) {
+      const mirrorX = isCurlMirroredX(
+        validNext > currSpreadIndex ? 'forward' : 'backward',
+        reader.readingDirection === 'rtl',
+      );
+      const underSlot: PageFboSlotId = mirrorX ? 'nextLeft' : 'nextRight';
+      const n0 = nextRow.slots[0] ?? BLANK;
+      const n1 = nextRow.slots.length > 1 ? (nextRow.slots[1] ?? BLANK) : BLANK;
+      let capturedUnder: CapturedPageFbo | null = null;
+      if (n0 !== BLANK && n1 !== BLANK) {
+        capturedUnder = captureCompositeSpreadIntoSlot(underSlot, n0, n1, soloRect);
+      } else {
+        const singleNextPage = n0 !== BLANK ? n0 : n1;
+        capturedUnder = capturePageIntoSlot(underSlot, singleNextPage, soloRect);
+      }
+      if (underSlot === 'nextLeft') {
+        nextLeft = capturedUnder;
+      } else {
+        nextRight = capturedUnder;
+      }
+    }
+
+    return {
+      doubleSpread: true,
+      currSoloSheet: true,
+      currSpreadIndex,
+      nextSpreadIndex: validNext,
+      curr: null,
+      next: null,
+      currLeft,
+      currRight: null,
+      nextLeft,
+      nextRight,
+    };
+  }
+
+  // Standard 2-slot spread (`[L, R]`, solo cover `[BLANK, 0]`, or trailing verso `[N, BLANK]`).
+  // Derive a single unified spread frame `(topY, slotH, leftSlotRect, rightSlotRect)` from
+  // `currSpreadIndex` so all 4 participating FBO sheets share the exact same top edge and height.
+  const currLPage = currRow.slots[0] ?? BLANK;
+  const currRPage = currRow.slots[1] ?? BLANK;
+  const pL = currLPage !== BLANK ? findPlacedPage(currLPage, capturePlacedScratch) : null;
+  const pR = currRPage !== BLANK ? findPlacedPage(currRPage, capturePlacedScratch) : null;
+
+  const topY =
+    pL !== null && pR !== null
+      ? Math.min(pL.rect.y, pR.rect.y)
+      : (pL?.rect.y ?? pR?.rect.y ?? 0);
+  const slotH =
+    pL !== null && pR !== null
+      ? Math.max(pL.rect.height, pR.rect.height)
+      : (pL?.rect.height ?? pR?.rect.height ?? 1);
+
+  const spineX =
+    pR !== null
+      ? pR.rect.x
+      : pL !== null
+        ? Math.round(pL.rect.x + pL.rect.width)
+        : 0;
+  const leftSlotRect: DeviceSlotRect =
+    pL !== null
+      ? { x: spineX - pL.rect.width, y: topY, width: pL.rect.width, height: slotH }
+      : pR !== null
+        ? { x: spineX - pR.rect.width, y: topY, width: pR.rect.width, height: slotH }
+        : { x: 0, y: 0, width: 1, height: 1 };
+  const rightSlotRect: DeviceSlotRect =
+    pR !== null
+      ? { x: spineX, y: topY, width: pR.rect.width, height: slotH }
+      : pL !== null
+        ? { x: spineX, y: topY, width: pL.rect.width, height: slotH }
+        : { x: 0, y: 0, width: 1, height: 1 };
+
+  const currLeft =
+    pL !== null ? capturePageIntoSlot('currLeft', currLPage, leftSlotRect, pL.scale) : null;
   const currRight =
-    currRow.slots.length > 1
-      ? captureSlotForPage('currRight', currRow.slots[1] ?? BLANK, capturePlacedScratch)
-      : null;
+    pR !== null ? capturePageIntoSlot('currRight', currRPage, rightSlotRect, pR.scale) : null;
 
   let nextLeft: CapturedPageFbo | null = null;
   let nextRight: CapturedPageFbo | null = null;
   if (validNext !== null && nextRow !== null) {
-    capturePlacedScratch.clear();
-    reader.placeScreenAt(validNext, capturePlacedScratch);
-    nextLeft = captureSlotForPage('nextLeft', nextRow.slots[0] ?? BLANK, capturePlacedScratch);
+    const mirrorX = isCurlMirroredX(
+      validNext > currSpreadIndex ? 'forward' : 'backward',
+      reader.readingDirection === 'rtl',
+    );
+    const hasL = currLPage !== BLANK;
+    const hasR = currRPage !== BLANK;
+    const peelingLeft = mirrorX ? hasL || !hasR : !hasR && hasL;
+    const activeW = peelingLeft ? leftSlotRect.width : rightSlotRect.width;
+    const sameSideWidths = Math.abs(leftSlotRect.width - rightSlotRect.width) <= 1e-3;
+    const nextLeftSlotRect: DeviceSlotRect = sameSideWidths
+      ? leftSlotRect
+      : { x: spineX - activeW, y: topY, width: activeW, height: slotH };
+    const nextRightSlotRect: DeviceSlotRect = sameSideWidths
+      ? rightSlotRect
+      : { x: spineX, y: topY, width: activeW, height: slotH };
+
     if (nextRow.slots.length > 1) {
-      nextRight = captureSlotForPage('nextRight', nextRow.slots[1] ?? BLANK, capturePlacedScratch);
+      nextLeft = capturePageIntoSlot('nextLeft', nextRow.slots[0] ?? BLANK, nextLeftSlotRect);
+      nextRight = capturePageIntoSlot('nextRight', nextRow.slots[1] ?? BLANK, nextRightSlotRect);
+    } else {
+      // Transitioning from a 2-slot spread into a 1-slot solo landscape plate: fit/letterbox the
+      // landscape page centered with `paperColor` inside the active revealed slot.
+      const soloNextPage = nextRow.slots[0] ?? BLANK;
+      if (peelingLeft) {
+        nextLeft = capturePageIntoSlot('nextLeft', soloNextPage, nextLeftSlotRect);
+      } else {
+        nextRight = capturePageIntoSlot('nextRight', soloNextPage, nextRightSlotRect);
+      }
     }
   }
 
   return {
     doubleSpread: true,
+    currSoloSheet: false,
     currSpreadIndex,
     nextSpreadIndex: validNext,
     curr: null,

@@ -434,9 +434,13 @@ export function resolveCurlSheets(
 ): ResolvedCurlSheets {
   const { mirrorX } = geometry;
 
-  if (!fbos.doubleSpread) {
-    const front = fbos.curr;
-    const under = fbos.next;
+  if (!fbos.doubleSpread || fbos.currSoloSheet === true) {
+    const front = fbos.doubleSpread ? (fbos.currLeft ?? fbos.currRight) : fbos.curr;
+    const under = fbos.doubleSpread
+      ? mirrorX
+        ? (fbos.nextLeft ?? fbos.nextRight)
+        : (fbos.nextRight ?? fbos.nextLeft)
+      : fbos.next;
     const refRect = front?.viewportRect ?? under?.viewportRect ?? {
       x: 0,
       y: 0,
@@ -485,7 +489,14 @@ export function resolveCurlSheets(
   let pageW = Math.max(1, fallbackWidth * 0.45);
   let pageH = Math.max(1, fallbackHeight);
 
-  if (front !== null) {
+  if (front !== null && staticOpposite !== null) {
+    const rf = front.viewportRect;
+    const ro = staticOpposite.viewportRect;
+    spineX = mirrorX ? rf.x + rf.width : rf.x;
+    topY = Math.min(rf.y, ro.y);
+    pageW = rf.width;
+    pageH = Math.max(rf.height, ro.height);
+  } else if (front !== null) {
     const r = front.viewportRect;
     spineX = mirrorX ? r.x + r.width : r.x;
     topY = r.y;
@@ -509,14 +520,31 @@ export function resolveCurlSheets(
   };
 }
 
-function rectTuple(
-  entry: CapturedPageFbo | null,
+function resolveLockedUnderRect(
+  under: CapturedPageFbo | null,
+  activeRect: readonly [number, number, number, number],
+  mirrorX: boolean,
 ): readonly [number, number, number, number] {
-  if (entry === null) {
+  if (under === null) {
     return ZERO_RECT;
   }
-  const r = entry.viewportRect;
-  return [r.x, r.y, r.width, r.height];
+  const [spineX, topY, activeW, activeH] = activeRect;
+  const leftX = mirrorX ? spineX - activeW : spineX;
+  return [leftX, topY, activeW, activeH];
+}
+
+function resolveLockedOppositeRect(
+  staticOpposite: CapturedPageFbo | null,
+  activeRect: readonly [number, number, number, number],
+  mirrorX: boolean,
+): readonly [number, number, number, number] {
+  if (staticOpposite === null) {
+    return ZERO_RECT;
+  }
+  const [spineX, topY, activeW, activeH] = activeRect;
+  const oppW = staticOpposite.viewportRect.width > 0 ? staticOpposite.viewportRect.width : activeW;
+  const leftX = mirrorX ? spineX : spineX - oppW;
+  return [leftX, topY, oppW, activeH];
 }
 
 export class CurlShaderPipeline {
@@ -628,8 +656,12 @@ export class CurlShaderPipeline {
       sheets.under?.slot.paperColor ??
       sheets.staticOpposite?.slot.paperColor ??
       fallbackPaperColor;
-    const underRect = rectTuple(sheets.under);
-    const oppRect = rectTuple(sheets.staticOpposite);
+    const underRect = resolveLockedUnderRect(sheets.under, sheets.activeRect, geometry.mirrorX);
+    const oppRect = resolveLockedOppositeRect(
+      sheets.staticOpposite,
+      sheets.activeRect,
+      geometry.mirrorX,
+    );
     const activeA =
       sheets.activeRect[3] > 0
         ? sheets.activeRect[2] / sheets.activeRect[3]

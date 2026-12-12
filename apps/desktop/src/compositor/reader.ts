@@ -1346,7 +1346,7 @@ export class Reader {
 
   private resolveCurlSheetFrame(
     fromScreen: number,
-    toScreen: number,
+    _toScreen: number,
     direction: CurlDirection,
   ): {
     isSpread: boolean;
@@ -1358,9 +1358,6 @@ export class Reader {
     aspect: number;
   } {
     const currRow = this.rows[fromScreen];
-    const nextRow = this.rows[toScreen];
-    const doubleSpread =
-      currRow.slots.length > 1 || (nextRow !== undefined && nextRow.slots.length > 1);
     const mirrorX = isCurlMirroredX(direction, this.direction === 'rtl');
 
     this.curlScratch.clear();
@@ -1368,9 +1365,9 @@ export class Reader {
 
     let targetPage = currRow.pages[0] ?? 0;
     let isSpread = false;
-    if (doubleSpread) {
+    if (currRow.slots.length > 1) {
       const preferredSlot = mirrorX ? 0 : 1;
-      if (currRow.slots.length > preferredSlot && currRow.slots[preferredSlot] !== BLANK) {
+      if (currRow.slots[preferredSlot] !== BLANK) {
         targetPage = currRow.slots[preferredSlot];
         isSpread = true;
       } else {
@@ -1383,15 +1380,29 @@ export class Reader {
     let vpY = 0;
     let vpW = Math.max(1, this.view.width * 0.8);
     let vpH = Math.max(1, this.view.height * 0.9);
+    let minTopY = Number.POSITIVE_INFINITY;
+    let maxSlotH = 0;
     for (let i = 0; i < this.curlScratch.count; i++) {
-      if (this.curlScratch.pages[i] === targetPage) {
-        const s = this.curlScratch.scales[i];
-        vpX = Math.round(this.curlScratch.x[i]);
-        vpY = Math.round(this.curlScratch.y[i]);
-        vpW = Math.max(1, this.widths[targetPage] * s);
-        vpH = Math.max(1, this.heights[targetPage] * s);
-        break;
+      const p = this.curlScratch.pages[i];
+      const s = this.curlScratch.scales[i];
+      const py = Math.round(this.curlScratch.y[i]);
+      const ph = Math.max(1, this.heights[p] * s);
+      if (py < minTopY) {
+        minTopY = py;
       }
+      if (ph > maxSlotH) {
+        maxSlotH = ph;
+      }
+      if (p === targetPage) {
+        vpX = Math.round(this.curlScratch.x[i]);
+        vpY = py;
+        vpW = Math.max(1, this.widths[p] * s);
+        vpH = ph;
+      }
+    }
+    if (isSpread && Number.isFinite(minTopY) && maxSlotH > 0) {
+      vpY = minTopY;
+      vpH = maxSlotH;
     }
 
     return {
